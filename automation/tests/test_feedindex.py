@@ -1,0 +1,294 @@
+import signal
+from pathlib import Path
+
+import pytest
+from feedhelpers import make_feed, make_ipk, write_indexes
+
+from tuxbox_release.feedindex import (Package, compare_versions, flatten,
+                                      ipk_members, ipk_read, parse_index,
+                                      read_feed)
+
+
+@pytest.mark.parametrize("a, b, expected", [
+    ("1:1+g84389f986c-r3", "25+g44767f1e80-r2", 1),
+    ("2.35-r0.0", "2.35-r0", 1),
+    ("4.10.12-3r0.1", "4.10.12-3r0", 1),
+    ("1.0-r10", "1.0-r9", 1),
+    ("1.0~rc1-r0", "1.0-r0", -1),
+    ("0+abc-r1", "0+abd-r1", -1),
+    ("1:2026.12.5-r35.0", "1:2026.11.1036-r35.9", 1),
+    ("1:2026.11.1036-r35", "1:2026.11.1036-r35", 0),
+    ("2.0", "1:1.0", -1),
+    ("1.0~~", "1.0~", -1),
+    ("1.0~", "1.0", -1),
+    ("1.0a", "1.0+", -1),
+    ("1.0", "1.0-0", 0),
+    ("1.007-r0", "1.7-r0", 0),
+    ("1.0-a-r1", "1.0-a-r2", -1),
+])
+def test_versions_order_like_opkg(a, b, expected):
+    assert compare_versions(a, b) == expected
+    assert compare_versions(b, a) == -expected
+
+
+@pytest.mark.parametrize("a, b, expected", [
+    ("x:1.0", "1.0", 1),
+    ("1x:2.0", "2:1.0", -1),
+    (":1.0", "1.0", 0),
+    ("01:1.0", "1:1.0", 0),
+    ("+1:1.0", "1:1.0", -1),
+    (" 1:1.0", "1:1.0", -1),
+    ("-1:1.0", "1:1.0", -1),
+])
+def test_only_a_run_of_digits_before_the_colon_is_an_epoch(a, b, expected):
+    assert compare_versions(a, b) == expected
+    assert compare_versions(b, a) == -expected
+
+
+INDEX = """\
+Package: kernel-image-zimage-4.10.12
+Version: 4.10.12-3r0
+Provides: kernel-image-zimage
+Section: kernel
+Architecture: hd51
+Maintainer: Tuxbox Neutrino Team <team@example.org>
+MD5Sum: eb246ce66c18c89e8ceaa123d208ab2b
+SHA256sum: b99cd4a4c9ca08ffb95efbd78f6b8f876485987c25bd26dce662eb5228149275
+Size: 4796136
+Filename: kernel-image-zimage-4.10.12_4.10.12-3r0_hd51.ipk
+Source: linux-gfutures_4.10.12.bb
+Description: Linux kernel for hd51
+ The first folded line.
+ The second folded line.
+OE: linux-gfutures
+License: GPL-2.0-only
+Priority: optional
+
+Package: libc6
+Version: 2.35-r0.0
+Architecture: all
+SHA256sum: 0123
+Size: 10
+Filename: libc6_2.35-r0.0_all.ipk
+
+Package: kernel-module-foo
+Version: 4.10.12-3r0
+Depends: kernel-4.10.12 (= 4.10.12-3r0), libc6 (>= 2.35)
+Architecture: hd51
+SHA256sum: abcd
+Size: 20
+Filename: kernel-module-foo_4.10.12-3r0_hd51.ipk
+"""
+
+
+def test_an_index_is_parsed_into_packages():
+    packages = parse_index(INDEX)
+    assert list(packages) == ["kernel-image-zimage-4.10.12", "libc6",
+                              "kernel-module-foo"]
+    kernel = packages["kernel-image-zimage-4.10.12"]
+    assert kernel == Package(
+        name="kernel-image-zimage-4.10.12", version="4.10.12-3r0",
+        architecture="hd51",
+        filename="kernel-image-zimage-4.10.12_4.10.12-3r0_hd51.ipk",
+        size=4796136,
+        sha256="b99cd4a4c9ca08ffb95efbd78f6b8f876485987c25bd26dce662eb5228149275",
+        depends=())
+    assert packages["libc6"].depends == ()
+    assert packages["kernel-module-foo"].depends == ("kernel-4.10.12", "libc6")
+
+
+def test_fields_after_a_folded_field_are_kept():
+    text = ("Package: a\nDescription: one\n two\n three\nVersion: 1\n"
+            "Architecture: all\nSHA256sum: x\nSize: 1\nFilename: a_1_all.ipk\n")
+    assert parse_index(text)["a"].version == "1"
+
+
+def test_trailing_blank_lines_and_tabs_are_tolerated():
+    text = ("Package: a\nVersion: 1\nDepends: b,\n\tc\nArchitecture: all\n"
+            "SHA256sum: x\nSize: 1\nFilename: a_1_all.ipk\n\n\n\n")
+    assert parse_index(text)["a"].depends == ("b", "c")
+
+
+def test_an_empty_index_has_no_packages():
+    assert parse_index("") == {}
+
+
+@pytest.mark.parametrize("field", ["Package", "Version", "Architecture",
+                                   "Filename", "Size", "SHA256sum"])
+def test_a_missing_mandatory_field_is_refused(field):
+    lines = [line for line in INDEX.split("\n\n")[1].splitlines()
+             if not line.startswith(field + ":")]
+    with pytest.raises(ValueError):
+        parse_index("\n".join(lines) + "\n")
+
+
+def test_a_duplicate_package_is_refused():
+    stanza = INDEX.split("\n\n")[1]
+    with pytest.raises(ValueError):
+        parse_index(stanza + "\n\n" + stanza)
+
+
+@pytest.mark.parametrize("text", [
+    "Version: 1\n",
+    "Package a\n",
+    "Package: a\nVersion: 1\nArchitecture: all\nSHA256sum: x\n"
+    "Size: many\nFilename: a_1_all.ipk\n",
+])
+def test_a_malformed_stanza_is_refused(text):
+    with pytest.raises(ValueError):
+        parse_index(text)
+
+
+def test_a_continuation_without_a_field_is_refused():
+    with pytest.raises(ValueError):
+        parse_index(" orphan\nPackage: a\n")
+
+
+def test_a_feed_is_read_per_architecture(tmp_path):
+    make_feed(tmp_path, {
+        "all": [{"name": "libc6", "version": "2.35-r0"}],
+        "hd51": [{"name": "neutrino", "version": "1:2026.12.5-r35.0",
+                  "depends": "libc6 (>= 2.35)"}],
+    })
+    (tmp_path / "stray-file").write_text("not an architecture")
+    feed = read_feed(tmp_path)
+    assert set(feed) == {"all", "hd51"}
+    neutrino = feed["hd51"]["neutrino"]
+    assert neutrino.version == "1:2026.12.5-r35.0"
+    assert neutrino.filename == "neutrino_2026.12.5-r35.0_hd51.ipk"
+    assert neutrino.depends == ("libc6",)
+    ipk = tmp_path / "hd51" / neutrino.filename
+    assert neutrino.size == ipk.stat().st_size
+    assert len(neutrino.sha256) == 64
+    assert list(flatten(feed)) == ["libc6", "neutrino"]
+
+
+def test_an_architecture_without_an_index_is_refused(tmp_path):
+    make_feed(tmp_path, {"all": [{"name": "libc6", "version": "1"}]})
+    (tmp_path / "hd51").mkdir()
+    with pytest.raises(RuntimeError, match=r"Feed hd51: Packages fehlt"):
+        read_feed(tmp_path)
+
+
+def test_a_package_in_two_architectures_is_refused(tmp_path):
+    make_feed(tmp_path, {"all": [{"name": "libc6", "version": "1"}],
+                         "hd51": [{"name": "libc6", "version": "1"}]})
+    with pytest.raises(RuntimeError, match="Paket libc6 liegt in zwei"):
+        flatten(read_feed(tmp_path))
+
+
+def test_the_epoch_is_left_out_of_the_file_name(tmp_path):
+    ipk = make_ipk(tmp_path, "pkg", "1:1.0-r0", "all")
+    assert ipk.name == "pkg_1.0-r0_all.ipk"
+
+
+@pytest.mark.parametrize("compression", ["gz", "xz", "bz2"])
+def test_members_and_content_of_an_ipk(tmp_path, compression):
+    ipk = make_ipk(tmp_path, "pkg", "1.0-r0", "all", compression=compression,
+                   files={"usr/share/x": b"payload\n",
+                          "usr/share/tuxbox/removed-packages": b"old\n"})
+    assert sorted(ipk_members(ipk)) == ["usr/share/tuxbox/removed-packages",
+                                        "usr/share/x"]
+    assert ipk_read(ipk, "usr/share/x") == b"payload\n"
+    assert ipk_read(ipk, "usr/share/missing") is None
+
+
+def test_an_ipk_without_files_has_no_members(tmp_path):
+    ipk = make_ipk(tmp_path, "pkg", "1.0-r0", "all")
+    assert ipk_members(ipk) == []
+    assert ipk_read(ipk, "usr/share/x") is None
+
+
+def test_an_unknown_data_compression_is_refused(tmp_path):
+    ipk = make_ipk(tmp_path, "pkg", "1.0-r0", "all", compression="zst")
+    with pytest.raises(RuntimeError, match="unbekannte Kompression zst"):
+        ipk_members(ipk)
+    with pytest.raises(RuntimeError, match="unbekannte Kompression zst"):
+        ipk_read(ipk, "usr/share/x")
+
+
+def test_a_text_file_is_not_an_ipk(tmp_path):
+    path = tmp_path / "x.ipk"
+    path.write_text("this is not an archive at all, just some text\n")
+    with pytest.raises(RuntimeError, match="kein ipk"):
+        ipk_members(path)
+    with pytest.raises(RuntimeError, match="kein ipk"):
+        ipk_read(path, "usr/share/x")
+
+
+def test_a_truncated_ipk_is_refused(tmp_path):
+    ipk = make_ipk(tmp_path, "pkg", "1.0-r0", "all",
+                   files={"usr/share/x": b"payload" * 100})
+    ipk.write_bytes(ipk.read_bytes()[:-40])
+    with pytest.raises(RuntimeError):
+        ipk_members(ipk)
+
+
+def test_an_ar_archive_without_data_is_not_an_ipk(tmp_path):
+    path = tmp_path / "x.ipk"
+    path.write_bytes(b"!<arch>\n")
+    with pytest.raises(RuntimeError, match="kein ipk"):
+        ipk_members(path)
+
+
+def test_indexes_written_for_a_directory_cover_every_ipk(tmp_path):
+    make_ipk(tmp_path, "a", "1", "all")
+    make_ipk(tmp_path, "b", "2", "all", depends="a")
+    write_indexes(tmp_path)
+    assert set(parse_index((tmp_path / "Packages").read_text())) == {"a", "b"}
+    assert (tmp_path / "Packages.gz").is_file()
+    assert Path(tmp_path / "Packages").read_text().count("\n\n") == 1
+
+
+def test_dependency_names_are_stripped_of_constraints_and_alternatives():
+    text = ("Package: a\nVersion: 1\nArchitecture: all\nSHA256sum: x\n"
+            "Size: 1\nFilename: a_1_all.ipk\n"
+            "Depends: b(>= 1), c (= 2) | d,  e\n")
+    assert parse_index(text)["a"].depends == ("b", "c", "d", "e")
+
+
+@pytest.fixture
+def no_hang():
+    def expired(signum, frame):
+        raise AssertionError("parser did not return")
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(5)
+    yield
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous)
+
+
+@pytest.mark.parametrize("size", ["-60", "+5", "1_0", "abc"])
+def test_an_ar_header_with_a_bad_size_is_refused(tmp_path, no_hang, size):
+    header = (f"{'data.tar.xz/':<16}{0:<12}{0:<6}{0:<6}{'100644':<8}"
+              f"{size:<10}").encode() + b"`\n"
+    path = tmp_path / "x.ipk"
+    path.write_bytes(b"!<arch>\n" + header + b"x" * 200)
+    with pytest.raises(RuntimeError, match="kein ipk"):
+        ipk_members(path)
+    with pytest.raises(RuntimeError, match="kein ipk"):
+        ipk_read(path, "usr/share/x")
+
+
+def test_a_negative_size_in_a_skipped_member_is_refused(tmp_path, no_hang):
+    header = (f"{'debian-binary/':<16}{0:<12}{0:<6}{0:<6}{'100644':<8}"
+              f"{'-60':<10}").encode() + b"`\n"
+    path = tmp_path / "x.ipk"
+    path.write_bytes(b"!<arch>\n" + header + b"x" * 200)
+    with pytest.raises(RuntimeError, match="kein ipk"):
+        ipk_members(path)
+
+
+def test_a_broken_index_names_its_architecture(tmp_path):
+    make_feed(tmp_path, {"all": [{"name": "libc6", "version": "1"}]})
+    (tmp_path / "hd51").mkdir()
+    (tmp_path / "hd51" / "Packages").write_text("Package: a\nVersion: 1\n")
+    with pytest.raises(RuntimeError, match=r"Feed hd51: Index unlesbar"):
+        read_feed(tmp_path)
+
+
+def test_an_index_with_invalid_utf8_names_its_architecture(tmp_path):
+    (tmp_path / "hd51").mkdir()
+    (tmp_path / "hd51" / "Packages").write_bytes(b"Package: \xff\xfe\n")
+    with pytest.raises(RuntimeError, match=r"Feed hd51: Index unlesbar"):
+        read_feed(tmp_path)

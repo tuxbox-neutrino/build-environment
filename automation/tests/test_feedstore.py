@@ -58,7 +58,8 @@ def test_fresh_store_is_empty_and_reads_do_not_create_it(tmp_path):
     assert store.released_generation() == ""
     assert store.approval() == ""
     assert store.generation_indexes("20260101T000000Z") is None
-    assert store.released_dir == tmp_path / "hd51" / "released"
+    assert store.released_dir == (tmp_path / "hd51" / "released.d" /
+                                  "current" / "released")
     assert not (tmp_path / "hd51").exists()
 
 
@@ -436,11 +437,95 @@ def test_state_directories_without_current_are_refused(tmp_path):
             call()
 
 
-def test_a_missing_fixed_link_beside_current_is_refused(tmp_path):
+def test_a_first_record_stopped_after_its_switch_is_read_through_current(
+        tmp_path, monkeypatch):
+    # The fixed links come after the switch; current is what counts, and
+    # the next record makes the links.
     store = FeedStore(tmp_path / "store")
-    _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
-    (store.root / "released.json").unlink()
-    with pytest.raises(RuntimeError, match="beschaedigt"):
+    staged_a, feed_a = _staged(tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))})
+
+    def killed(self):
+        raise RuntimeError("killed")
+    with monkeypatch.context() as patch:
+        patch.setattr(FeedStore, "_ensure_links", killed)
+        with pytest.raises(RuntimeError, match="killed"):
+            store.record("A", staged_a, feed_a, DAY0)
+    assert not os.path.lexists(store.root / "released.json")
+    assert store.released_generation() == "A"
+    staged_b, feed_b = _staged(tmp_path, "B", {ARCH: _pkgs(("foo", "2.0"))})
+    assert store.stage(staged_b, feed_b, DAY0, KEEP) == [
+        f"{ARCH}/{_ipk('foo', '1.0')}"]
+    store.record("B", staged_b, feed_b, DAY0)
+    assert (store.root / "released.json").is_symlink()
+    assert _retired(store.root) == {f"{ARCH}/{_ipk('foo', '1.0')}":
+                                    DAY0.isoformat()}
+
+
+# --- a first record that never reached its switch ------------------------------
+
+def _die_before_the_switch(monkeypatch, store: FeedStore, build_id: str,
+                           staged: Path, feed, inside_switch: bool) -> None:
+    """record as if the process were killed just before its switch.
+
+    Nothing cleans up after a killed process, so removing is disabled.
+    """
+    def killed(*args):
+        raise RuntimeError("killed")
+    real_replace = os.replace
+
+    def replace(src, dst):
+        if Path(dst).name == "current":
+            killed()  # the temporary link of the switch already exists
+        real_replace(src, dst)
+    with monkeypatch.context() as patch:
+        patch.setattr(feedstore.shutil, "rmtree", lambda *a, **k: None)
+        if inside_switch:
+            patch.setattr(feedstore.os, "replace", replace)
+        else:
+            patch.setattr(feedstore.os, "sync", killed)
+        with pytest.raises(RuntimeError, match="killed"):
+            store.record(build_id, staged, feed, DAY0)
+
+
+@pytest.mark.parametrize("inside_switch", [False, True])
+def test_a_first_record_that_never_switched_counts_as_nothing_released(
+        tmp_path, monkeypatch, inside_switch):
+    store = FeedStore(tmp_path / "store")
+    staged, feed = _staged(tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))})
+    _die_before_the_switch(monkeypatch, store, "20261101T060000Z", staged,
+                           feed, inside_switch)
+    states = store.root / "released.d"
+    assert [p.name for p in states.iterdir() if p.is_dir()]
+    assert store.released_generation() == ""
+    assert store.stage(staged, feed, DAY0, KEEP) == []
+    assert store.generations() == []
+
+    store.record("20261102T060000Z", staged, feed, DAY0)
+    assert store.released_generation() == "20261102T060000Z"
+    assert sorted(p.name for p in states.iterdir()) == sorted(
+        ["current", os.readlink(states / "current")])
+    assert [p.name for p in (store.root / "generations").iterdir()] == [
+        "20261102T060000Z"]
+
+
+@pytest.mark.parametrize("extra", ["released.d/notes.txt",
+                                   "generations/20261031T060000Z/all",
+                                   "released.json"])
+def test_leftovers_next_to_anything_else_are_refused(tmp_path, monkeypatch,
+                                                     extra):
+    store = FeedStore(tmp_path / "store")
+    staged, feed = _staged(tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))})
+    _die_before_the_switch(monkeypatch, store, "20261101T060000Z", staged,
+                           feed, False)
+    path = store.root / extra
+    if extra == "released.json":
+        path.symlink_to("released.d/current/released.json")
+    elif extra.endswith(".txt"):
+        path.write_text("x")
+    else:
+        path.mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="^Feed-Zustand .* ist "
+                                           "beschaedigt$"):
         store.released_generation()
 
 

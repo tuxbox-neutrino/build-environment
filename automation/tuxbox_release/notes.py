@@ -231,6 +231,16 @@ def _changes_table(order: list[str], package_diffs: dict[str, dict],
     return lines
 
 
+#: Why a box has no image in the release, as the page says it.
+_WITHOUT_IMAGE = (
+    ("failed", "**Nicht gebaut:** {names} – Build fehlgeschlagen."),
+    ("held", "**Ohne Image:** {names} – der Paketfeed wurde angehalten und "
+             "wartet auf eine Prüfung."),
+    ("feed_failed", "**Ohne Image:** {names} – der Paketfeed ließ sich nicht "
+                    "veröffentlichen."),
+)
+
+
 def render_notes(results: list[MachineArtifacts], tag: str,
                  package_diffs: dict[str, dict],
                  failed: list[str] | None = None,
@@ -239,16 +249,21 @@ def render_notes(results: list[MachineArtifacts], tag: str,
                  sections: dict[str, dict[str, str]] | None = None,
                  release_repo: str = "",
                  labels: dict[str, str] | None = None,
-                 feed: str = "") -> str:
+                 feed: str = "",
+                 held: list[str] | None = None,
+                 feed_failed: list[str] | None = None) -> str:
     """The release page: downloads first, then what changed, details last.
 
     Written for whoever wants to flash a box. One row per box in every
     table, so a new box adds a row and never a column. Package changes are
     counted per IPK section rather than listed: a month can touch hundreds
     of packages, and a list of all of them buries the rest of the page.
-    The package lists stay in the run archive.
+    The package lists stay in the run archive. A box without an image is
+    named with the reason: not built (failed), its feed held (held) or
+    its feed not published (feed_failed).
     """
-    failed = failed or []
+    without_image = {"failed": failed or [], "held": held or [],
+                     "feed_failed": feed_failed or []}
     sections = sections or {}
     labels = labels or {}
     first = results[0].manifest if results else {}
@@ -267,9 +282,11 @@ def render_notes(results: list[MachineArtifacts], tag: str,
                          + " | ".join(cells) + " |")
     else:
         lines.append("Keine Images gebaut.")
-    if failed:
-        names = ", ".join(labels.get(machine, machine) for machine in failed)
-        lines += ["", f"**Nicht gebaut:** {names} – Build fehlgeschlagen."]
+    for reason, text in _WITHOUT_IMAGE:
+        if without_image[reason]:
+            names = ", ".join(labels.get(machine, machine)
+                              for machine in without_image[reason])
+            lines += ["", text.format(names=names)]
 
     hint = "**Image** ist der normale Download."
     if any(a.name.endswith("_recovery_emmc.zip") for r in results for a in r.assets):

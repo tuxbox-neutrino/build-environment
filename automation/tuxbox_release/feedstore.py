@@ -8,13 +8,19 @@ by an index (``released.json``) and copies of the indexes of earlier
 generations (``generations/``) for a rollback. No network and no subprocess
 work.
 
-``released`` and ``released.json`` are fixed symlinks into
-``released.d/current``, which points at one complete state directory. A
-record builds the next state directory beside the current one, flushes it
-to disk and then switches ``current`` with a single rename, so a record
-that fails half-way leaves the previous state untouched. Links or state
-directories that do not fit together mark a damaged store, which is
-refused rather than read as one that never released anything.
+``released.d/current`` points at one complete state directory; it is
+what every read goes through. A record builds the next state directory
+beside the current one, flushes it to disk and then switches ``current``
+with a single rename, so a record that fails half-way leaves the previous
+state untouched. Only after the switch does it add the index copy under
+``generations/`` and, once, the fixed symlinks ``released`` and
+``released.json`` into ``released.d/current``. A store that never got to
+a switch therefore has neither, which tells the leftovers of a first
+record that died before its switch from a store that lost its
+``current``: the first count as nothing released and the next record
+removes them; links, index copies or state directories that do not fit
+together otherwise mark a damaged store, which is refused rather than
+read as one that never released anything.
 """
 from __future__ import annotations
 
@@ -34,6 +40,12 @@ _INDEXES = ("Packages", "Packages.gz")
 _GENERATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _CHUNK = 1 << 20
+#: What a record that stops before its switch leaves: its state directory
+#: (tempfile names it "<generation>.<8 characters>"), the temporary link of
+#: the switch and the temporary index copy.
+_STATE_DIR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.[a-z0-9_]{8}")
+_SWITCH_LINK = re.compile(r"\.current\.\d+")
+_INDEX_COPY = re.compile(r"\.[A-Za-z0-9][A-Za-z0-9._-]*\.[a-z0-9_]{8}")
 
 Feed = dict[str, dict[str, Package]]
 
@@ -141,6 +153,10 @@ def _contents(tree: Path) -> dict[str, bytes]:
             for path in tree.rglob("*") if path.is_file()}
 
 
+def _damaged(path: Path) -> RuntimeError:
+    return RuntimeError(f"Feed-Zustand {path} ist beschaedigt")
+
+
 def _swap_symlink(link: Path, target: str) -> None:
     """Point link at target in one rename."""
     tmp = link.with_name(f".{link.name}.{os.getpid()}")
@@ -154,10 +170,15 @@ class FeedStore:
 
     def __init__(self, root: Path):
         self.root = Path(root)
-        self.released_dir = self.root / "released"
-        self._released_json = self.root / "released.json"
         self._states = self.root / "released.d"
         self._current = self._states / "current"
+        #: The released tree and its record, read through current.
+        self.released_dir = self._current / "released"
+        self._released_json = self._current / "released.json"
+        #: Fixed links for whoever looks into the store.
+        self._links = ((self.root / "released", "released.d/current/released"),
+                       (self.root / "released.json",
+                        "released.d/current/released.json"))
         self._generations = self.root / "generations"
 
     # -- small values ---------------------------------------------------
@@ -229,22 +250,67 @@ class FeedStore:
     # -- released state -------------------------------------------------
 
     def _check_intact(self) -> None:
-        """Refuse a store whose links and state directories do not fit.
+        """Refuse a store whose parts do not fit together.
 
-        A fixed link or current pointing nowhere, current without both
-        fixed links, or state directories without current: reading such a
-        store would make it look as if nothing had been released.
+        With current: it, the record and the tree it selects must exist,
+        and a fixed link must not point nowhere (a missing one is made by
+        the next record). Without current: no fixed link, and nothing but
+        what a first record that never reached its switch leaves. Reading
+        anything else would make it look as if nothing had been released.
         """
-        for link in (self._released_json, self.released_dir, self._current):
-            if link.is_symlink() and not link.exists():
-                raise RuntimeError(f"Feed-Zustand {link} ist beschaedigt")
-        if self._current.is_symlink():
-            for link in (self._released_json, self.released_dir):
-                if not link.is_symlink():
-                    raise RuntimeError(f"Feed-Zustand {link} ist beschaedigt")
-        elif self._states.is_dir() and any(
-                path.is_dir() for path in self._states.iterdir()):
-            raise RuntimeError(f"Feed-Zustand {self._states} ist beschaedigt")
+        for link, _ in self._links:
+            if os.path.lexists(link) and not link.is_symlink():
+                raise _damaged(link)
+        if os.path.lexists(self._current):
+            for path in (self._current, self._released_json,
+                         self.released_dir):
+                if not path.exists():
+                    raise _damaged(path)
+            for link, _ in self._links:
+                if link.is_symlink() and not link.exists():
+                    raise _damaged(link)
+            return
+        for link, _ in self._links:
+            if os.path.lexists(link):
+                raise _damaged(link)
+        if self._unfinished() is None:
+            raise _damaged(self._states)
+
+    def _unfinished(self) -> list[Path] | None:
+        """What first records that never reached their switch left behind.
+
+        Only for a store that never switched: no current, no fixed link
+        and no index copy, since all three appear only after a switch.
+        released.d may then hold nothing but state directories and the
+        temporary link of a switch, and generations/ nothing but temporary
+        index copies. None for anything else.
+        """
+        if (os.path.lexists(self._current) or self.generations() or
+                any(os.path.lexists(link) for link, _ in self._links)):
+            return None
+        leftovers = []
+        for directory, dir_name, link_name in (
+                (self._states, _STATE_DIR, _SWITCH_LINK),
+                (self._generations, _INDEX_COPY, None)):
+            if not directory.is_dir():
+                continue
+            for path in directory.iterdir():
+                if path.is_symlink():
+                    fits = bool(link_name and link_name.fullmatch(path.name))
+                else:
+                    fits = path.is_dir() and bool(dir_name.fullmatch(path.name))
+                if not fits:
+                    return None
+                leftovers.append(path)
+        return leftovers
+
+    def _drop_unfinished(self) -> None:
+        """Remove what first records that never switched left behind."""
+        for path in self._unfinished() or ():
+            if path.is_symlink():
+                path.unlink()
+            else:
+                shutil.rmtree(path)
 
     def _selects(self, state: Path) -> bool:
         """True when current names the state directory state."""
@@ -309,13 +375,17 @@ class FeedStore:
         Called once the staged tree was published. Copies the ipk files
         and indexes (hard links), stores the retire date of every ipk no
         index names (kept from the previous state when it had one) and
-        keeps a copy of the indexes under generations/<build_id>.
+        keeps a copy of the indexes under generations/<build_id>. In a
+        store that never switched, the leftovers of first records that
+        died before their switch are removed first.
         """
         _check_generation(build_id)
         _, retired_before = self._released()
+        if not os.path.lexists(self._current):
+            self._drop_unfinished()
         self._states.mkdir(parents=True, exist_ok=True)
         state = Path(tempfile.mkdtemp(dir=self._states, prefix=f"{build_id}."))
-        generation = None
+        copy = None
         try:
             tree = state / "released"
             tree.mkdir()
@@ -332,21 +402,26 @@ class FeedStore:
                                                           today.isoformat())
             _write_json(state / "released.json",
                         {"generation": build_id, "retired": retired})
-            generation = self._save_indexes(build_id, staged)
-            self._ensure_links()
+            copy = self._copy_of_indexes(build_id, staged)
             # The new state must be on disk before current selects it.
             os.sync()
             _swap_symlink(self._current, state.name)
+            # Only now the copy gets its name: a generation copy is there
+            # only for a generation that current selected once.
+            if copy is not None:
+                os.rename(copy, self._generations / build_id)
+                copy = None
             _sync_dir(self._states)
+            _sync_dir(self._generations)
         except BaseException:
             # Whether the switch happened is read from the link itself: an
             # exception can arrive right after the rename.
             if not self._selects(state):
                 shutil.rmtree(state, ignore_errors=True)
-                if generation is not None:
-                    shutil.rmtree(generation, ignore_errors=True)
-                self._drop_dangling_links()
+            if copy is not None:
+                shutil.rmtree(copy, ignore_errors=True)
             raise
+        self._ensure_links()
         for path in self._states.iterdir():
             if path.name in (self._current.name, state.name):
                 continue
@@ -354,13 +429,18 @@ class FeedStore:
                 shutil.rmtree(path, ignore_errors=True)
             else:
                 path.unlink(missing_ok=True)
+        # Temporary index copies of records that stopped half-way.
+        for path in self._generations.iterdir():
+            if (_INDEX_COPY.fullmatch(path.name) and path.is_dir() and
+                    not path.is_symlink()):
+                shutil.rmtree(path, ignore_errors=True)
 
-    def _save_indexes(self, build_id: str, staged: Path) -> Path | None:
-        """Copy the indexes of staged to generations/<build_id>.
+    def _copy_of_indexes(self, build_id: str, staged: Path) -> Path | None:
+        """A temporary copy of the indexes of staged for generations/build_id.
 
-        Returns the directory when this call created it. An existing copy
-        with the same indexes (a repeated record) is kept as it is; one
-        with other indexes is refused.
+        None when that copy exists with the same indexes (a repeated
+        record); one with other indexes is refused, before anything else
+        changes.
         """
         self._generations.mkdir(parents=True, exist_ok=True)
         target = self._generations / build_id
@@ -369,8 +449,7 @@ class FeedStore:
         try:
             _copy_indexes(staged, tmp)
             if not target.exists():
-                os.rename(tmp, target)
-                return target
+                return tmp
             if _contents(tmp) != _contents(target):
                 raise RuntimeError(f"Generation {build_id} ist bereits mit "
                                    "anderen Indexen erfasst")
@@ -382,27 +461,13 @@ class FeedStore:
 
     def _ensure_links(self) -> None:
         """Create the fixed released and released.json symlinks."""
-        for link, target in (
-                (self.released_dir, "released.d/current/released"),
-                (self._released_json, "released.d/current/released.json")):
+        for link, target in self._links:
             if link.is_symlink():
                 continue
-            if link.exists():
+            if os.path.lexists(link):
                 raise RuntimeError(f"Feed-Zustand: {link} ist kein Verweis")
             os.symlink(target, link)
         _sync_dir(self.root)
-
-    def _drop_dangling_links(self) -> None:
-        """Remove the fixed links a failed first record left pointing nowhere.
-
-        Only while no current exists: then nothing was ever released and
-        the links are this record's own.
-        """
-        if os.path.lexists(self._current):
-            return
-        for link in (self.released_dir, self._released_json):
-            if link.is_symlink() and not link.exists():
-                link.unlink()
 
     # -- earlier generations --------------------------------------------
 

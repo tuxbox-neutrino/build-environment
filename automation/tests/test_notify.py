@@ -1,4 +1,6 @@
 from datetime import date
+
+import pytest
 from tuxbox_release.notify import (deadman_message, issue_fingerprint,
                                    mail_subject)
 
@@ -75,6 +77,42 @@ def test_the_log_excerpt_masks_secrets(tmp_path):
     for secret in ("abc", "hunter2", "k1", "s2", "p3"):
         assert secret not in excerpt
     assert "GH_TOKEN=***" in excerpt and "Password: ***" in excerpt
+
+
+@pytest.mark.parametrize("line, secret, kept", [
+    ('ERROR: export PASSWORD="two words secret" failed', "two words",
+     'PASSWORD=*** failed'),
+    ("ERROR: secret: 'single quoted value' rejected", "quoted value",
+     "secret: *** rejected"),
+    ('ERROR: api_key = "unterminated quote and more', "unterminated",
+     "api_key = ***"),
+    ("ERROR: tool --token abc123 --verbose failed", "abc123",
+     "--token *** --verbose failed"),
+    ("ERROR: tool --password=hunter2 failed", "hunter2",
+     "--password=*** failed"),
+    ('ERROR: tool --api-key "k e y" failed', "k e y", "--api-key *** failed"),
+    ("ERROR: fetch https://user:s3cr3t@git.example.org/repo failed",
+     "s3cr3t", "https://***@git.example.org/repo failed"),
+    ("ERROR: fetch https://ghp_tokenonly@github.example.org/x failed",
+     "ghp_tokenonly", "https://***@github.example.org/x failed"),
+])
+def test_the_log_excerpt_masks_every_form_of_credential(tmp_path, line,
+                                                        secret, kept):
+    from tuxbox_release.notify import log_excerpt
+    log = tmp_path / "hd51.log"
+    log.write_text(line + "\n")
+    excerpt = log_excerpt(log)
+    assert secret not in excerpt
+    assert excerpt.endswith(kept), excerpt
+
+
+def test_the_log_excerpt_leaves_ordinary_words_alone(tmp_path):
+    from tuxbox_release.notify import log_excerpt
+    log = tmp_path / "hd51.log"
+    text = ("ERROR: passed to tokenizer: secretary.c failed, see "
+            "https://git.example.org/repo")
+    log.write_text(text + "\n")
+    assert log_excerpt(log) == text
 
 
 def test_the_log_excerpt_is_short(tmp_path):

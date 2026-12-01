@@ -16,8 +16,8 @@ from .build import (build_machine, cleanup_tmpdir, free_gb,
 from .collect import (MachineArtifacts, archive_release, collect_machine,
                       scan_build_log, write_sha256sums)
 from .config import Config
-from .feed import (collect_feed, feed_config_problem, image_feed_url,
-                   verify_image_feed)
+from .feed import (collect_feed, feed_config_problem, feed_dest_path,
+                   image_feed_url, verify_image_feed)
 from .feedguard import (Finding, GuardResult, evaluate, fingerprint,
                         is_approvable, merge_highwater)
 from .feedindex import compare_versions, read_feed
@@ -173,18 +173,36 @@ def _fenced(text: str) -> str:
 
 
 def _public(cfg: Config, text: str) -> str:
-    """text without the upload host and the host's own directories.
+    """text without the upload destination and the host's own paths.
 
-    Feed errors go into public issues; rsync and the feed store name both.
+    Build and feed errors go into public issues; rsync, ssh, the feed
+    store and build logs name all of them. The destination goes in every
+    form: as configured, as user@host, its path and the bare host name;
+    then the artefact, archive, temp and work roots and the mirrors. The
+    longest name goes first, so a path below a root keeps its own mark.
     """
-    host = cfg.feed_dest.split(":", 1)[0]
-    for private, name in ((cfg.feed_dest, "<feed-dest>"),
-                          (host, "<feed-dest>"),
-                          (str(cfg.work_root), "<work_root>"),
-                          (str(cfg.tmp_root), "<tmp_root>"),
-                          (str(cfg.archive_root), "<archive_root>")):
-        if private and private != ".":
+    named: list[tuple[str, str]] = []
+    host = ""
+    if cfg.feed_dest:
+        named.append((cfg.feed_dest, "<feed-dest>"))
+        user_host, sep, _ = cfg.feed_dest.partition(":")
+        if sep and "/" not in user_host:
+            named.append((user_host, "<feed-dest>"))
+            host = user_host.rpartition("@")[2]
+        named.append((feed_dest_path(cfg.feed_dest).rstrip("/"),
+                      "<feed-dest>"))
+    named += [(str(cfg.artifacts_dir), "<artifacts>"),
+              (str(cfg.archive_root), "<archive_root>"),
+              (str(cfg.tmp_root), "<tmp_root>"),
+              (str(cfg.work_root), "<work_root>")]
+    named += [(mirror.rstrip("/"), "<mirror>") for mirror in cfg.mirrors]
+    for private, name in sorted(named, key=lambda item: -len(item[0])):
+        if len(private) > 1:
             text = text.replace(private, name)
+    if host:
+        # The bare name only where it stands on its own, not inside a word.
+        text = re.sub(rf"(?<![\w.-]){re.escape(host)}(?![\w.-])",
+                      "<feed-dest>", text)
     return text
 
 
@@ -198,15 +216,21 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     """
     kind = "Paketlauf" if packages_only else "Monatsbuild"
     state.start("preflight")
+    # What could not be removed; reported, never a reason to stop.
+    cleanup: list[str] = []
+    if packages_only:
+        # Daily runs would otherwise fill the disk with images nobody
+        # needs. Before the space check: their leftovers may be what
+        # fills it.
+        cleanup += _prune_old_runs(cfg, build_id)
     problems = preflight(cfg, require_feed=not dry_run)
     if problems:
-        state.finish("preflight", "failed", problems=problems)
+        _note_cleanup(run_dir, cleanup)
+        state.finish("preflight", "failed", problems=problems,
+                     **_cleanup_state(cleanup))
         send_mail(cfg, mail_subject(f"{kind} nicht gestartet"),
-                  "\n".join(problems))
+                  "\n".join(problems + _cleanup_lines(cleanup)))
         return 1
-    if packages_only:
-        # Daily runs would otherwise fill the disk with images nobody needs.
-        _prune_package_runs(cfg, build_id)
     state.finish("preflight", "ok")
 
     state.start("update")
@@ -231,6 +255,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     feed_dir = cfg.artifacts_dir / build_id / "feed"
     built, failed, results, diffs = [], [], [], {}
     sections: dict[str, dict[str, str]] = {}
+    # Machines whose feed could not be staged: they fail on their own.
+    staging: dict[str, str] = {}
 
     for machine in cfg.machines:
         if dry_run:
@@ -253,7 +279,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
             excerpt = log_excerpt(log_path)
             if excerpt:
                 body += f"\n\n{_fenced(excerpt)}"
-            open_issue(cfg, f"[build] {machine.machine} fehlgeschlagen", body,
+            open_issue(cfg, f"[build] {machine.machine} fehlgeschlagen",
+                       _public(cfg, body),
                        issue_fingerprint(machine.machine, reason))
             cleanup_tmpdir(cfg, machine)
             continue
@@ -261,15 +288,29 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         result = collect_machine(cfg, machine, artefact_dir)
         # The feed lives in TMPDIR, so it has to be taken now or never.
         if result.deploy_ipk:
-            collect_feed(result.deploy_ipk, feed_dir / machine.machine)
-        # The report stays beside the artefacts and goes into the archive,
-        # but not into the release: nobody flashes a log scan.
-        _report, criticals = scan_build_log(cfg, machine, artefact_dir)
+            try:
+                collect_feed(result.deploy_ipk, feed_dir / machine.machine)
+            except RunAborted:
+                raise
+            except (RuntimeError, OSError, ValueError) as exc:
+                staging[machine.machine] = (
+                    f"Feed-Staging fuer {machine.machine} fehlgeschlagen: "
+                    f"{exc}")
+        # The report stays beside the artefacts and goes into the archive
+        # with a released image, but not into the release: nobody flashes
+        # a log scan.
+        report, criticals = scan_build_log(cfg, machine, artefact_dir)
         if criticals:
             reason = f"{criticals} kritische Logfunde"
+            where = (f"Der Bericht liegt auf dem Build-Host unter `{report}`"
+                     if report else "Einen Bericht hat der Scanner nicht "
+                                    "geschrieben")
             open_issue(cfg, f"[build-log-critical] {machine.machine}",
-                       f"Lauf `{build_id}`: {reason}. Der Bericht liegt "
-                       f"im Archiv des Laufs.",
+                       _public(cfg, f"Lauf `{build_id}`: {reason}. {where}. "
+                                    f"Ins Archiv kommt er nur, wenn das Image "
+                                    f"von {machine.machine} veroeffentlicht "
+                                    f"wird; ein Paketlauf loescht ihn an "
+                                    f"seinem Ende."),
                        issue_fingerprint(machine.machine, reason))
 
         packages = read_package_list(result.package_manifest) \
@@ -321,19 +362,22 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
 
     state.start("publish")
     feeds = {} if dry_run else _release_feeds(cfg, build_id, feed_dir,
-                                              results, today, state)
-    _drop_staged_feeds(feed_dir, feeds)
+                                              results, today, state, staging)
+    cleanup += _drop_staged_feeds(feed_dir, feeds)
     feed_status = {machine: status for machine, (status, _) in feeds.items()}
     build_failed = [m.machine for m in failed]
 
     if packages_only:
-        _remove_run_artefacts(cfg, build_id)
-        state.finish("publish", "ok", feed=feed_status)
+        cleanup += _remove_run_artefacts(cfg, build_id)
+        _note_cleanup(run_dir, cleanup)
+        state.finish("publish", "ok", feed=feed_status,
+                     **_cleanup_state(cleanup))
         state.start("finish")
-        if any(status != "unchanged" for status in feed_status.values()) \
-                or build_failed:
+        if (any(status != "unchanged" for status in feed_status.values())
+                or build_failed or cleanup):
             send_mail(cfg, mail_subject(f"Paketlauf {build_id}"),
-                      _packages_mail(build_id, feeds, build_failed, state))
+                      _packages_mail(build_id, feeds, build_failed, state,
+                                     cleanup))
         if should_power_off(dry_run, keep_draft):
             SHUTDOWN_MARKER.touch()
         state.finish("finish", "ok")
@@ -344,13 +388,18 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     # Only a machine whose packages are online may get an image: the image
     # installs from that feed.
     ok_results = [r for r in results if feed_status.get(r.machine) in FEED_OK]
-    not_released = build_failed + [r.machine for r in results
-                                   if feed_status.get(r.machine) not in FEED_OK]
+    held = [r.machine for r in results if feed_status.get(r.machine) == "held"]
+    feed_failed = [r.machine for r in results
+                   if feed_status.get(r.machine) not in (*FEED_OK, "held")]
+    not_released = build_failed + held + feed_failed
     if not ok_results and not dry_run:
-        state.finish("publish", "failed", feed=feed_status)
+        _note_cleanup(run_dir, cleanup)
+        state.finish("publish", "failed", feed=feed_status,
+                     **_cleanup_state(cleanup))
         send_mail(cfg, mail_subject("Monatsbuild ohne Release"),
-                  f"Lauf {build_id}: kein Feed freigegeben, daher kein "
-                  f"Release.\n\n{_feed_summary(state)}")
+                  "\n".join([f"Lauf {build_id}: kein Feed freigegeben, daher "
+                             f"kein Release.", "", _feed_summary(state),
+                             *_cleanup_lines(cleanup)]))
         return 1
 
     assets: list[Path] = [a for r in ok_results for a in r.assets]
@@ -361,7 +410,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     notes = render_notes(ok_results, tag,
                          {r.machine: diffs[r.machine] for r in ok_results
                           if r.machine in diffs},
-                         failed=not_released,
+                         failed=build_failed, held=held,
+                         feed_failed=feed_failed,
                          appimage=fetch_appimage(cfg.appimage_repo, cfg.token),
                          source=source_url(cfg.repo, commit) if commit else "",
                          sections=sections,
@@ -374,7 +424,9 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     if ok_results and not dry_run:
         archive_release(cfg, build_id,
                         _published_files(artefact_dir, ok_results, assets))
-    state.finish("publish", "ok", tag=tag, url=url, feed=feed_status)
+    _note_cleanup(run_dir, cleanup)
+    state.finish("publish", "ok", tag=tag, url=url, feed=feed_status,
+                 **_cleanup_state(cleanup))
 
     state.start("finish")
     summary = (f"Lauf {build_id}\nTag: {tag}\nRelease: {url}\n"
@@ -382,6 +434,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                f"Fehlgeschlagen: {build_failed}\n")
     if feeds:
         summary += f"\n{_feed_summary(state)}\n"
+    if cleanup:
+        summary += "\n".join(_cleanup_lines(cleanup)) + "\n"
     send_mail(cfg, mail_subject(f"Monatsbuild {tag}"), summary)
     if should_power_off(dry_run, keep_draft):
         SHUTDOWN_MARKER.touch()
@@ -646,20 +700,30 @@ def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
 
 def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
                    results: list[MachineArtifacts], today: date,
-                   state: BuildState
+                   state: BuildState, staging: dict[str, str] | None = None
                    ) -> dict[str, tuple[str, GuardResult | None]]:
     """Release the staged feed of every built machine on its own.
 
-    A machine whose feed fails or is held gets an issue; the others go on.
-    Returns per machine the status (released, unchanged, held, failed) and
-    the guard result when there is one.
+    Everything from the staging copy to the pointer check belongs to one
+    machine: a RuntimeError, OSError or ValueError (decoding errors
+    included) fails that machine with an issue and the others go on; only
+    RunAborted stops the run. staging names the machines whose feed could
+    not be copied out of the build. Returns per machine the status
+    (released, unchanged, held, failed) and the guard result when there
+    is one.
     """
+    staging = staging or {}
     feeds: dict[str, tuple[str, GuardResult | None]] = {}
     for artefacts in results:
         machine = artefacts.machine
+        # Issues are found again by a key of line, machine and reason, so
+        # two machines never share one.
+        issue_key = f"{cfg.feed_line}/{machine}"
         result: GuardResult | None = None
         extra: dict = {}
         try:
+            if machine in staging:
+                raise RuntimeError(staging[machine])
             source = feed_dir / machine
             if not source.is_dir():
                 raise RuntimeError(f"Feed-Staging fuer {machine} fehlt: {source}")
@@ -668,22 +732,25 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
             status, result = release_feed(cfg, machine, build_id, source, today)
         except RunAborted:
             raise
-        except RuntimeError as exc:
+        except (RuntimeError, OSError, ValueError) as exc:
             status, extra = "failed", {"error": str(exc)}
             # One issue per machine: the message names generations and
             # changes from run to run, the failure does not.
             open_issue(cfg, f"[feed] {machine} fehlgeschlagen",
                        f"Lauf `{build_id}`.\n\n{_public(cfg, str(exc))}",
-                       issue_fingerprint(machine, "feed fehlgeschlagen"))
+                       issue_fingerprint(issue_key, "feed fehlgeschlagen"))
         if status == "held":
             held_fp = result.fingerprint
             extra = {"fingerprint": held_fp,
                      "findings": [asdict(f) for f in result.findings]}
             open_issue(cfg, f"[feed] {machine} angehalten",
-                       _held_issue(machine, build_id, result), held_fp)
-        generation = (build_id if status == "released"
-                      else _released_generation(cfg, machine))
-        state.update_machine(machine, feed=status, generation=generation,
+                       _held_issue(machine, build_id, result),
+                       issue_fingerprint(issue_key, f"angehalten {held_fp}"))
+        recorded = (build_id if status == "released"
+                    else _released_generation(cfg, machine))
+        # A failed feed may be recorded locally without being online.
+        key = "recorded_generation" if status == "failed" else "generation"
+        state.update_machine(machine, feed=status, **{key: recorded},
                              changes=len(result.changes) if result else 0,
                              **extra)
         feeds[machine] = (status, result)
@@ -694,18 +761,47 @@ def _released_generation(cfg: Config, machine: str) -> str:
     """The generation the store last recorded; "" when it cannot tell."""
     try:
         return FeedStore(cfg.feed_state_dir / machine).released_generation()
-    except RuntimeError:
+    except RunAborted:
+        raise
+    except (RuntimeError, OSError, ValueError):
         return ""
 
 
 def _feed_line(machine: str, entry: dict) -> str:
     """One machine's feed status as the run state recorded it."""
     line = f"{machine}: {entry.get('feed', '?')}"
+    if entry.get("recorded_generation"):
+        line += f", aufgezeichnete Generation {entry['recorded_generation']}"
+    elif entry.get("generation"):
+        line += f", Generation {entry['generation']}"
     if entry.get("error"):
         line += f" - {entry['error']}"
     if entry.get("fingerprint"):
         line += f" (Fingerabdruck {entry['fingerprint']})"
     return line
+
+
+def _cleanup_lines(cleanup: list[str]) -> list[str]:
+    """Mail lines for what could not be removed; none when all went."""
+    if not cleanup:
+        return []
+    return ["", "Aufraeumen fehlgeschlagen (Feeds und Release bleiben, wie "
+                "sie sind):", *(f"  {error}" for error in cleanup)]
+
+
+def _cleanup_state(cleanup: list[str]) -> dict:
+    return {"cleanup_errors": cleanup} if cleanup else {}
+
+
+def _note_cleanup(run_dir: Path, cleanup: list[str]) -> None:
+    """Keep what could not be removed in the run's cleanup.log."""
+    if not cleanup:
+        return
+    try:
+        (run_dir / "cleanup.log").write_text(
+            "".join(f"{error}\n" for error in cleanup), encoding="utf-8")
+    except OSError:
+        pass  # the state and the mail carry the same lines
 
 
 def _feed_summary(state: BuildState) -> str:
@@ -717,7 +813,8 @@ def _feed_summary(state: BuildState) -> str:
 
 def _packages_mail(build_id: str,
                    feeds: dict[str, tuple[str, GuardResult | None]],
-                   build_failed: list[str], state: BuildState) -> str:
+                   build_failed: list[str], state: BuildState,
+                   cleanup: list[str] | None = None) -> str:
     """Per machine the feed status, its generation and what changed."""
     machines = state.read()["machines"]
     lines = [f"Paketlauf {build_id}", ""]
@@ -725,8 +822,7 @@ def _packages_mail(build_id: str,
         lines += [f"{machine}: Build fehlgeschlagen", ""]
     for machine, (status, result) in sorted(feeds.items()):
         entry = machines.get(machine, {"feed": status})
-        lines.append(f"{_feed_line(machine, entry)}, "
-                     f"Generation {entry.get('generation') or '-'}")
+        lines.append(_feed_line(machine, entry))
         changes = list(result.changes) if result else []
         for change in changes[:MAIL_CHANGES]:
             lines.append(f"  {change.package} {change.old or '(neu)'} -> "
@@ -734,6 +830,7 @@ def _packages_mail(build_id: str,
         if len(changes) > MAIL_CHANGES:
             lines.append(f"  ... und {len(changes) - MAIL_CHANGES} weitere")
         lines.append("")
+    lines += _cleanup_lines(cleanup or [])
     return "\n".join(lines)
 
 
@@ -767,30 +864,57 @@ def _remove(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+def _removed(paths, parent: Path | None = None) -> list[str]:
+    """Remove paths, then parent when it is empty; return what failed.
+
+    A removal that fails is reported, never raised: it must not undo or
+    hide a feed that is online or stop the release of other machines.
+    """
+    errors = []
+    for path in paths:
+        try:
+            _remove(path)
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+    if parent is not None:
+        try:
+            if not any(parent.iterdir()):
+                parent.rmdir()
+        except OSError as exc:
+            errors.append(f"{parent}: {exc}")
+    return errors
+
+
 def _drop_staged_feeds(feed_dir: Path,
                        feeds: dict[str, tuple[str, GuardResult | None]]
-                       ) -> None:
-    """Remove the staged feeds that are online; held or failed ones stay."""
-    if not feed_dir.is_dir():
-        return
-    for staged in feed_dir.iterdir():
-        status = feeds.get(staged.name, ("", None))[0]
-        if status in FEED_OK:
-            _remove(staged)
-    if not any(feed_dir.iterdir()):
-        feed_dir.rmdir()
+                       ) -> list[str]:
+    """Remove the staged feeds that are online; held or failed ones stay.
+
+    Returns what could not be removed.
+    """
+    try:
+        if not feed_dir.is_dir():
+            return []
+        online = [staged for staged in sorted(feed_dir.iterdir())
+                  if feeds.get(staged.name, ("", None))[0] in FEED_OK]
+    except OSError as exc:
+        return [f"{feed_dir}: {exc}"]
+    return _removed(online, feed_dir)
 
 
-def _remove_run_artefacts(cfg: Config, build_id: str) -> None:
-    """Remove a packages-only run's artefacts except its kept staged feeds."""
+def _remove_run_artefacts(cfg: Config, build_id: str) -> list[str]:
+    """Remove a packages-only run's artefacts except its kept staged feeds.
+
+    Returns what could not be removed.
+    """
     root = cfg.artifacts_dir / build_id
-    if not root.is_dir() or root.is_symlink():
-        return
-    for path in root.iterdir():
-        if path.name != "feed":
-            _remove(path)
-    if not any(root.iterdir()):
-        root.rmdir()
+    try:
+        if not root.is_dir() or root.is_symlink():
+            return []
+        paths = [path for path in sorted(root.iterdir()) if path.name != "feed"]
+    except OSError as exc:
+        return [f"{root}: {exc}"]
+    return _removed(paths, root)
 
 
 def _state_mode(cfg: Config, build_id: str) -> str | None:
@@ -803,22 +927,31 @@ def _state_mode(cfg: Config, build_id: str) -> str | None:
     return run_mode(data) if isinstance(data, dict) else None
 
 
-def _prune_package_runs(cfg: Config, build_id: str) -> None:
-    """Remove artefact directories of older packages-only runs.
+def _prune_old_runs(cfg: Config, build_id: str) -> list[str]:
+    """Remove artefact directories of older packages-only runs and rollbacks.
 
     Only real directories directly below artifacts_dir that are named by a
-    build id and whose state file says "packages"; the newest
-    KEEP_PACKAGE_RUNS of them stay.
+    build id: those whose state file says "packages", and those a rollback
+    that failed left with ROLLBACK_STAGE in them. The newest
+    KEEP_PACKAGE_RUNS of each kind stay. Returns what could not be removed.
     """
     root = cfg.artifacts_dir
-    if not root.is_dir():
-        return
-    runs = sorted(path for path in root.iterdir()
-                  if path.name != build_id and _BUILD_ID.fullmatch(path.name)
-                  and path.is_dir() and not path.is_symlink()
-                  and _state_mode(cfg, path.name) == "packages")
-    for path in runs[:max(len(runs) - KEEP_PACKAGE_RUNS, 0)]:
-        shutil.rmtree(path)
+    kinds: dict[str, list[Path]] = {"packages": [], "rollback": []}
+    try:
+        if not root.is_dir():
+            return []
+        for path in sorted(root.iterdir()):
+            if (path.name == build_id or not _BUILD_ID.fullmatch(path.name)
+                    or not path.is_dir() or path.is_symlink()):
+                continue
+            if (path / ROLLBACK_STAGE).is_file():
+                kinds["rollback"].append(path)
+            elif _state_mode(cfg, path.name) == "packages":
+                kinds["packages"].append(path)
+    except OSError as exc:
+        return [f"{root}: {exc}"]
+    return _removed(path for paths in kinds.values()
+                    for path in paths[:max(len(paths) - KEEP_PACKAGE_RUNS, 0)])
 
 
 def run(cfg: Config, today: date, dry_run: bool = False,

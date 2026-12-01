@@ -20,6 +20,13 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _MONTH = re.compile(r"\d{4}\.\d{2}")
 
 
+def feed_line_problem(line: str) -> str | None:
+    """Reject a feed line that is not a plain directory name or a month."""
+    if not _NAME.fullmatch(line) or _MONTH.fullmatch(line):
+        return "TUXBOX_FEED_LINE fehlt oder ist ungueltig"
+    return None
+
+
 def feed_dest_path(dest: str) -> str:
     """The path part of an rsync destination.
 
@@ -75,9 +82,9 @@ def feed_config_problem(cfg: Config) -> str | None:
     else:
         if not address.is_global:
             return "TUXBOX_FEED_BASE_URL darf keine private IP enthalten"
-    if (not _NAME.fullmatch(cfg.feed_line) or
-            _MONTH.fullmatch(cfg.feed_line)):
-        return "TUXBOX_FEED_LINE fehlt oder ist ungueltig"
+    problem = feed_line_problem(cfg.feed_line)
+    if problem:
+        return problem
     if not _NAME.fullmatch(cfg.pr_authority):
         return "TUXBOX_PR_AUTHORITY fehlt oder ist ungueltig"
     return None

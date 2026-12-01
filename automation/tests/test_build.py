@@ -203,6 +203,25 @@ def test_an_aborted_build_takes_its_container_with_it(tmp_path, monkeypatch):
         f"the container was left running: {calls}"
 
 
+def test_a_build_removes_a_leftover_container_before_it_starts(tmp_path,
+                                                               monkeypatch):
+    # A killed runner leaves its container running; starting beside it
+    # fails on the name, and the failure branch would then delete the
+    # TMPDIR that container still uses.
+    cfg = _local_config(tmp_path)
+    calls: list = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
+    build_machine(cfg, Machine("hd51", "mutant51"), tmp_path / "hd51.log")
+    assert [cmd[:3] for cmd in calls] == [["docker", "rm", "-f"],
+                                          ["docker", "run", "--rm"]]
+    assert calls[0][3] == "tuxbox-build-hd51"
+
+
 def test_an_idle_trigger_is_woken_before_giving_up(tmp_path, monkeypatch):
     # After a reboot the automount is always just a trigger until someone
     # touches it. Refusing the mirror at that point would drop it for the

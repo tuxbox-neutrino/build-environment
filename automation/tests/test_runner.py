@@ -16,6 +16,7 @@ from tuxbox_release.runner import (should_power_off, preflight, PHASES,
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.feedguard import fingerprint
 from tuxbox_release.feedstore import FeedStore
+from tuxbox_release.notify import issue_fingerprint
 from tuxbox_release.state import BuildState, last_state
 
 #: The real update step; _prepared_config replaces it for most tests.
@@ -859,14 +860,15 @@ class LineRun:
         self.line.install(monkeypatch)
         self.specs = {m: _spec() for m in machines}
         self.build_rc = {m: 0 for m in machines}
+        self.log_text = {m: "NOTE: start\nERROR: do_compile failed "
+                            "GH_TOKEN=abc\n" for m in machines}
         self.mails, self.issues, self.published, self.events = [], [], [], []
         self.deploy: dict[str, Path] = {}
 
         def build(cfg, machine, log_path, feed_url=""):
             self.events.append(("build", machine.machine))
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_path.write_text("NOTE: start\nERROR: do_compile failed "
-                                "GH_TOKEN=abc\n")
+            log_path.write_text(self.log_text[machine.machine])
             return self.build_rc[machine.machine]
 
         def collect(cfg, machine, dest):
@@ -947,6 +949,8 @@ def test_a_failed_upload_spares_the_other_machine(tmp_path, monkeypatch):
     assert "Feed-Upload hd51 fehlgeschlagen" in body and ID1 in body
     assert "feed-host" not in body, "the upload host went into a public issue"
     assert str(tmp_path) not in body
+    assert ("**Ohne Image:** hd51 – der Paketfeed ließ sich nicht "
+            "veröffentlichen.") in release["notes"]
     machines = lr.machines(ID1)
     assert machines["hd51"]["feed"] == "failed"
     assert machines["hd60"]["feed"] == "released"
@@ -962,14 +966,18 @@ def test_a_held_machine_gets_no_image_release(tmp_path, monkeypatch):
     assert lr.run(ID1) == 2
     [release] = lr.published
     assert _asset_names(release) == ["SHA256SUMS", "tuxbox-image-hd60_multi.zip"]
-    assert "hd51" in release["notes"], "the held machine is not named"
+    assert ("**Ohne Image:** hd51 – der Paketfeed wurde angehalten"
+            in release["notes"]), "the held machine is not named"
+    assert "Nicht gebaut" not in release["notes"]
     [(title, body, issue_fp)] = lr.issues
     assert title == "[feed] hd51 angehalten"
     assert "backwards" in body and "9.0-r0" in body and "1.0-r0" in body
     assert "nicht freigebbar" in body and "tuxbox-release approve" not in body
     machines = lr.machines(ID1)
     assert machines["hd51"]["feed"] == "held"
-    assert machines["hd51"]["fingerprint"] == issue_fp
+    held_fp = machines["hd51"]["fingerprint"]
+    assert f"`{held_fp}`" in body
+    assert issue_fp == issue_fingerprint("4.0/hd51", f"angehalten {held_fp}")
     assert machines["hd51"]["findings"][0]["kind"] == "backwards"
     assert machines["hd60"]["feed"] == "released"
     # The held feed stays for diagnosis, the released one is gone.
@@ -1014,9 +1022,10 @@ def test_a_held_approvable_machine_names_the_approval_command(tmp_path,
                            "filename": "c_1.0-r0_all.ipk",
                            "architecture": "all"}})
     lr.run(ID1, packages_only=True)
-    [(_, body, issue_fp)] = lr.issues
+    [(_, body, _)] = lr.issues
     assert "vanished" in body
-    assert (f"tuxbox-release approve --machine hd51 --fingerprint {issue_fp}"
+    held_fp = lr.machines(ID1)["hd51"]["fingerprint"]
+    assert (f"tuxbox-release approve --machine hd51 --fingerprint {held_fp}"
             in body)
 
 
@@ -1184,6 +1193,201 @@ def test_sigterm_during_a_feed_release_stops_the_run(tmp_path, monkeypatch):
     assert lr.run(ID1, aborts=True) == 1
     assert lr.published == [] and lr.issues == []
     assert "SIGTERM" in lr.mails[-1][1]
+
+
+# --- one machine's failure stays with that machine -----------------------------
+
+@pytest.mark.parametrize("error", [OSError(28, "No space left on device"),
+                                   ValueError("kaputt"),
+                                   UnicodeDecodeError("utf-8", b"\xff", 0, 1,
+                                                      "invalid start byte")])
+def test_a_staging_error_of_one_machine_spares_the_other(tmp_path,
+                                                        monkeypatch, error):
+    lr = LineRun(tmp_path, monkeypatch)
+    real = runner_module.collect_feed
+
+    def collect(deploy_ipk, dest):
+        if dest.name == "hd51":
+            raise error
+        return real(deploy_ipk, dest)
+    monkeypatch.setattr("tuxbox_release.runner.collect_feed", collect)
+    assert lr.run(ID1) == 2
+    assert lr.line.pointer == {"hd60": ID1}
+    [release] = lr.published
+    assert _asset_names(release) == ["SHA256SUMS", "tuxbox-image-hd60_multi.zip"]
+    [(title, body, _)] = lr.issues
+    assert title == "[feed] hd51 fehlgeschlagen"
+    assert "Feed-Staging fuer hd51 fehlgeschlagen" in body
+    assert {m: e["feed"] for m, e in lr.machines(ID1).items()} == {
+        "hd51": "failed", "hd60": "released"}
+
+
+def test_sigterm_while_staging_stops_the_run(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+
+    def interrupted(*a):
+        raise runner_module.RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr("tuxbox_release.runner.collect_feed", interrupted)
+    assert lr.run(ID1, aborts=True) == 1
+    assert lr.published == [] and lr.line.uploads == []
+
+
+def test_reading_the_recorded_generation_lets_an_abort_through(tmp_path,
+                                                              monkeypatch):
+    cfg = _line_config(tmp_path)
+
+    def aborted(self):
+        raise runner_module.RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr(FeedStore, "released_generation", aborted)
+    with pytest.raises(runner_module.RunAborted):
+        runner_module._released_generation(cfg, "hd51")
+
+    def broken(self):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(FeedStore, "released_generation", broken)
+    assert runner_module._released_generation(cfg, "hd51") == ""
+
+
+def _cleanup_fails(monkeypatch) -> None:
+    def broken(path):
+        raise OSError(30, "Read-only file system", str(path))
+    monkeypatch.setattr("tuxbox_release.runner._remove", broken)
+
+
+def test_a_cleanup_error_keeps_the_release_and_is_mailed(tmp_path,
+                                                         monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    _cleanup_fails(monkeypatch)
+    assert lr.run(ID1) == 0
+    assert lr.line.pointer == {"hd51": ID1, "hd60": ID1}
+    [release] = lr.published
+    assert _asset_names(release) == ["SHA256SUMS",
+                                     "tuxbox-image-hd51_multi.zip",
+                                     "tuxbox-image-hd60_multi.zip"]
+    assert {m: e["feed"] for m, e in lr.machines(ID1).items()} == {
+        "hd51": "released", "hd60": "released"}
+    subject, body = lr.mails[-1]
+    assert "Monatsbuild" in subject and "Read-only file system" in body
+    phases = {p["phase"]: p for p in last_state(lr.cfg.state_dir)["phases"]}
+    assert phases["publish"]["status"] == "ok"
+    assert any("Read-only file system" in error
+               for error in phases["publish"]["cleanup_errors"])
+    assert "Read-only file system" in (lr.cfg.runs_dir / ID1 /
+                                       "cleanup.log").read_text()
+
+
+def test_a_cleanup_error_of_an_unchanged_package_run_is_mailed(tmp_path,
+                                                               monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    assert lr.run(ID1, packages_only=True) == 0
+    lr.mails.clear()
+    _cleanup_fails(monkeypatch)
+    assert lr.run(ID2, packages_only=True) == 0
+    assert lr.machines(ID2)["hd51"]["feed"] == "unchanged"
+    [(_, body)] = lr.mails
+    assert "Read-only file system" in body
+
+
+def test_housekeeping_comes_before_the_space_check(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    old = [f"202610{day:02d}T060000Z" for day in range(1, 6)]
+    for build_id in old:
+        BuildState(lr.cfg.state_dir, build_id, mode="packages")
+        (lr.cfg.artifacts_dir / build_id / "feed" / "hd51").mkdir(parents=True)
+    monkeypatch.setattr("tuxbox_release.runner.free_gb",
+                        lambda path: MIN_FREE_GB - 1)
+    assert lr.run(ID1, packages_only=True) == 1
+    assert sorted(p.name for p in lr.cfg.artifacts_dir.iterdir()) == old[2:]
+
+
+def test_housekeeping_keeps_three_stages_of_failed_rollbacks(tmp_path,
+                                                            monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    stages = [f"202610{day:02d}T120000Z" for day in range(1, 6)]
+    for build_id in stages:
+        root = lr.cfg.artifacts_dir / build_id
+        (root / "feed" / "hd51").mkdir(parents=True)
+        (root / runner_module.ROLLBACK_STAGE).write_text(f"hd51 {ID1}\n")
+    old = [f"202609{day:02d}T060000Z" for day in range(1, 6)]
+    for build_id in old:
+        BuildState(lr.cfg.state_dir, build_id, mode="packages")
+        (lr.cfg.artifacts_dir / build_id / "feed").mkdir(parents=True)
+    unmarked = lr.cfg.artifacts_dir / "20260801T120000Z"
+    (unmarked / "feed").mkdir(parents=True)
+    lr.run(ID1, packages_only=True)
+    assert sorted(p.name for p in lr.cfg.artifacts_dir.iterdir()) == sorted(
+        [unmarked.name, *old[2:], *stages[2:]])
+
+
+def test_a_feed_failed_after_its_record_names_the_recorded_generation(
+        tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    lr.line.fail_switch.add("hd51")
+    assert lr.run(ID1, packages_only=True) == 2
+    entry = lr.machines(ID1)["hd51"]
+    assert entry["feed"] == "failed" and entry["recorded_generation"] == ID1
+    assert "generation" not in entry
+    [(_, body)] = lr.mails
+    assert f"aufgezeichnete Generation {ID1}" in body
+
+
+# --- text that becomes public ---------------------------------------------------
+
+def test_public_issues_carry_no_private_names_or_secrets(tmp_path,
+                                                        monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    mirror = lr.cfg.work_root / "mirror" / "sstate"
+    lr.cfg = Config(**{**lr.cfg.__dict__,
+                       "feed_dest": "builder@feed-host:/srv/feed/",
+                       "mirrors": (str(mirror),)})
+    lr.build_rc["hd51"] = 1
+    lr.log_text["hd51"] = (
+        f"ERROR: fetching {mirror}/ab/sstate.tgz failed\n"
+        "ERROR: ssh: connect to host feed-host port 22: Connection refused\n"
+        "ERROR: rsync to builder@feed-host:/srv/feed/4.0/ failed\n"
+        'ERROR: export PASSWORD="two words secret" failed\n'
+        "ERROR: tool --token abc123 failed\n"
+        "ERROR: clone https://user:s3cr3t@git.example.org/x failed\n")
+    lr.line.fail_upload.add("hd60")
+    assert lr.run(ID1) == 1
+    titles = sorted(title for title, _, _ in lr.issues)
+    assert titles == ["[build] hd51 fehlgeschlagen",
+                      "[feed] hd60 fehlgeschlagen"]
+    bodies = "\n".join(body for _, body, _ in lr.issues)
+    for private in ("feed-host", "builder@", "/srv/feed", str(tmp_path),
+                    "two words", "abc123", "s3cr3t"):
+        assert private not in bodies, private
+    assert f"<work_root>/runs/{ID1}/hd51.log" in bodies
+    assert "<feed-dest>" in bodies
+
+
+def test_two_machines_held_alike_get_an_issue_each(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    entry = {"a": {"version": "9.0-r0", "sha256": "0" * 64,
+                   "filename": "a_9.0-r0_all.ipk", "architecture": "all"}}
+    lr.hold("hd51", entry)
+    lr.hold("hd60", entry)
+    assert lr.run(ID1) == 1
+    machines = lr.machines(ID1)
+    assert machines["hd51"]["fingerprint"] == machines["hd60"]["fingerprint"]
+    [(_, _, first), (_, _, second)] = lr.issues
+    assert first != second
+
+
+def test_a_critical_log_issue_says_where_the_report_is(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+
+    def scan(cfg, machine, dest):
+        report = dest / f"build-log-scan-{machine.machine}.md"
+        report.write_text("# Build Log Scan\n")
+        return report, 2
+    monkeypatch.setattr("tuxbox_release.runner.scan_build_log", scan)
+    lr.run(ID1, packages_only=True)
+    [(title, body, _)] = lr.issues
+    assert title == "[build-log-critical] hd51"
+    assert "im Archiv des Laufs" not in body
+    assert f"<artifacts>/{ID1}/images/build-log-scan-hd51.md" in body
+    assert str(tmp_path) not in body
 
 
 # --- the checkout must be what the run claims to build -------------------------

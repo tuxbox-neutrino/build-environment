@@ -279,6 +279,23 @@ def test_the_build_timestamp_is_readable(tmp_path):
     assert "22.10.2026, 09:51 UTC" in notes
 
 
+def test_the_notes_say_why_a_box_has_no_image():
+    notes = render_notes([artifacts("hd51")], "v1-2026.10", {},
+                         failed=["hd60"], held=["h7"], feed_failed=["hd61"],
+                         labels={"h7": "Zgemma H7"})
+    assert "**Nicht gebaut:** hd60 – Build fehlgeschlagen." in notes
+    assert ("**Ohne Image:** Zgemma H7 – der Paketfeed wurde angehalten und "
+            "wartet auf eine Prüfung.") in notes
+    assert ("**Ohne Image:** hd61 – der Paketfeed ließ sich nicht "
+            "veröffentlichen.") in notes
+    assert "h7" not in notes.split("**Nicht gebaut:**")[1].split("\n")[0]
+
+
+def test_a_held_box_is_not_called_unbuilt():
+    notes = render_notes([artifacts("hd51")], "v1-2026.10", {}, held=["hd60"])
+    assert "Nicht gebaut" not in notes and "hd60" in notes
+
+
 def test_a_failed_box_is_named_by_its_label(tmp_path):
     notes = render_notes([_built(tmp_path, "hd51", "_multi.zip")], "v1-2026.10", {},
                          failed=["hd60"], labels={"hd60": "AX HD60"})

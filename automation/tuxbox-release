@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from tuxbox_release.config import Config, load_config
-from tuxbox_release.feed import feed_config_problem
+from tuxbox_release.feed import feed_config_problem, feed_line_problem
 from tuxbox_release.feedguard import is_fingerprint
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import (deadman_message, mail_subject,
@@ -87,7 +87,10 @@ def _machine_line(machine: str, info: dict) -> str:
     line = f"  {machine:<10} {info.get('status', '?')}"
     if "feed" in info:
         line += f", Feed {info['feed']}"
-        if info.get("generation"):
+        # A failed feed's generation may be recorded without being online.
+        if info.get("recorded_generation"):
+            line += f", aufgezeichnete Generation {info['recorded_generation']}"
+        elif info.get("generation"):
             line += f", Generation {info['generation']}"
         if info.get("fingerprint"):
             line += f", Fingerabdruck {info['fingerprint']}"
@@ -97,10 +100,10 @@ def _machine_line(machine: str, info: dict) -> str:
 def _feed_store_lines(cfg: Config) -> list[str]:
     """What the feed store of each configured machine holds.
 
-    Nothing before the feed settings exist and nothing for a machine
-    whose store does not exist yet.
+    Shown as soon as a line is configured, whatever the other feed
+    settings say; nothing for a machine whose store does not exist yet.
     """
-    if feed_config_problem(cfg):
+    if feed_line_problem(cfg.feed_line):
         return []
     lines = []
     for machine in (m.machine for m in cfg.machines):

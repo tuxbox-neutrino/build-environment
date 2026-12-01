@@ -16,8 +16,26 @@ from .config import Config
 GRACE_DAYS = 5
 #: An excerpt line is cut to this many characters.
 EXCERPT_WIDTH = 300
-#: A credential written as "<key>=<value>" or "<key>: <value>".
-_SECRET = re.compile(r"(?i)((?:token|secret|password|passwd|api_key)\s*[=:]\s*)\S+")
+#: A key whose value is a credential, also as the end of a longer name
+#: such as GH_TOKEN.
+_KEY = (r"[a-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|"
+        r"credentials?)")
+#: A value: quoted up to its closing quote (or the end of the line), else
+#: one word.
+_VALUE = r"(?:\"[^\"]*\"?|'[^']*'?|\S+)"
+#: "<key>=<value>" and "<key>: <value>".
+_KEY_VALUE = re.compile(rf"(?i)(\b{_KEY}\s*[=:]\s*){_VALUE}")
+#: "--<key> <value>" and "--<key>=<value>".
+_OPTION_VALUE = re.compile(rf"(?i)(--{_KEY}(?:=|\s+)){_VALUE}")
+#: The user part of a URL: "https://user:secret@host" or "https://token@host".
+_URL_USER = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
+
+
+def _masked(line: str) -> str:
+    """line with every credential replaced by ***."""
+    line = _URL_USER.sub(r"\1***@", line)
+    line = _OPTION_VALUE.sub(r"\1***", line)
+    return _KEY_VALUE.sub(r"\1***", line)
 
 
 def mail_subject(what: str) -> str:
@@ -65,9 +83,10 @@ def open_issue(cfg: Config, title: str, body: str, fingerprint: str) -> None:
 def log_excerpt(log_path: Path, limit: int = 20) -> str:
     """The last limit "ERROR:" lines of a build log, credentials masked.
 
-    The excerpt goes into a public issue, so every value that follows a
-    credential-like key is replaced by *** and each line is cut short.
-    "" when the log has no such line or cannot be read.
+    The excerpt goes into a public issue, so the value of a
+    credential-like key or option (quoted ones as a whole) and the user
+    part of a URL are replaced by *** and each line is cut short. "" when
+    the log has no such line or cannot be read.
     """
     lines: deque[str] = deque(maxlen=limit)
     try:
@@ -77,8 +96,7 @@ def log_excerpt(log_path: Path, limit: int = 20) -> str:
                     lines.append(line.rstrip("\n"))
     except OSError:
         return ""
-    return "\n".join(_SECRET.sub(r"\1***", line)[:EXCERPT_WIDTH]
-                     for line in lines)
+    return "\n".join(_masked(line)[:EXCERPT_WIDTH] for line in lines)
 
 
 def deadman_message(state: dict | None, today: date) -> str | None:

@@ -139,6 +139,10 @@ def build_machine(cfg: Config, machine: Machine, log_path: Path,
         # Same reason: docker would create a missing source as root.
         cfg.persist_dir.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    # A runner that was killed leaves its container running. Starting
+    # beside it fails on the name, and the failure branch would then
+    # delete the TMPDIR that container still builds in.
+    remove_container(machine)
     try:
         with log_path.open("wb") as log:
             process = subprocess.run(

@@ -504,14 +504,40 @@ def test_status_shows_what_each_feed_store_holds(tmp_path, cli, line,
 def test_status_names_an_unreadable_feed_store(tmp_path, cli, capsys):
     env = _env(tmp_path)
     _run_state(env)
-    root = _store(env).root
-    root.mkdir(parents=True)
-    (root / "released.json").write_text("[]")
+    states = _store(env).root / "released.d"
+    state = states / f"{ID1}.abcdefgh"
+    (state / "released").mkdir(parents=True)
+    (state / "released.json").write_text("[]")
+    (states / "current").symlink_to(state.name)
 
     assert cli.main(["status", "--env", str(env)]) == 0
 
     out = capsys.readouterr().out
     assert "  hd51       Feed-Zustand " in out and "unlesbar" in out
+
+
+def test_status_names_a_recorded_generation_as_such(tmp_path, cli, capsys):
+    env = _env(tmp_path)
+    state = _run_state(env)
+    state.machine_result("hd51", "ok")
+    state.update_machine("hd51", feed="failed", recorded_generation=ID3,
+                         changes=0, error="Feed hd51: Umschalten "
+                                         "fehlgeschlagen")
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert (f"  hd51       ok, Feed failed, aufgezeichnete Generation "
+            f"{ID3}\n") in out
+
+
+def test_status_shows_the_feed_stores_once_a_line_is_configured(tmp_path, cli,
+                                                                capsys):
+    env = _env(tmp_path, feed=False, TUXBOX_FEED_LINE="4.0")
+    _run_state(env)
+    _store(env).set_approval(FP)
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert out.endswith(f"Feed-Linie 4.0\n  hd51       Generation -, "
+                        f"Freigabe {FP}\n")
 
 
 def test_status_works_before_the_feed_settings_exist(tmp_path, cli, capsys):

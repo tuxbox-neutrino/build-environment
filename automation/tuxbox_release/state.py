@@ -112,22 +112,67 @@ def last_state(state_dir: Path, mode: str | None = None) -> dict | None:
     return None
 
 
+#: How often a lock file that vanished or was replaced while it was being
+#: locked is opened and locked again.
+LOCK_ATTEMPTS = 5
+
+
+def _same_file(handle, path: Path) -> bool:
+    """True while path still names the file handle has open."""
+    try:
+        on_disk = os.stat(path)
+    except FileNotFoundError:
+        return False
+    opened = os.fstat(handle.fileno())
+    return (on_disk.st_dev, on_disk.st_ino) == (opened.st_dev, opened.st_ino)
+
+
+def _locked_handle(lock_path: Path):
+    """Open and lock the file lock_path names, without changing it.
+
+    A holder removes the file before it unlocks, so a file locked here may
+    already be gone or replaced by the time the lock is granted; locking it
+    would let two runs go on side by side. Such a file is dropped and the
+    lock tried again.
+    """
+    for _ in range(LOCK_ATTEMPTS):
+        # "a" creates a missing file and never truncates the holder's PID.
+        handle = lock_path.open("a")
+        try:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError(
+                    f"Ein Build läuft bereits (Sperre: {lock_path})") from exc
+            if _same_file(handle, lock_path):
+                return handle
+        except BaseException:
+            handle.close()
+            raise
+        handle.close()
+    raise RuntimeError(f"Sperre {lock_path} wurde beim Belegen "
+                       f"{LOCK_ATTEMPTS}-mal ersetzt")
+
+
 @contextmanager
 def acquire_lock(state_dir: Path):
-    """Refuse to start while another run holds the lock."""
+    """Refuse to start while another run holds the lock.
+
+    Only the holder writes run.lock: it puts its PID in and removes the
+    file while it still holds the lock. A refused attempt leaves the file
+    as it is; a file nobody holds (a killed run) is taken over.
+    """
     Path(state_dir).mkdir(parents=True, exist_ok=True)
     lock_path = Path(state_dir) / "run.lock"
-    handle = lock_path.open("w")
+    handle = _locked_handle(lock_path)
     try:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError(
-                f"Ein Build läuft bereits (Sperre: {lock_path})") from exc
+        handle.truncate(0)
         handle.write(f"{os.getpid()}\n")
         handle.flush()
         yield lock_path
     finally:
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        handle.close()
-        lock_path.unlink(missing_ok=True)
+        try:
+            lock_path.unlink(missing_ok=True)
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            handle.close()

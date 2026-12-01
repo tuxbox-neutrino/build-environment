@@ -1,4 +1,10 @@
+import fcntl
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 from tuxbox_release.state import BuildState, new_build_id, acquire_lock, last_state
 
@@ -103,3 +109,113 @@ def test_update_machine_adds_to_the_entry(tmp_path):
     entry = state.read()["machines"]["hd51"]
     assert entry["status"] == "ok" and entry["image_version"] == "4.0.35.501"
     assert entry["feed"] == "released" and entry["changes"] == 3
+
+
+# --- the run lock between processes -------------------------------------------
+
+HOLDER = """
+import sys
+sys.path.insert(0, {automation!r})
+from tuxbox_release.state import acquire_lock
+with acquire_lock({state_dir!r}):
+    print("locked", flush=True)
+    sys.stdin.readline()
+"""
+
+
+@pytest.fixture
+def holder(tmp_path):
+    """Another process that holds the lock until its stdin gets a line."""
+    automation = str(Path(__file__).resolve().parent.parent)
+    proc = subprocess.Popen(
+        [sys.executable, "-c",
+         HOLDER.format(automation=automation, state_dir=str(tmp_path))],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline() == "locked\n"
+    yield proc
+    if proc.poll() is None:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+
+
+def _leave(proc) -> None:
+    proc.stdin.write("\n")
+    proc.stdin.flush()
+    assert proc.wait(timeout=30) == 0
+
+
+def test_a_refused_attempt_leaves_the_holders_file_and_pid(tmp_path, holder):
+    lock = tmp_path / "run.lock"
+    assert lock.read_text() == f"{holder.pid}\n"
+    with pytest.raises(RuntimeError, match=r"^Ein Build läuft bereits "
+                                           r"\(Sperre: .*run\.lock\)$"):
+        with acquire_lock(tmp_path):
+            pass
+    assert lock.read_text() == f"{holder.pid}\n"
+    # The holder still holds it: a third attempt is refused as well.
+    with pytest.raises(RuntimeError, match="läuft bereits"):
+        with acquire_lock(tmp_path):
+            pass
+    assert lock.read_text() == f"{holder.pid}\n"
+    _leave(holder)
+    assert not lock.exists()
+
+
+def test_a_leftover_lock_file_without_a_holder_is_taken_over(tmp_path):
+    lock = tmp_path / "run.lock"
+    lock.write_text("4242\n")
+    with acquire_lock(tmp_path) as path:
+        assert path == lock and lock.read_text() == f"{os.getpid()}\n"
+    assert not lock.exists()
+
+
+def test_the_holder_removes_the_file_before_it_unlocks(tmp_path, monkeypatch):
+    lock = tmp_path / "run.lock"
+    real = fcntl.flock
+    seen = []
+
+    def flock(handle, operation):
+        if operation == fcntl.LOCK_UN:
+            seen.append(lock.exists())
+        return real(handle, operation)
+    monkeypatch.setattr("tuxbox_release.state.fcntl.flock", flock)
+    with acquire_lock(tmp_path):
+        pass
+    assert seen == [False]
+
+
+def _replacing_flock(monkeypatch, lock: Path, times: int) -> list:
+    """flock that puts a new file under the lock's name before locking."""
+    real = fcntl.flock
+    replaced = []
+
+    def flock(handle, operation):
+        if operation & fcntl.LOCK_EX and len(replaced) < times:
+            lock.unlink()
+            lock.write_text("")
+            replaced.append(os.stat(lock).st_ino)
+        return real(handle, operation)
+    monkeypatch.setattr("tuxbox_release.state.fcntl.flock", flock)
+    return replaced
+
+
+def test_a_lock_file_replaced_before_locking_is_locked_again(tmp_path,
+                                                             monkeypatch):
+    lock = tmp_path / "run.lock"
+    replaced = _replacing_flock(monkeypatch, lock, times=1)
+    with acquire_lock(tmp_path):
+        # The PID went into the file on disk, not into the replaced one.
+        assert len(replaced) == 1
+        assert os.stat(lock).st_ino == replaced[0]
+        assert lock.read_text() == f"{os.getpid()}\n"
+    assert not lock.exists()
+
+
+def test_a_lock_file_that_keeps_being_replaced_is_given_up(tmp_path,
+                                                           monkeypatch):
+    lock = tmp_path / "run.lock"
+    replaced = _replacing_flock(monkeypatch, lock, times=100)
+    with pytest.raises(RuntimeError, match="Sperre"):
+        with acquire_lock(tmp_path):
+            pass
+    assert 1 < len(replaced) < 100

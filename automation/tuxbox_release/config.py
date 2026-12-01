@@ -33,12 +33,21 @@ class Config:
     mirrors: tuple[str, ...] = ()
     appimage_repo: str = ""
     release_repo: str = ""
-    #: Public base of the package feed as the boxes reach it (http: opkg on
-    #: the box has no TLS), and the rsync destination it is uploaded to.
-    #: Both are mandatory for a real release run; never bake cli.py's local
-    #: container address into a public image.
+    #: Public base of the package feed as the boxes reach it (https), and
+    #: the rsync destination it is uploaded to. Both are mandatory for a real
+    #: release run; never bake cli.py's local container address into a
+    #: public image.
     feed_base_url: str = ""
     feed_dest: str = ""
+    #: Directory under the feed base that holds one version line's feed.
+    feed_line: str = ""
+    #: Names the PR database a published feed was numbered with. A feed
+    #: stays consistent only while the same database numbers its packages.
+    pr_authority: str = ""
+    #: How long superseded feed generations are kept, and how many package
+    #: changes one publication may carry.
+    feed_keep_days: int = 60
+    feed_change_limit: int = 300
 
     @property
     def publish_repo(self) -> str:
@@ -58,6 +67,16 @@ class Config:
     @property
     def state_dir(self) -> Path:
         return self.work_root / "state"
+
+    @property
+    def persist_dir(self) -> Path:
+        """The PR database the builds number their packages with."""
+        return self.state_dir / "persist"
+
+    @property
+    def feed_state_dir(self) -> Path:
+        """Bookkeeping of the published feed of the configured line."""
+        return self.state_dir / "feed" / self.feed_line
 
     @property
     def runs_dir(self) -> Path:
@@ -92,6 +111,16 @@ def _parse_mirrors(raw: str) -> tuple[str, ...]:
     builds without the extra cache.
     """
     return tuple(entry.strip() for entry in raw.split(",") if entry.strip())
+
+
+def _parse_count(values: dict[str, str], key: str, default: int) -> int:
+    """A non-negative integer setting; an unreadable one is an error, not a default."""
+    if key not in values:
+        return default
+    raw = values[key]
+    if not (raw.isascii() and raw.isdigit()):
+        raise ValueError(f"{key} must be a non-negative integer, got {raw!r}")
+    return int(raw)
 
 
 def load_config(path: Path, require_secrets: bool = True) -> Config:
@@ -139,4 +168,8 @@ def load_config(path: Path, require_secrets: bool = True) -> Config:
         release_repo=values.get("TUXBOX_RELEASE_REPO", ""),
         feed_base_url=values.get("TUXBOX_FEED_BASE_URL", ""),
         feed_dest=values.get("TUXBOX_FEED_DEST", ""),
+        feed_line=values.get("TUXBOX_FEED_LINE", ""),
+        pr_authority=values.get("TUXBOX_PR_AUTHORITY", ""),
+        feed_keep_days=_parse_count(values, "TUXBOX_FEED_KEEP_DAYS", 60),
+        feed_change_limit=_parse_count(values, "TUXBOX_FEED_CHANGE_LIMIT", 300),
     )

@@ -296,10 +296,10 @@ def test_the_download_table_offers_image_and_recovery_only(tmp_path):
     assert "Root-Dateisystem" not in notes
 
 
-def test_the_notes_name_the_package_feed_of_the_release():
+def test_the_notes_name_the_package_feed_of_the_line():
     notes = render_notes([artifacts()], "v1-2026.11", {},
-                         feed="http://feed.example.org/ipk/2026.11/")
-    assert "`http://feed.example.org/ipk/2026.11/<box>/`" in notes
+                         feed="https://feed.example.org/ipk/4.0/")
+    assert "`https://feed.example.org/ipk/4.0/<box>/`" in notes
 
 
 def test_without_a_feed_the_notes_do_not_mention_one():

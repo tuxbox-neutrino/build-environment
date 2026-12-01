@@ -1,13 +1,13 @@
-"""The opkg package feed that belongs to one release."""
+"""The opkg package feed of one version line."""
 from __future__ import annotations
 
 import hashlib
 import ipaddress
+import re
 import shutil
 import subprocess
 import tarfile
 import zipfile
-from datetime import date
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
@@ -21,6 +21,11 @@ IO_TIMEOUT = 120
 #: And the whole upload of one machine after this long.
 UPLOAD_TIMEOUT = 3600
 VERIFY_TIMEOUT = 15
+#: A feed line or PR authority names a directory or a database; neither may
+#: start with a dot or contain a separator.
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+#: A calendar month names a release, not a version line.
+_MONTH = re.compile(r"\d{4}\.\d{2}")
 
 
 def feed_config_problem(cfg: Config) -> str | None:
@@ -31,10 +36,10 @@ def feed_config_problem(cfg: Config) -> str | None:
         url = urlsplit(cfg.feed_base_url)
         url.port  # Accessing it rejects malformed port numbers.
     except ValueError:
-        return "TUXBOX_FEED_BASE_URL ist keine gueltige HTTP-URL"
-    if (url.scheme != "http" or not url.hostname or url.username or
+        return "TUXBOX_FEED_BASE_URL ist keine gueltige HTTPS-URL"
+    if (url.scheme != "https" or not url.hostname or url.username or
             url.password or url.query or url.fragment):
-        return "TUXBOX_FEED_BASE_URL muss eine oeffentliche HTTP-URL sein"
+        return "TUXBOX_FEED_BASE_URL muss eine oeffentliche HTTPS-URL sein"
     host = url.hostname.lower()
     if "." not in host or host.endswith((".local", ".lan", ".internal",
                                            ".home.arpa", ".fritz.box")):
@@ -46,17 +51,23 @@ def feed_config_problem(cfg: Config) -> str | None:
     else:
         if not address.is_global:
             return "TUXBOX_FEED_BASE_URL darf keine private IP enthalten"
+    if (not _NAME.fullmatch(cfg.feed_line) or
+            _MONTH.fullmatch(cfg.feed_line)):
+        return "TUXBOX_FEED_LINE fehlt oder ist ungueltig"
+    if not _NAME.fullmatch(cfg.pr_authority):
+        return "TUXBOX_PR_AUTHORITY fehlt oder ist ungueltig"
     return None
 
 
-def release_dir(when: date) -> str:
-    """YYYY.MM - the month part of the release tag, so image and feed agree."""
-    return f"{when.year}.{when.month:02d}"
+def image_feed_url(cfg: Config, machine: str) -> str:
+    """Where an image of this line looks for its packages."""
+    return f"{cfg.feed_base_url.rstrip('/')}/{cfg.feed_line}/{machine}"
 
 
-def image_feed_url(cfg: Config, release: str, machine: str) -> str:
-    """Where the image built today will look for its packages."""
-    return f"{cfg.feed_base_url.rstrip('/')}/{release}/{machine}"
+def generation_url(cfg: Config, machine: str, build_id: str) -> str:
+    """Where the packages of one build are kept, apart from the line's feed."""
+    return (f"{cfg.feed_base_url.rstrip('/')}/{cfg.feed_line}/.gen/"
+            f"{machine}/{build_id}")
 
 
 def verify_image_feed(image: Path, feed_url: str,
@@ -127,14 +138,14 @@ def _rsync(source: Path, target: str, extra: list[str]) -> list[str]:
             f"--timeout={IO_TIMEOUT}", *extra, f"{source}/", target]
 
 
-def upload_feed(cfg: Config, release: str, machine: str, source: Path) -> None:
+def upload_feed(cfg: Config, machine: str, source: Path) -> None:
     """Upload one machine's feed: packages first, then the indexes.
 
     A box reading the index while the upload runs must never find a package
     named there that is not on the server yet. Raises RuntimeError on any
     failure; the caller decides whether that stops the release.
     """
-    target = f"{cfg.feed_dest}{release}/{machine}/"
+    target = f"{cfg.feed_dest}{cfg.feed_line}/{machine}/"
     for extra in (["--exclude=Packages*"], ["--delete-after"]):
         try:
             result = subprocess.run(_rsync(source, target, extra),
@@ -148,8 +159,7 @@ def upload_feed(cfg: Config, release: str, machine: str, source: Path) -> None:
                 f"{result.stderr.strip()[-300:]}")
 
 
-def verify_feed_online(cfg: Config, release: str, machine: str,
-                       source: Path) -> None:
+def verify_feed_online(cfg: Config, machine: str, source: Path) -> None:
     """Check the public URL after upload, before publishing its image.
 
     Every staged architecture needs an index and at least one package. The
@@ -159,7 +169,7 @@ def verify_feed_online(cfg: Config, release: str, machine: str,
     arch_dirs = sorted(p for p in source.iterdir() if p.is_dir())
     if not arch_dirs:
         raise RuntimeError(f"Feed {machine}: keine Architekturverzeichnisse")
-    base = image_feed_url(cfg, release, machine)
+    base = image_feed_url(cfg, machine)
     for arch_dir in arch_dirs:
         index = arch_dir / "Packages.gz"
         packages = sorted(arch_dir.glob("*.ipk"))

@@ -14,8 +14,7 @@ from .collect import (archive_release, collect_machine, scan_build_log,
                       write_sha256sums)
 from .config import Config
 from .feed import (collect_feed, feed_config_problem, image_feed_url,
-                   release_dir, upload_feed, verify_feed_online,
-                   verify_image_feed)
+                   upload_feed, verify_feed_online, verify_image_feed)
 from .notes import (fetch_appimage, package_diff, previous_package_list,
                     previous_package_sections, read_package_list,
                     render_notes, source_url, write_package_list,
@@ -150,7 +149,6 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     artefact_dir = cfg.artifacts_dir / build_id / "images"
     # The feed is staged beside the images and leaves once it is online.
     feed_dir = cfg.artifacts_dir / build_id / "feed"
-    release = release_dir(today)
     built, failed, results, diffs = [], [], [], {}
     sections: dict[str, dict[str, str]] = {}
 
@@ -165,7 +163,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
             continue
 
         log_path = run_dir / f"{machine.machine}.log"
-        feed_url = image_feed_url(cfg, release, machine.machine)
+        feed_url = image_feed_url(cfg, machine.machine)
         code = build_machine(cfg, machine, log_path, feed_url=feed_url)
         if code != 0:
             failed.append(machine)
@@ -239,7 +237,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                  asset_count=len(assets))
 
     state.start("publish")
-    feed_status = _publish_feed(cfg, release, feed_dir,
+    feed_status = _publish_feed(cfg, feed_dir,
                                 {r.machine: r.assets[0] for r in results},
                                 dry_run)
     feed_online = bool(feed_status) and all(s == "ok" for s in feed_status.values())
@@ -252,7 +250,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                          sections=sections,
                          release_repo=cfg.publish_repo,
                          labels={m.machine: m.display_name for m in cfg.machines},
-                         feed=f"{cfg.feed_base_url.rstrip('/')}/{release}/"
+                         feed=f"{cfg.feed_base_url.rstrip('/')}/{cfg.feed_line}/"
                          if feed_online else "")
     url = publish(cfg, tag, notes, assets, commit, dry_run=dry_run,
                   keep_draft=keep_draft)
@@ -271,7 +269,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     return 0 if not failed else 2
 
 
-def _publish_feed(cfg: Config, release: str, feed_dir: Path,
+def _publish_feed(cfg: Config, feed_dir: Path,
                   images: dict[str, Path], dry_run: bool) -> dict[str, str]:
     """Publish and verify every built machine's feed before any image release."""
     if dry_run:
@@ -283,10 +281,10 @@ def _publish_feed(cfg: Config, release: str, feed_dir: Path,
         source = feed_dir / machine
         if not source.is_dir():
             raise RuntimeError(f"Feed-Staging fuer {machine} fehlt: {source}")
-        verify_image_feed(image, image_feed_url(cfg, release, machine),
+        verify_image_feed(image, image_feed_url(cfg, machine),
                           {p.name for p in source.iterdir() if p.is_dir()})
-        upload_feed(cfg, release, machine, source)
-        verify_feed_online(cfg, release, machine, source)
+        upload_feed(cfg, machine, source)
+        verify_feed_online(cfg, machine, source)
         status[machine] = "ok"
     shutil.rmtree(feed_dir)
     return status

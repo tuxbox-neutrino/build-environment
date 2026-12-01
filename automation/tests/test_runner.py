@@ -126,8 +126,9 @@ def test_a_local_only_commit_does_not_count_as_published(tmp_path):
 def _prepared_config(tmp_path: Path, monkeypatch) -> Config:
     cfg = make_config(tmp_path)
     cfg = Config(**{**cfg.__dict__,
-                    "feed_base_url": "http://feed.example.org/ipk",
-                    "feed_dest": "feed-host:"})
+                    "feed_base_url": "https://feed.example.org/ipk",
+                    "feed_dest": "feed-host:",
+                    "feed_line": "4.0", "pr_authority": "a1"})
     (cfg.checkout / ".git").mkdir(parents=True)
     cfg.tmp_root.mkdir(parents=True)
     cfg.archive_root.mkdir(parents=True)
@@ -381,8 +382,9 @@ def _feed_run(tmp_path, monkeypatch, upload_rc_error: bool = False,
     """A rehearsal with a feed configured; returns what happened in order."""
     from tuxbox_release.collect import MachineArtifacts
     cfg = _prepared_config(tmp_path, monkeypatch)
-    cfg = Config(**{**cfg.__dict__, "feed_base_url": "http://feed.example.org/ipk",
-                    "feed_dest": "feed-host:"})
+    cfg = Config(**{**cfg.__dict__, "feed_base_url": "https://feed.example.org/ipk",
+                    "feed_dest": "feed-host:",
+                    "feed_line": "4.0", "pr_authority": "a1"})
     deploy = tmp_path / "deploy" / "ipk" / "all"
     deploy.mkdir(parents=True)
     (deploy / "a_1_all.ipk").write_bytes(b"x")
@@ -416,16 +418,16 @@ def _feed_run(tmp_path, monkeypatch, upload_rc_error: bool = False,
                                 deploy_ipk=deploy.parent)
     monkeypatch.setattr("tuxbox_release.runner.collect_machine", fake_collect)
 
-    def fake_upload(cfg, release, machine, source):
-        events.append(("upload", release, machine, sorted(p.name for p in source.rglob("*"))))
+    def fake_upload(cfg, machine, source):
+        events.append(("upload", machine, sorted(p.name for p in source.rglob("*"))))
         if upload_rc_error:
             raise RuntimeError(f"Feed-Upload {machine} fehlgeschlagen")
     monkeypatch.setattr("tuxbox_release.runner.upload_feed", fake_upload)
     monkeypatch.setattr("tuxbox_release.runner.verify_image_feed",
                         lambda image, url, archs:
                         events.append(("image-feed", url, archs)))
-    def fake_verify(cfg, release, machine, source):
-        events.append(("verify", release, machine))
+    def fake_verify(cfg, machine, source):
+        events.append(("verify", machine))
         if verify_error:
             raise RuntimeError(f"Feed {machine}: HTTP-Index weicht ab")
     monkeypatch.setattr("tuxbox_release.runner.verify_feed_online", fake_verify)
@@ -443,21 +445,21 @@ def _feed_run(tmp_path, monkeypatch, upload_rc_error: bool = False,
 
 def test_the_image_is_built_against_its_release_feed(tmp_path, monkeypatch):
     _, events, *_ = _feed_run(tmp_path, monkeypatch)
-    assert ("build", "http://feed.example.org/ipk/2026.11/hd51") in events
+    assert ("build", "https://feed.example.org/ipk/4.0/hd51") in events
 
 
 def test_the_feed_is_taken_before_the_tmpdir_goes(tmp_path, monkeypatch):
     _, events, *_ = _feed_run(tmp_path, monkeypatch)
     upload = next((e for e in events if e[0] == "upload"), None)
     assert upload is not None, "nothing was left to upload"
-    assert upload[1:3] == ("2026.11", "hd51") and "a_1_all.ipk" in upload[3]
+    assert upload[1] == "hd51" and "a_1_all.ipk" in upload[2]
 
 
 def test_the_feed_is_online_before_the_release_points_at_it(tmp_path, monkeypatch):
     _, events, _, published, _ = _feed_run(tmp_path, monkeypatch)
     kinds = [e[0] for e in events]
     assert kinds.index("upload") < kinds.index("verify") < kinds.index("publish")
-    assert "http://feed.example.org/ipk/2026.11/" in published["notes"]
+    assert "https://feed.example.org/ipk/4.0/" in published["notes"]
 
 
 def test_a_failed_feed_upload_stops_the_release(tmp_path, monkeypatch):
@@ -478,7 +480,7 @@ def test_a_failed_http_feed_check_stops_the_release(tmp_path, monkeypatch):
 def test_missing_staged_feed_stops_before_image_release(tmp_path):
     cfg = make_config(tmp_path)
     with pytest.raises(RuntimeError, match="Feed-Staging fehlt"):
-        _publish_feed(cfg, "2026.11", tmp_path / "missing",
+        _publish_feed(cfg, tmp_path / "missing",
                       {"hd51": tmp_path / "image_multi.zip"}, False)
 
 

@@ -120,7 +120,37 @@ def test_without_feed_settings_there_is_no_feed(tmp_path):
 
 def test_feed_settings_are_read(tmp_path):
     cfg = load_config(write_env(
-        tmp_path, TUXBOX_FEED_BASE_URL="http://feed.example.org/ipk",
+        tmp_path, TUXBOX_FEED_BASE_URL="https://feed.example.org/ipk",
         TUXBOX_FEED_DEST="feed-host:"))
-    assert cfg.feed_base_url == "http://feed.example.org/ipk"
+    assert cfg.feed_base_url == "https://feed.example.org/ipk"
     assert cfg.feed_dest == "feed-host:"
+
+
+# --- the feed is one directory per version line -----------------------------
+
+def test_the_feed_line_settings_default_to_nothing_and_sane_limits(tmp_path):
+    cfg = load_config(write_env(tmp_path))
+    assert (cfg.feed_line, cfg.pr_authority) == ("", "")
+    assert (cfg.feed_keep_days, cfg.feed_change_limit) == (60, 300)
+
+
+def test_the_feed_line_settings_are_read(tmp_path):
+    cfg = load_config(write_env(
+        tmp_path, TUXBOX_FEED_LINE="4.0", TUXBOX_PR_AUTHORITY="a1",
+        TUXBOX_FEED_KEEP_DAYS="30", TUXBOX_FEED_CHANGE_LIMIT="0"))
+    assert (cfg.feed_line, cfg.pr_authority) == ("4.0", "a1")
+    assert (cfg.feed_keep_days, cfg.feed_change_limit) == (30, 0)
+
+
+@pytest.mark.parametrize("key", ["TUXBOX_FEED_KEEP_DAYS",
+                                 "TUXBOX_FEED_CHANGE_LIMIT"])
+@pytest.mark.parametrize("value", ["abc", "-1", "1.5", ""])
+def test_the_feed_limits_must_be_non_negative_integers(tmp_path, key, value):
+    with pytest.raises(ValueError, match=key):
+        load_config(write_env(tmp_path, **{key: value}))
+
+
+def test_the_state_directories_follow_the_work_root_and_the_line(tmp_path):
+    cfg = load_config(write_env(tmp_path, TUXBOX_FEED_LINE="4.0"))
+    assert cfg.persist_dir == cfg.state_dir / "persist"
+    assert cfg.feed_state_dir == cfg.state_dir / "feed" / "4.0"

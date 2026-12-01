@@ -350,3 +350,36 @@ def test_the_feed_address_is_handed_to_the_build():
 
 def test_without_a_feed_no_address_is_set():
     assert "-e" not in container_command(make_config(), Machine("hd51", "mutant51"))
+
+
+def test_pr_service_is_handed_into_the_container_when_configured():
+    import dataclasses
+    cfg = dataclasses.replace(make_config(), pr_authority="a1")
+    cmd = container_command(cfg, Machine("hd51", "mutant51"))
+    joined = " ".join(cmd)
+    assert f"-v {cfg.persist_dir}:/work/persist" in joined
+    assert "-e TUXBOX_PR_AUTHORITY=a1" in joined
+    assert "-e TUXBOX_PERSIST_DIR=/work/persist" in joined
+
+
+def test_pr_service_stays_out_of_the_container_without_authority():
+    joined = " ".join(container_command(make_config(), Machine("hd51", "mutant51")))
+    assert "/work/persist" not in joined
+    assert "TUXBOX_PR_AUTHORITY" not in joined
+    assert "TUXBOX_PERSIST_DIR" not in joined
+
+
+def test_persist_dir_exists_before_docker_starts(tmp_path, monkeypatch):
+    import dataclasses
+    cfg = dataclasses.replace(
+        make_config(), work_root=tmp_path / "work", tmp_root=tmp_path / "tmp",
+        pr_authority="a1", mirrors=())
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["persist_existed"] = cfg.persist_dir.is_dir()
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    build_machine(cfg, Machine("hd51", "mutant51"), tmp_path / "hd51.log")
+    assert seen["persist_existed"]

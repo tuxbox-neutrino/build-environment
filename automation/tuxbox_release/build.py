@@ -109,11 +109,20 @@ def container_command(cfg: Config, machine: Machine, feed_url: str = "") -> list
         if mirror_is_usable(Path(mirror)):
             mounts.append(f"{mirror}:{mirror}:ro")
 
+    # Every release build must ask the same PR database, or published
+    # package versions could stop increasing; the container only gets it
+    # when an authority is configured.
+    if cfg.pr_authority:
+        mounts.append(f"{cfg.persist_dir}:/work/persist")
+
     command = ["docker", "run", "--rm", "--name", container_name(machine)]
     for mount in mounts:
         command += ["-v", mount]
     if feed_url:
         command += ["-e", f"LOCAL_FEED_BASE_URL={feed_url}"]
+    if cfg.pr_authority:
+        command += ["-e", f"TUXBOX_PR_AUTHORITY={cfg.pr_authority}",
+                    "-e", "TUXBOX_PERSIST_DIR=/work/persist"]
     command += ["-w", "/work", cfg.image, "/bin/bash", "-lc", inner]
     return command
 
@@ -126,6 +135,9 @@ def build_machine(cfg: Config, machine: Machine, log_path: Path,
     # one too, but the daemon runs as root - and cli.py, running as the build
     # user, then cannot create builds/<machine>/conf next to the mount.
     (cfg.checkout / "builds" / machine.machine).mkdir(parents=True, exist_ok=True)
+    if cfg.pr_authority:
+        # Same reason: docker would create a missing source as root.
+        cfg.persist_dir.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with log_path.open("wb") as log:

@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from .config import Config
-from .feed import generation_url, image_feed_url
+from .feed import feed_dest_path, generation_url, image_feed_url
 from .feedindex import Package, parse_index
 
 #: rsync gives up after this long without any data moving.
@@ -48,9 +48,15 @@ def _repair(machine: str) -> str:
 
 
 def _rsync(cmd: list[str], failure: str) -> None:
-    """Run one rsync; raise RuntimeError starting with failure otherwise."""
+    """Run one rsync; raise RuntimeError starting with failure otherwise.
+
+    Its output is decoded with replacement characters: a file or host
+    name in another encoding must not turn the failure into another
+    exception.
+    """
     try:
         result = subprocess.run(cmd, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace",
                                 timeout=UPLOAD_TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"{failure}: {exc}") from exc
@@ -59,21 +65,34 @@ def _rsync(cmd: list[str], failure: str) -> None:
                            f"{result.stderr.strip()[-300:]}")
 
 
+def _link_dest(cfg: Config, machine: str, previous: str) -> str:
+    """Where generation previous lies, anchored at the destination's root.
+
+    rrsync refuses ".." in --link-dest and maps one leading slash to the
+    directory it restricts the key to; a plain login takes the absolute
+    path as it is.
+    """
+    path = (f"/{feed_dest_path(cfg.feed_dest)}/{cfg.feed_line}/.gen/"
+            f"{machine}/{previous}/")
+    return re.sub(r"/{2,}", "/", path)
+
+
 def upload_generation(cfg: Config, machine: str, build_id: str, source: Path,
                       previous: str) -> None:
     """Upload source as generation build_id in a single rsync.
 
     With a previous generation, files equal to its copy become hard links
-    on the server instead of new uploads.
+    on the server instead of new uploads. --fsync makes the receiver sync
+    every file before the pointer can name the generation.
     """
     for name in (build_id, previous) if previous else (build_id,):
         if not _GENERATION.fullmatch(name):
             raise RuntimeError(
                 f"Feed-Upload {machine}: ungueltige Generation {name!r}")
     cmd = ["rsync", "-a", "--checksum", "--chmod=D755,F644", "--mkpath",
-           f"--timeout={IO_TIMEOUT}"]
+           "--fsync", f"--timeout={IO_TIMEOUT}"]
     if previous:
-        cmd.append(f"--link-dest=../{previous}/")
+        cmd.append(f"--link-dest={_link_dest(cfg, machine, previous)}")
     cmd += [f"{source}/",
             f"{cfg.feed_dest}{cfg.feed_line}/.gen/{machine}/{build_id}/"]
     _rsync(cmd, f"Feed-Upload {machine} fehlgeschlagen")
@@ -88,8 +107,8 @@ def switch_pointer(cfg: Config, machine: str, build_id: str) -> None:
         with tempfile.TemporaryDirectory(prefix="feed-pointer-") as tmp:
             link = Path(tmp) / machine
             os.symlink(f".gen/{machine}/{build_id}", link)
-            _rsync(["rsync", "-l", f"--timeout={IO_TIMEOUT}", str(link),
-                    f"{cfg.feed_dest}{cfg.feed_line}/"], failure)
+            _rsync(["rsync", "-l", "--fsync", f"--timeout={IO_TIMEOUT}",
+                    str(link), f"{cfg.feed_dest}{cfg.feed_line}/"], failure)
     except OSError as exc:
         raise RuntimeError(f"{failure}: {exc}") from exc
 
@@ -346,6 +365,28 @@ def published_highwater(cfg: Config, machine: str) -> dict[str, dict] | None:
             isinstance(entry, dict) for entry in table.values()):
         raise RuntimeError(f"Feed {where}: keine Tabelle")
     return table
+
+
+def require_new_generation(cfg: Config, machine: str, build_id: str) -> None:
+    """Refuse a generation id the server already has.
+
+    A generation is written once: uploading into an existing one could
+    change, file by file, what the pointer may already serve. Its
+    line.json and highwater.json must both be missing (404).
+    """
+    if not _GENERATION.fullmatch(build_id):
+        raise RuntimeError(f"Generation {build_id!r}: ungueltige Kennung")
+    base = generation_url(cfg, machine, build_id)
+    server = _Server(base)
+    try:
+        for name in ("line.json", "highwater.json"):
+            if _fetch(server, "GET", _path(base, name),
+                      f"{machine}/{build_id}/{name}",
+                      missing_ok=True) is not None:
+                raise RuntimeError(
+                    f"Generation {build_id} gibt es auf dem Server schon")
+    finally:
+        server.close()
 
 
 def published_line(cfg: Config, machine: str) -> dict[str, str] | None:

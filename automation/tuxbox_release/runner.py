@@ -22,7 +22,8 @@ from .feedguard import (Finding, GuardResult, evaluate, fingerprint,
                         is_approvable, merge_highwater)
 from .feedindex import compare_versions, read_feed
 from .feedpublish import (published_feed, published_highwater,
-                          published_line, switch_pointer, upload_generation,
+                          published_line, require_new_generation,
+                          switch_pointer, upload_generation,
                           verify_generation_online, verify_line_online,
                           verify_pointer_online)
 from .feedstore import Feed, FeedStore
@@ -57,6 +58,8 @@ KEEP_PACKAGE_RUNS = 3
 MAIL_CHANGES = 40
 #: A build id as new_build_id writes it.
 _BUILD_ID = re.compile(r"\d{8}T\d{6}Z")
+#: Marks the artefact directory of a rollback; it stays after a failure.
+ROLLBACK_STAGE = "rollback-stage"
 
 
 class RunAborted(RuntimeError):
@@ -541,13 +544,26 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     the table and the kernel baseline are saved: whichever step a crash
     interrupts, the next run asks for an approval again rather than using
     one twice, and a failed switch afterwards does not ask again.
+
+    A generation is written once. build_id must sort after the recorded
+    generation, every generation the store keeps and the one the line
+    serves, and the server must not have it yet. Unchanged files are
+    linked against the recorded generation or, when the store has none,
+    the served one.
     """
+    line = published_line(cfg, machine)
+    served = line["generation"] if line else ""
+    recorded = store.released_generation()
+    newest = max([recorded, served, *store.generations()])
+    if build_id <= newest:
+        raise RuntimeError(f"Generation {build_id} ist nicht neuer als "
+                           f"{newest} (Uhr des Hosts pruefen)")
+    require_new_generation(cfg, machine, build_id)
     _write_public_json(source / "highwater.json", table)
     _write_public_json(source / "line.json", {
         "generation": build_id,
         "kernel_baseline": store.kernel_baseline() or kernel_digest})
-    upload_generation(cfg, machine, build_id, source,
-                      store.released_generation())
+    upload_generation(cfg, machine, build_id, source, recorded or served)
     verify_generation_online(cfg, machine, build_id, source)
     store.record(build_id, source, feed, today)
     if approval:
@@ -572,21 +588,31 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     with the line and otherwise unchanged: boxes may already run the
     newer versions, so every later feed is still guarded against them.
     Holds the next release of machine until it is approved and returns
-    the new build id. The tree is removed once the pointer is switched
-    and kept for diagnosis after a failure.
+    the new build id. The hold is set, and a stored approval removed,
+    before anything is published: a switch can take effect on the server
+    and still report a failure, so the hold stays whatever happens after
+    it. The tree is removed once the pointer is switched and kept for
+    diagnosis after a failure, marked by ROLLBACK_STAGE so housekeeping
+    finds it.
     """
     store = FeedStore(cfg.feed_state_dir / machine)
+    if store.generation_indexes(generation) is None:
+        raise RuntimeError(f"Generation {generation} ist unbekannt")
     table, _ = _reconcile(cfg, machine, store)
     build_id = new_build_id()
     root = cfg.artifacts_dir / build_id
     source = root / "feed" / machine
+    root.mkdir(parents=True)
+    (root / ROLLBACK_STAGE).write_text(f"{machine} {generation}\n",
+                                       encoding="utf-8")
     store.restage(generation, source)
     feed = read_feed(source)
     store.stage(source, feed, today, cfg.feed_keep_days)
+    store.set_rollback(generation)
+    store.clear_approval()
     _publish_generation(cfg, machine, build_id, source, feed,
                         today, store, table, kernel_digest="")
-    store.set_rollback(generation)
-    shutil.rmtree(root)
+    shutil.rmtree(root, ignore_errors=True)
     return build_id
 
 

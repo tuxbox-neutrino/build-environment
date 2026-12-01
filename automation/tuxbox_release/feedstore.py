@@ -412,6 +412,13 @@ class FeedStore:
         path = self._generations / generation
         return path if path.is_dir() else None
 
+    def generations(self) -> list[str]:
+        """The generations whose index copies the store keeps, by name."""
+        if not self._generations.is_dir():
+            return []
+        return sorted(path.name for path in self._generations.iterdir()
+                      if path.is_dir() and _GENERATION.fullmatch(path.name))
+
     def restage(self, generation: str, staged: Path) -> None:
         """Rebuild generation in the empty directory staged for a rollback.
 
@@ -451,8 +458,7 @@ class FeedStore:
         if not self._generations.is_dir():
             return
         released = self.released_generation()
-        names = sorted(path.name for path in self._generations.iterdir()
-                       if path.is_dir() and _GENERATION.fullmatch(path.name))
+        names = self.generations()
         for name in names[:max(len(names) - keep, 0)]:
             if name != released:
                 shutil.rmtree(self._generations / name)

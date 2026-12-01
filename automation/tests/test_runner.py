@@ -619,8 +619,74 @@ def test_a_failed_switch_keeps_the_record_and_the_next_run_links_to_it(
     (status, _), _ = _release(tmp_path, ID2, _spec())
     assert status == "released"
     assert line.uploads[-1] == ("hd51", ID2, ID1)
-    assert f"--link-dest=../{ID1}/" in commands[-1]
+    assert f"--link-dest=/4.0/.gen/hd51/{ID1}/" in commands[-1]
     assert line.pointer == {"hd51": ID2}
+
+
+def _real_upload_command(line: FakeLine, monkeypatch) -> list:
+    """Let uploads build the real rsync command line; return what ran."""
+    from tuxbox_release import feedpublish
+    commands = []
+    monkeypatch.setattr(feedpublish.subprocess, "run",
+                        lambda cmd, **kw: commands.append(cmd) or
+                        subprocess.CompletedProcess(cmd, 0, "", ""))
+
+    def upload(cfg, machine, build_id, source, previous):
+        feedpublish.upload_generation(cfg, machine, build_id, source, previous)
+        line.upload_generation(cfg, machine, build_id, source, previous)
+    monkeypatch.setattr("tuxbox_release.runner.upload_generation", upload)
+    return commands
+
+
+def test_after_a_lost_store_the_upload_links_to_the_served_generation(
+        tmp_path, line, monkeypatch):
+    _release(tmp_path, ID1, _spec())
+    shutil.rmtree(_line_config(tmp_path).feed_state_dir)
+    commands = _real_upload_command(line, monkeypatch)
+    (status, _), _ = _release(tmp_path, ID2, _spec(a="1.1-r0"))
+    assert status == "released"
+    assert line.uploads[-1] == ("hd51", ID2, ID1)
+    assert f"--link-dest=/4.0/.gen/hd51/{ID1}/" in commands[-1]
+
+
+def test_a_build_id_older_than_the_store_s_generation_is_refused(tmp_path,
+                                                                 line):
+    _release(tmp_path, ID2, _spec())
+    with pytest.raises(RuntimeError, match=(
+            f"^Generation {ID1} ist nicht neuer als {ID2} \\(Uhr des Hosts "
+            f"pruefen\\)$")):
+        _release(tmp_path, ID1, _spec(a="1.1-r0"))
+    assert len(line.uploads) == 1
+
+
+def test_a_build_id_older_than_a_kept_generation_is_refused(tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    store = _store(tmp_path)
+    shutil.copytree(store.generation_indexes(ID1),
+                    store.root / "generations" / ID3)
+    with pytest.raises(RuntimeError, match=f"nicht neuer als {ID3}"):
+        _release(tmp_path, ID2, _spec(a="1.1-r0"))
+    assert len(line.uploads) == 1
+
+
+def test_a_build_id_older_than_the_served_generation_is_refused(tmp_path,
+                                                                line):
+    _release(tmp_path, ID2, _spec())
+    shutil.rmtree(_line_config(tmp_path).feed_state_dir)
+    with pytest.raises(RuntimeError, match=f"^Generation {ID1} ist nicht "
+                                           f"neuer als {ID2} "):
+        _release(tmp_path, ID1, _spec(a="1.1-r0"))
+    assert len(line.uploads) == 1
+
+
+def test_a_generation_the_server_already_has_is_never_uploaded(tmp_path,
+                                                               line):
+    _release(tmp_path, ID1, _spec())
+    (line.root / "hd51" / ID2).mkdir()  # left there by an earlier attempt
+    with pytest.raises(RuntimeError, match=(
+            f"^Generation {ID2} gibt es auf dem Server schon$")):
+        _release(tmp_path, ID2, _spec(a="1.1-r0"))
+    assert len(line.uploads) == 1 and line.pointer == {"hd51": ID1}
 
 
 def test_an_approved_release_with_a_failed_switch_needs_no_new_approval(

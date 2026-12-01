@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -14,8 +15,9 @@ from tuxbox_release import feedpublish
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.feedindex import read_feed
 from tuxbox_release.feedpublish import (published_feed, published_highwater,
-                                        published_line, switch_pointer,
-                                        upload_generation,
+                                        published_line,
+                                        require_new_generation,
+                                        switch_pointer, upload_generation,
                                         verify_generation_online,
                                         verify_line_online,
                                         verify_pointer_online)
@@ -71,23 +73,54 @@ def test_a_generation_goes_up_in_one_rsync(tmp_path, monkeypatch):
 
     assert [cmd for cmd, _ in calls] == [[
         "rsync", "-a", "--checksum", "--chmod=D755,F644", "--mkpath",
-        "--timeout=120", f"{source}/",
+        "--fsync", "--timeout=120", f"{source}/",
         f"feed-host:4.0/.gen/hd51/{BUILD_ID}/"]]
     assert calls[0][1]["timeout"] == 3600
+    assert calls[0][1]["errors"] == "replace"
 
 
-def test_unchanged_files_are_linked_to_the_previous_generation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("dest, link_dest", [
+    # rrsync maps one leading slash to the directory it restricts to and
+    # refuses ".." in --link-dest.
+    ("feed-host:", "/4.0/.gen/hd51/20261201T030000Z/"),
+    ("user@feed-host:", "/4.0/.gen/hd51/20261201T030000Z/"),
+    ("feed-host:/srv/feed/", "/srv/feed/4.0/.gen/hd51/20261201T030000Z/"),
+    ("feed-host://srv//feed/", "/srv/feed/4.0/.gen/hd51/20261201T030000Z/"),
+    ("/srv/feed/", "/srv/feed/4.0/.gen/hd51/20261201T030000Z/"),
+])
+def test_unchanged_files_are_linked_to_the_previous_generation(
+        tmp_path, monkeypatch, dest, link_dest):
     calls: list = []
     monkeypatch.setattr(feedpublish.subprocess, "run", _recording(calls))
     source = _source(tmp_path)
+    cfg = Config(**{**make_config(tmp_path).__dict__, "feed_dest": dest})
 
-    upload_generation(make_config(tmp_path), "hd51", BUILD_ID, source,
-                      "20261201T030000Z")
+    upload_generation(cfg, "hd51", BUILD_ID, source, "20261201T030000Z")
 
     assert [cmd for cmd, _ in calls] == [[
         "rsync", "-a", "--checksum", "--chmod=D755,F644", "--mkpath",
-        "--timeout=120", "--link-dest=../20261201T030000Z/", f"{source}/",
-        f"feed-host:4.0/.gen/hd51/{BUILD_ID}/"]]
+        "--fsync", "--timeout=120", f"--link-dest={link_dest}", f"{source}/",
+        f"{dest}4.0/.gen/hd51/{BUILD_ID}/"]]
+    assert ".." not in link_dest
+
+
+def test_undecodable_rsync_output_is_reported_and_not_raised(tmp_path,
+                                                            monkeypatch):
+    real = subprocess.run
+
+    def rsync_with_latin1_output(cmd, **kw):
+        script = ("import sys; sys.stderr.buffer.write("
+                  "b'rsync: \\xe4nderung \\xff verweigert'); sys.exit(23)")
+        return real([sys.executable, "-c", script], **kw)
+    monkeypatch.setattr(feedpublish.subprocess, "run",
+                        rsync_with_latin1_output)
+    with pytest.raises(RuntimeError) as error:
+        upload_generation(make_config(tmp_path), "hd51", BUILD_ID,
+                          _source(tmp_path), "")
+    assert type(error.value) is RuntimeError
+    assert str(error.value).endswith("rsync: �nderung � verweigert")
+    with pytest.raises(RuntimeError, match="Umschalten fehlgeschlagen"):
+        switch_pointer(make_config(tmp_path), "hd51", BUILD_ID)
 
 
 def test_a_failed_upload_is_reported_with_the_end_of_stderr(tmp_path, monkeypatch):
@@ -134,8 +167,9 @@ def test_the_pointer_is_switched_by_sending_one_symbolic_link(tmp_path, monkeypa
     switch_pointer(make_config(tmp_path), "hd51", BUILD_ID)
 
     (cmd, name, is_link, target, kw), = seen
-    assert cmd[:3] == ["rsync", "-l", "--timeout=120"]
+    assert cmd[:4] == ["rsync", "-l", "--fsync", "--timeout=120"]
     assert cmd[-1] == "feed-host:4.0/"
+    assert kw["errors"] == "replace"
     assert (name, is_link, target) == ("hd51", True, f".gen/hd51/{BUILD_ID}")
     assert kw.get("timeout")
     assert not Path(cmd[-2]).parent.exists(), "temporary directory left behind"
@@ -399,6 +433,33 @@ def test_a_server_error_is_not_a_missing_line(tmp_path, server):
     handler.status_for = {"/line.json": 500}
     with pytest.raises(RuntimeError, match="500"):
         published_line(cfg, "hd51")
+
+
+def test_a_generation_the_server_does_not_have_may_be_uploaded(tmp_path,
+                                                               server):
+    cfg, line, _ = server
+    _serve_pointer(line, _source(tmp_path))  # BUILD_ID exists, this does not
+    require_new_generation(cfg, "hd51", "20270103T030000Z")
+
+
+@pytest.mark.parametrize("keep", ["line.json", "highwater.json"])
+def test_a_generation_the_server_has_is_never_uploaded_again(tmp_path, server,
+                                                             keep):
+    cfg, line, _ = server
+    served = _serve_generation(line, _source(tmp_path))
+    for name in ("line.json", "highwater.json"):
+        if name != keep:
+            (served / name).unlink()
+    with pytest.raises(RuntimeError, match=(
+            f"^Generation {BUILD_ID} gibt es auf dem Server schon$")):
+        require_new_generation(cfg, "hd51", BUILD_ID)
+
+
+def test_a_server_error_does_not_count_as_a_new_generation(tmp_path, server):
+    cfg, _, handler = server
+    handler.status_for = {"/highwater.json": 503}
+    with pytest.raises(RuntimeError, match="503"):
+        require_new_generation(cfg, "hd51", BUILD_ID)
 
 
 def test_every_package_of_the_line_is_reachable(tmp_path, server):

@@ -22,14 +22,22 @@ class FakeLine:
         self.uploads: list[tuple[str, str, str]] = []
         self.fail_upload: set[str] = set()
         self.fail_switch: set[str] = set()
+        #: Machines whose switch takes effect but reports a failure.
+        self.lost_switch_reply: set[str] = set()
 
     def install(self, monkeypatch) -> None:
         for name in ("upload_generation", "verify_generation_online",
                      "switch_pointer", "verify_pointer_online",
                      "verify_line_online", "published_feed",
-                     "published_highwater", "published_line"):
+                     "published_highwater", "published_line",
+                     "require_new_generation"):
             monkeypatch.setattr(f"tuxbox_release.runner.{name}",
                                 getattr(self, name))
+
+    def require_new_generation(self, cfg, machine, build_id):
+        if (self.root / machine / build_id).exists():
+            raise RuntimeError(
+                f"Generation {build_id} gibt es auf dem Server schon")
 
     def served(self, machine: str) -> Path | None:
         """The generation directory the pointer of machine names."""
@@ -55,6 +63,9 @@ class FakeLine:
         if machine in self.fail_switch:
             raise RuntimeError(f"Feed {machine}: Umschalten fehlgeschlagen")
         self.pointer[machine] = build_id
+        if machine in self.lost_switch_reply:
+            raise RuntimeError(f"Feed {machine}: Umschalten fehlgeschlagen: "
+                               f"Verbindung abgebrochen")
 
     def verify_pointer_online(self, cfg, machine, build_id, source):
         line = self.published_line(cfg, machine)

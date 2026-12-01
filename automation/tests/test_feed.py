@@ -54,6 +54,37 @@ def test_real_release_feed_config_rejects_missing_or_private_addresses(tmp_path)
                                          "feed_base_url": "https://feed.example.org:bad/ipk"}))
 
 
+@pytest.mark.parametrize("dest", ["feed-host:", "user@feed-host:",
+                                  "feed-host:/srv/feed/", "/srv/feed/"])
+def test_a_destination_with_an_empty_or_absolute_path_is_accepted(tmp_path,
+                                                                  dest):
+    cfg = Config(**{**make_config(tmp_path).__dict__, "feed_dest": dest})
+    assert feed_config_problem(cfg) is None
+
+
+@pytest.mark.parametrize("dest", ["feed-host:feed/", "feed/", "feed-host::m/",
+                                  "user@feed-host:srv/feed/"])
+def test_a_destination_with_a_relative_path_is_refused(tmp_path, dest):
+    # --link-dest is anchored at the root of the destination; a relative
+    # path part has no root it could be anchored at.
+    cfg = Config(**{**make_config(tmp_path).__dict__, "feed_dest": dest})
+    assert feed_config_problem(cfg) == (
+        "TUXBOX_FEED_DEST: der Pfad muss leer oder absolut sein")
+
+
+@pytest.mark.parametrize("dest", ["feed-host:/srv/feed", "/srv/feed"])
+def test_a_destination_must_end_in_a_colon_or_a_slash(tmp_path, dest):
+    cfg = Config(**{**make_config(tmp_path).__dict__, "feed_dest": dest})
+    assert feed_config_problem(cfg) == (
+        'TUXBOX_FEED_DEST muss auf ":" oder "/" enden')
+
+
+def test_an_rsync_daemon_url_is_no_destination(tmp_path):
+    cfg = Config(**{**make_config(tmp_path).__dict__,
+                    "feed_dest": "rsync://feed-host/feed/"})
+    assert "TUXBOX_FEED_DEST" in feed_config_problem(cfg)
+
+
 def _flash_zip(path: Path, sources: str) -> Path:
     rootfs = io.BytesIO()
     with tarfile.open(fileobj=rootfs, mode="w:bz2") as tar:

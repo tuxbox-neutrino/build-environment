@@ -20,10 +20,42 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _MONTH = re.compile(r"\d{4}\.\d{2}")
 
 
+def feed_dest_path(dest: str) -> str:
+    """The path part of an rsync destination.
+
+    What follows the first colon when the destination names a host (a
+    colon before any slash, as rsync reads it), otherwise all of it.
+    """
+    host, sep, path = dest.partition(":")
+    return path if sep and "/" not in host else dest
+
+
+def _feed_dest_problem(dest: str) -> str | None:
+    """Reject a destination the upload cannot anchor --link-dest in.
+
+    The generation is uploaded to "<dest><line>/.gen/..." and linked
+    against "/<path part>/<line>/.gen/...": the path part has to be empty
+    (rrsync maps the leading slash to the directory it restricts to) or
+    absolute (a plain login), and the destination has to end where a
+    path can be appended.
+    """
+    if "://" in dest:
+        return "TUXBOX_FEED_DEST: eine rsync-URL wird nicht unterstuetzt"
+    path = feed_dest_path(dest)
+    if path and not path.startswith("/"):
+        return "TUXBOX_FEED_DEST: der Pfad muss leer oder absolut sein"
+    if not dest.endswith((":", "/")):
+        return 'TUXBOX_FEED_DEST muss auf ":" oder "/" enden'
+    return None
+
+
 def feed_config_problem(cfg: Config) -> str | None:
     """Reject a release feed that cannot be used by boxes outside the LAN."""
     if not cfg.feed_base_url or not cfg.feed_dest:
         return "TUXBOX_FEED_BASE_URL und TUXBOX_FEED_DEST muessen beide gesetzt sein"
+    problem = _feed_dest_problem(cfg.feed_dest)
+    if problem:
+        return problem
     try:
         url = urlsplit(cfg.feed_base_url)
         url.port  # Accessing it rejects malformed port numbers.

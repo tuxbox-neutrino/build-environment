@@ -302,8 +302,10 @@ def test_a_rollback_from_a_store_behind_the_line_keeps_its_versions(
     assert _store(env).load_highwater() == served
 
 
-def test_a_rollback_whose_switch_fails_keeps_its_tree_and_sets_no_hold(
+def test_a_rollback_whose_switch_fails_keeps_its_tree_and_its_hold(
         tmp_path, cli, line, capsys):
+    # Whether the switch took effect is unknown to the runner, so the hold
+    # is set before anything is published and stays.
     env = _env(tmp_path)
     _two_generations(tmp_path, env)
     line.fail_switch.add("hd51")
@@ -313,8 +315,49 @@ def test_a_rollback_whose_switch_fails_keeps_its_tree_and_sets_no_hold(
     captured = capsys.readouterr()
     assert "Umschalten fehlgeschlagen" in captured.err and not captured.out
     assert line.pointer == {"hd51": ID2}
-    assert (_cfg(env).artifacts_dir / ROLLBACK_ID / "feed" / "hd51").is_dir()
-    assert _store(env).rollback() == ""
+    stage = _cfg(env).artifacts_dir / ROLLBACK_ID
+    assert (stage / "feed" / "hd51").is_dir()
+    assert (stage / "rollback-stage").read_text() == f"hd51 {ID1}\n"
+    assert _store(env).rollback() == ID1
+
+
+def test_a_switch_that_takes_effect_but_reports_failure_leaves_the_hold(
+        tmp_path, cli, line):
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    line.lost_switch_reply.add("hd51")
+    assert _rollback(cli, env) == 1
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+    assert _store(env).rollback() == ID1
+
+    line.lost_switch_reply.clear()
+    status, result = _release(tmp_path, env, ID3, "1.2-r0")
+    assert status == "held"
+    assert [f.kind for f in result.findings] == ["rolled-back"]
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+
+
+def test_a_rollback_removes_a_stored_approval(tmp_path, cli, line):
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    _store(env).set_approval(FP)
+    assert _rollback(cli, env) == 0
+    assert _store(env).approval() == ""
+
+
+def test_an_os_error_of_a_rollback_is_one_line_on_stderr(tmp_path, cli, line,
+                                                         capsys, monkeypatch):
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    capsys.readouterr()
+
+    def broken(self, generation, staged):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(FeedStore, "restage", broken)
+    assert _rollback(cli, env) == 1
+    captured = capsys.readouterr()
+    assert captured.err == "[Errno 28] No space left on device\n"
+    assert not captured.out and line.pointer == {"hd51": ID2}
 
 
 def test_a_rollback_to_an_unknown_generation_changes_nothing(tmp_path, cli,
@@ -325,6 +368,7 @@ def test_a_rollback_to_an_unknown_generation_changes_nothing(tmp_path, cli,
     assert "unbekannt" in capsys.readouterr().err
     assert line.pointer == {"hd51": ID2} and len(line.uploads) == 2
     assert _store(env).rollback() == ""
+    assert not (_cfg(env).artifacts_dir / ROLLBACK_ID).exists()
 
 
 def test_a_rollback_of_an_unknown_machine_returns_2(tmp_path, cli, line,

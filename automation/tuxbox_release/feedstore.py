@@ -1,10 +1,12 @@
 """Local state of one machine's feed line between release runs.
 
 The build host keeps, per machine: the high-water table, the kernel
-baseline, a pending approval, the tree of the last recorded generation
-(``released/``), the day each superseded ipk stopped being named by an index
-(``released.json``) and copies of the indexes of earlier generations
-(``generations/``) for a rollback. No network and no subprocess work.
+baseline, a pending approval, the generation a rollback returned to (which
+holds the next release until it is approved), the tree of the last recorded
+generation (``released/``), the day each superseded ipk stopped being named
+by an index (``released.json``) and copies of the indexes of earlier
+generations (``generations/``) for a rollback. No network and no subprocess
+work.
 
 ``released`` and ``released.json`` are fixed symlinks into
 ``released.d/current``, which points at one complete state directory. A
@@ -165,6 +167,16 @@ class FeedStore:
 
     def clear_approval(self) -> None:
         (self.root / "approved").unlink(missing_ok=True)
+
+    def rollback(self) -> str:
+        """The generation the line was rolled back to; "" when none."""
+        return (_read_text(self.root / "rollback") or "").strip()
+
+    def set_rollback(self, generation: str) -> None:
+        _atomic_write(self.root / "rollback", f"{generation}\n".encode())
+
+    def clear_rollback(self) -> None:
+        (self.root / "rollback").unlink(missing_ok=True)
 
     # -- released state -------------------------------------------------
 

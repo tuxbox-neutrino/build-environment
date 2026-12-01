@@ -17,7 +17,8 @@ from typing import Iterable
 from .feedindex import Package, compare_versions, flatten, ipk_members, ipk_read
 
 #: Finding kinds the operator may approve for one run.
-APPROVABLE = frozenset({"vanished", "kernel-bound-changed", "too-many-changes"})
+APPROVABLE = frozenset({"vanished", "kernel-bound-changed", "too-many-changes",
+                        "rolled-back"})
 #: Package that carries the list of packages dropped on purpose.
 META_PACKAGE = "tuxbox-image-content"
 #: Member of META_PACKAGE with one package name per line.
@@ -34,7 +35,8 @@ class Finding:
     """One reason not to publish a feed.
 
     kind is one of backwards, same-version-changed, same-file-changed,
-    vanished, kernel-bound-changed, kernel-image-changed, too-many-changes.
+    vanished, kernel-bound-changed, kernel-image-changed, too-many-changes,
+    or rolled-back, which the release adds while a rollback holds the line.
     """
     kind: str
     package: str

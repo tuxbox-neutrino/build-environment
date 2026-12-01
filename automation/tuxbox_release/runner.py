@@ -7,7 +7,7 @@ import shutil
 import signal
 import subprocess
 import traceback
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 
@@ -18,8 +18,8 @@ from .collect import (MachineArtifacts, archive_release, collect_machine,
 from .config import Config
 from .feed import (collect_feed, feed_config_problem, image_feed_url,
                    verify_image_feed)
-from .feedguard import (GuardResult, evaluate, fingerprint, is_approvable,
-                        merge_highwater)
+from .feedguard import (Finding, GuardResult, evaluate, fingerprint,
+                        is_approvable, merge_highwater)
 from .feedindex import compare_versions, read_feed
 from .feedpublish import (published_feed, published_highwater,
                           switch_pointer, upload_generation,
@@ -416,8 +416,10 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     """Guard the staged feed source of machine and release it as build_id.
 
     Returns "released", "unchanged" (the line already serves exactly this
-    feed) or "held" (the guard found something nobody approved). Any
-    RuntimeError leaves the pointer where it was.
+    feed) or "held" (the guard found something nobody approved). After a
+    rollback every feed is held until it is approved; otherwise the next
+    run would publish the newer state again. Any RuntimeError leaves the
+    pointer where it was.
     """
     feed = read_feed(source)
     store = FeedStore(cfg.feed_state_dir / machine)
@@ -436,6 +438,11 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     released = store.released_dir if store.released_dir.is_dir() else None
     result = evaluate(source, feed, table, released, store.kernel_baseline(),
                       cfg.feed_change_limit)
+    rolled_back = store.rollback()
+    if rolled_back:
+        result = replace(result, findings=result.findings + (
+            Finding("rolled-back", "", rolled_back,
+                    detail="Linie wurde zurueckgedreht"),))
     approved = False
     if result.findings:
         if not (is_approvable(result.findings) and
@@ -480,9 +487,41 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     if kernel_digest and not store.kernel_baseline():
         store.set_kernel_baseline(kernel_digest)
     if approval_used:
+        # Used up with the record: a failed switch below must not ask for
+        # the same approval again.
         store.clear_approval()
+        store.clear_rollback()
     switch_pointer(cfg, machine, build_id)
     verify_pointer_online(cfg, machine, source)
+
+
+def rollback_feed(cfg: Config, machine: str, generation: str,
+                  today: date) -> str:
+    """Publish the recorded generation of machine again as a new generation.
+
+    The tree is rebuilt from the store under <artifacts_dir>/<new build
+    id>/feed/<machine>. It keeps every ipk the released state retains, as
+    a release does, so a box that read the newer index still finds its
+    files. It is published without the guard, with the table the store
+    holds unchanged: boxes may already run the newer versions, so every
+    later feed is still guarded against them. Holds the next release
+    of machine until it is approved and returns the new build id. The tree
+    is removed once the pointer is switched and kept for diagnosis after a
+    failure.
+    """
+    store = FeedStore(cfg.feed_state_dir / machine)
+    build_id = new_build_id()
+    root = cfg.artifacts_dir / build_id
+    source = root / "feed" / machine
+    store.restage(generation, source)
+    feed = read_feed(source)
+    store.stage(source, feed, today, cfg.feed_keep_days)
+    _publish_generation(cfg, machine, build_id, source, feed,
+                        today, store, store.load_highwater(),
+                        kernel_digest="", approval_used=False)
+    store.set_rollback(generation)
+    shutil.rmtree(root)
+    return build_id
 
 
 def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
@@ -490,7 +529,8 @@ def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
     lines = [f"Lauf `{build_id}`: der Paketfeed von {machine} wurde nicht "
              f"veroeffentlicht.", "", "Befunde:", ""]
     for f in result.findings:
-        line = f"- `{f.kind}` `{f.package}`: `{f.old or '-'}` -> `{f.new or '-'}`"
+        package = f" `{f.package}`" if f.package else ""
+        line = f"- `{f.kind}`{package}: `{f.old or '-'}` -> `{f.new or '-'}`"
         if f.detail:
             line += f" ({f.detail})"
         lines.append(line)

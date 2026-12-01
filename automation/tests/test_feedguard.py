@@ -275,7 +275,7 @@ def test_more_changes_than_the_limit_are_found(tmp_path):
 
 def test_approval_needs_every_kind_to_be_approvable():
     assert APPROVABLE == frozenset({"vanished", "kernel-bound-changed",
-                                    "too-many-changes"})
+                                    "too-many-changes", "rolled-back"})
     findings = [Finding("vanished", "a"), Finding("too-many-changes", "*")]
     assert is_approvable(findings)
     assert not is_approvable(findings + [Finding("backwards", "b")])

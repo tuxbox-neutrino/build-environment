@@ -1,52 +1,186 @@
 #!/usr/bin/env python3
-"""Entry point for the monthly Tuxbox-OS image build."""
+"""Entry point for the Tuxbox-OS release runs and the operator's commands."""
 import argparse
+import re
 import sys
 from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from tuxbox_release.config import load_config
+from tuxbox_release.config import Config, load_config
+from tuxbox_release.feed import feed_config_problem
+from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import (deadman_message, mail_subject,
                                    send_mail)
-from tuxbox_release.runner import install_signal_handlers, run
-from tuxbox_release.state import last_state
+from tuxbox_release.runner import (install_signal_handlers, rollback_feed,
+                                   run)
+from tuxbox_release.state import acquire_lock, last_state
+
+DEFAULT_ENV = "/etc/tuxbox-release.env"
+#: What feedguard.fingerprint() writes and the issue of a held feed names.
+_FINGERPRINT = re.compile(r"[0-9a-f]{12}")
 
 
-def main() -> int:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("run", "status", "deadman"))
-    parser.add_argument("--env", default="/etc/tuxbox-release.env")
+    env_help = f"environment file (default {DEFAULT_ENV})"
+    dry_help = "walk every phase without building or uploading"
+    draft_help = ("build and upload for real, but stop at the draft instead "
+                  "of publishing")
+    parser.add_argument("--env", default=DEFAULT_ENV, help=env_help)
+    # Service units and operators also give these before the command.
     parser.add_argument("--dry-run", action="store_true",
-                        help="walk every phase without building or uploading")
+                        help=f"run: {dry_help}")
     parser.add_argument("--keep-draft", action="store_true",
-                        help="build and upload for real, but stop at the "
-                             "draft instead of publishing")
-    args = parser.parse_args()
+                        help=f"run: {draft_help}")
+    # The same options are accepted after the command; SUPPRESS keeps a
+    # value given before the command when it is not repeated there.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--env", default=argparse.SUPPRESS, help=env_help)
+    commands = parser.add_subparsers(dest="command", required=True,
+                                     metavar="command")
 
-    # Only a real run needs the token and the mail address. status and
-    # deadman must stay usable before the bot account exists.
-    needs_secrets = args.command == "run" and not args.dry_run
-    cfg = load_config(Path(args.env), require_secrets=needs_secrets)
+    run_cmd = commands.add_parser(
+        "run", parents=[common],
+        help="build every machine and release its feed and image")
+    run_cmd.add_argument("--dry-run", action="store_true",
+                         default=argparse.SUPPRESS, help=dry_help)
+    run_cmd.add_argument("--keep-draft", action="store_true",
+                         default=argparse.SUPPRESS, help=draft_help)
+    run_cmd.add_argument("--packages-only", action="store_true",
+                         help="release the machines' package feeds and no "
+                              "image")
 
-    if args.command == "run":
-        install_signal_handlers()
-        return run(cfg, date.today(), dry_run=args.dry_run,
-                   keep_draft=args.keep_draft)
+    commands.add_parser(
+        "status", parents=[common],
+        help="show the newest run and what each machine's feed store holds")
+    commands.add_parser(
+        "deadman", parents=[common],
+        help="mail when the monthly build is missing")
 
-    if args.command == "status":
-        state = last_state(cfg.state_dir)
-        if state is None:
-            print("noch kein Lauf")
-            return 1
+    approve = commands.add_parser(
+        "approve", parents=[common],
+        help="approve the findings of a held feed for the next run")
+    approve.add_argument("--machine", required=True)
+    approve.add_argument("--fingerprint", required=True,
+                         help="the fingerprint the issue of the held feed "
+                              "names")
+
+    rollback = commands.add_parser(
+        "feed-rollback", parents=[common],
+        help="publish an earlier generation of a machine's feed again")
+    rollback.add_argument("--machine", required=True)
+    rollback.add_argument("--generation", required=True,
+                          help="build id of the generation to return to")
+    return parser
+
+
+def _unknown_machine(cfg: Config, machine: str) -> str:
+    """Error text when machine is not configured, else ""."""
+    known = [m.machine for m in cfg.machines]
+    if machine in known:
+        return ""
+    return f"Maschine {machine} ist nicht konfiguriert ({', '.join(known)})"
+
+
+def _machine_line(machine: str, info: dict) -> str:
+    """A machine of the newest run: build status, feed status, a hold."""
+    line = f"  {machine:<10} {info.get('status', '?')}"
+    if "feed" in info:
+        line += f", Feed {info['feed']}"
+        if info.get("generation"):
+            line += f", Generation {info['generation']}"
+        if info.get("fingerprint"):
+            line += f", Fingerabdruck {info['fingerprint']}"
+    return line
+
+
+def _feed_store_lines(cfg: Config) -> list[str]:
+    """What the feed store of each configured machine holds.
+
+    Nothing before the feed settings exist and nothing for a machine
+    whose store does not exist yet.
+    """
+    if feed_config_problem(cfg):
+        return []
+    lines = []
+    for machine in (m.machine for m in cfg.machines):
+        store = FeedStore(cfg.feed_state_dir / machine)
+        if not store.root.is_dir():
+            continue
+        try:
+            parts = [f"Generation {store.released_generation() or '-'}"]
+            if approval := store.approval():
+                parts.append(f"Freigabe {approval}")
+            if rolled_back := store.rollback():
+                parts.append(f"zurueckgedreht auf {rolled_back}")
+            text = ", ".join(parts)
+        except (RuntimeError, OSError, ValueError) as exc:
+            text = str(exc)
+        lines.append(f"  {machine:<10} {text}")
+    return lines
+
+
+def _status(cfg: Config) -> int:
+    state = last_state(cfg.state_dir)
+    if state is None:
+        print("noch kein Lauf")
+    else:
         print(f"Lauf {state['build_id']}")
         for phase in state.get("phases", []):
             print(f"  {phase['phase']:<10} {phase['status']}")
         for machine, info in sorted(state.get("machines", {}).items()):
-            print(f"  {machine:<10} {info['status']}")
-        return 0
+            print(_machine_line(machine, info))
+    stores = _feed_store_lines(cfg)
+    if stores:
+        print(f"Feed-Linie {cfg.feed_line}")
+        print("\n".join(stores))
+    return 1 if state is None else 0
 
+
+def _approve(cfg: Config, machine: str, given: str) -> int:
+    """Store the approval; it needs neither the release secrets nor the lock."""
+    fingerprint = given.lower()
+    problem = _unknown_machine(cfg, machine)
+    if not problem and not _FINGERPRINT.fullmatch(fingerprint):
+        problem = f"Fingerabdruck {given!r} hat nicht 12 Hex-Zeichen"
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    problem = feed_config_problem(cfg)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 1
+    FeedStore(cfg.feed_state_dir / machine).set_approval(fingerprint)
+    print(f"Freigabe fuer {machine} vermerkt; sie gilt fuer den naechsten "
+          f"Lauf mit genau diesen Befunden.")
+    return 0
+
+
+def _feed_rollback(cfg: Config, machine: str, generation: str) -> int:
+    problem = _unknown_machine(cfg, machine)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    problem = feed_config_problem(cfg)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 1
+    install_signal_handlers()
+    try:
+        with acquire_lock(cfg.state_dir):
+            build_id = rollback_feed(cfg, machine, generation, date.today())
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(f"Feed von {machine} zurueckgedreht auf {generation} (neue "
+          f"Generation {build_id}). Die naechste Freigabe fuer {machine} "
+          f"braucht \"tuxbox-release approve\".")
+    return 0
+
+
+def _deadman(cfg: Config) -> int:
     message = deadman_message(last_state(cfg.state_dir, mode="image"),
                               date.today())
     if message:
@@ -55,6 +189,28 @@ def main() -> int:
         return 1
     print("Monatsbuild ist aktuell")
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+
+    # Only a real run needs the token and the mail address. Every other
+    # command must stay usable before the bot account exists.
+    needs_secrets = args.command == "run" and not args.dry_run
+    cfg = load_config(Path(args.env), require_secrets=needs_secrets)
+
+    if args.command == "run":
+        install_signal_handlers()
+        return run(cfg, date.today(), dry_run=args.dry_run,
+                   keep_draft=args.keep_draft,
+                   packages_only=args.packages_only)
+    if args.command == "status":
+        return _status(cfg)
+    if args.command == "approve":
+        return _approve(cfg, args.machine, args.fingerprint)
+    if args.command == "feed-rollback":
+        return _feed_rollback(cfg, args.machine, args.generation)
+    return _deadman(cfg)
 
 
 if __name__ == "__main__":

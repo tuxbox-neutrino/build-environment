@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from fakeline import FakeLine
 from feedhelpers import make_feed
 from tuxbox_release import runner as runner_module
 from tuxbox_release.runner import (should_power_off, preflight, PHASES,
@@ -14,7 +15,6 @@ from tuxbox_release.runner import (should_power_off, preflight, PHASES,
                                    install_signal_handlers, release_feed)
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.feedguard import fingerprint
-from tuxbox_release.feedindex import read_feed
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.state import BuildState, last_state
 
@@ -413,57 +413,6 @@ def _line_config(tmp_path: Path, machines=("hd51",)) -> Config:
                      "feed_base_url": "https://feed.example.org/ipk",
                      "feed_dest": "feed-host:", "feed_line": "4.0",
                      "pr_authority": "a1"})
-
-
-class FakeLine:
-    """The feed server: uploaded generations and one pointer per machine."""
-
-    def __init__(self, root: Path):
-        self.root = root
-        self.pointer: dict[str, str] = {}
-        self.uploads: list[tuple[str, str, str]] = []
-        self.fail_upload: set[str] = set()
-        self.fail_switch: set[str] = set()
-
-    def install(self, monkeypatch) -> None:
-        for name in ("upload_generation", "verify_generation_online",
-                     "switch_pointer", "verify_pointer_online",
-                     "published_feed", "published_highwater"):
-            monkeypatch.setattr(f"tuxbox_release.runner.{name}",
-                                getattr(self, name))
-
-    def upload_generation(self, cfg, machine, build_id, source, previous):
-        self.uploads.append((machine, build_id, previous))
-        if machine in self.fail_upload:
-            raise RuntimeError(f"Feed-Upload {machine} fehlgeschlagen (23): "
-                               f"{source} -> {cfg.feed_dest}4.0/.gen/"
-                               f"{build_id}: Permission denied")
-        shutil.copytree(source, self.root / machine / build_id)
-
-    def verify_generation_online(self, cfg, machine, build_id, source):
-        served = self.root / machine / build_id
-        assert ((served / "highwater.json").read_bytes() ==
-                (source / "highwater.json").read_bytes())
-
-    def switch_pointer(self, cfg, machine, build_id):
-        if machine in self.fail_switch:
-            raise RuntimeError(f"Feed {machine}: Umschalten fehlgeschlagen")
-        self.pointer[machine] = build_id
-
-    def verify_pointer_online(self, cfg, machine, source):
-        assert self.pointer[machine]
-
-    def published_feed(self, cfg, machine, architectures):
-        if machine not in self.pointer:
-            return None
-        feed = read_feed(self.root / machine / self.pointer[machine])
-        return {arch: feed[arch] for arch in architectures}
-
-    def published_highwater(self, cfg, machine):
-        if machine not in self.pointer:
-            return None
-        served = self.root / machine / self.pointer[machine]
-        return json.loads((served / "highwater.json").read_text())
 
 
 @pytest.fixture

@@ -82,6 +82,19 @@ def test_values_survive_a_new_store_on_the_same_root(tmp_path):
         "highwater.json", "kernel.sha256"]
 
 
+def test_a_rollback_marker_is_kept_like_an_approval(tmp_path):
+    root = tmp_path / "state" / "hd51"
+    store = FeedStore(root)
+    assert store.rollback() == ""
+    store.set_rollback("20261101T060000Z")
+    assert FeedStore(root).rollback() == "20261101T060000Z"
+    assert (root / "rollback").read_text() == "20261101T060000Z\n"
+    store.clear_rollback()
+    assert FeedStore(root).rollback() == ""
+    store.clear_rollback()  # clearing twice is fine
+    assert not (root / "rollback").exists()
+
+
 def test_unreadable_state_fails_closed(tmp_path):
     root = tmp_path / "hd51"
     root.mkdir()

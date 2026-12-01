@@ -742,7 +742,8 @@ ID4 = "20261104T060000Z"
 def test_every_generation_names_itself_and_the_kernel_baseline(tmp_path,
                                                                line):
     (_, result), source = _release(tmp_path, ID1, _spec())
-    expected = {"generation": ID1, "kernel_baseline": result.kernel_digest}
+    expected = {"generation": ID1, "kernel_baseline": result.kernel_digest,
+                "rollback": ""}
     assert (source / "line.json").read_text() == json.dumps(
         expected, indent=2, sort_keys=True) + "\n"
     assert line.published_line(None, "hd51") == expected
@@ -799,6 +800,54 @@ def test_a_line_that_serves_indexes_without_its_records_is_refused(
             f'"tuxbox-release feed-rollback" wiederherstellen$')):
         _release(tmp_path, ID2, _spec(a="1.1-r0"))
     assert len(line.uploads) == 1
+
+
+def test_a_restored_store_cannot_use_a_consumed_approval_again(tmp_path,
+                                                               line):
+    # Approval against A, B uses it to drop b, C brings b back, the store
+    # of A (with its approval) is restored, and b goes again.
+    _release(tmp_path, ID1, _spec())
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
+    _store(tmp_path).set_approval(held.fingerprint)
+    backup = _copy_store(tmp_path, "backup")
+    assert _release(tmp_path, ID3, _spec(b=None))[0][0] == "released"
+    assert _release(tmp_path, ID4, _spec())[0][0] == "released"
+    store = _restore_store(tmp_path, backup)
+    assert store.approval() == held.fingerprint
+
+    (status, result), _ = _release(tmp_path, "20261105T060000Z",
+                                   _spec(b=None))
+    assert status == "held"
+    assert result.findings == held.findings
+    assert result.fingerprint == fingerprint(result.findings, ID4)
+    assert result.outdated == held.fingerprint
+    assert store.approval() == ""
+    body = runner_module._held_issue("hd51", "20261105T060000Z", result)
+    assert (f"Die vermerkte Freigabe {held.fingerprint} stammt aus einem "
+            f"aelteren Stand und wurde verworfen.") in body
+    assert line.pointer == {"hd51": ID4}
+
+
+def test_an_approval_dropped_as_outdated_is_noted_in_the_run(tmp_path,
+                                                            monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    assert lr.run(ID1, packages_only=True) == 0
+    lr.store("hd51").set_approval("0123456789ab")
+    shutil.copytree(lr.store("hd51").root, tmp_path / "with-approval",
+                    symlinks=True)
+    lr.specs["hd51"] = _spec(a="1.1-r0")
+    assert lr.run(ID2, packages_only=True) == 0
+    shutil.rmtree(lr.store("hd51").root)
+    shutil.copytree(tmp_path / "with-approval", lr.store("hd51").root,
+                    symlinks=True)
+    lr.mails.clear()
+    lr.specs["hd51"] = _spec(a="1.2-r0")
+    assert lr.run(ID3, packages_only=True) == 0
+    notice = lr.machines(ID3)["hd51"]["notice"]
+    assert notice == ("Die vermerkte Freigabe 0123456789ab stammt aus einem "
+                      "aelteren Stand und wurde verworfen.")
+    [(_, body)] = lr.mails
+    assert notice in body
 
 
 def test_a_line_that_serves_nothing_is_still_unpublished(tmp_path, line):

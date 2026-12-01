@@ -202,7 +202,37 @@ class FeedStore:
     def set_kernel_baseline(self, digest: str) -> None:
         _atomic_write(self.root / "kernel.sha256", f"{digest}\n".encode())
 
+    def _recover_taken(self) -> None:
+        """Put an approval back that take_approval left moved aside.
+
+        A process that dies between moving the approval aside and putting
+        a different one back leaves it under .approved.taken.<pid>. Without
+        an approval beside it, the newest such file is the stored approval
+        again; any other is outdated and goes.
+        """
+        if not self.root.is_dir():
+            return
+        found = []
+        for leftover in self.root.glob(".approved.taken.*"):
+            try:
+                found.append((leftover.stat().st_mtime, leftover))
+            except FileNotFoundError:
+                continue  # its own take_approval just finished with it
+        taken = [leftover for _, leftover in sorted(found)]
+        if not taken:
+            return
+        path = self.root / "approved"
+        if not os.path.lexists(path):
+            try:
+                os.link(taken[-1], path)
+            except FileExistsError:
+                pass
+        for leftover in taken:
+            leftover.unlink(missing_ok=True)
+        _sync_dir(self.root)
+
     def approval(self) -> str:
+        self._recover_taken()
         return (_read_text(self.root / "approved") or "").strip()
 
     def set_approval(self, fingerprint: str) -> None:
@@ -219,6 +249,7 @@ class FeedStore:
         moved one that does not match goes back only where no newer one
         has arrived. Returns whether the approval was taken.
         """
+        self._recover_taken()
         path = self.root / "approved"
         taken = self.root / f".approved.taken.{os.getpid()}"
         try:

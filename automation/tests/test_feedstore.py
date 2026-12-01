@@ -146,6 +146,34 @@ def test_taking_an_approval_removes_only_a_matching_one(tmp_path):
     assert sorted(p.name for p in store.root.iterdir()) == []
 
 
+def test_an_approval_left_moved_aside_is_read_again(tmp_path):
+    # take_approval died between moving the approval aside and putting a
+    # different one back.
+    store = FeedStore(tmp_path / "hd51")
+    store.root.mkdir(parents=True)
+    (store.root / ".approved.taken.4242").write_text("0123456789ab\n")
+    assert store.approval() == "0123456789ab"
+    assert sorted(p.name for p in store.root.iterdir()) == ["approved"]
+
+
+def test_an_approval_beside_one_left_moved_aside_wins(tmp_path):
+    store = FeedStore(tmp_path / "hd51")
+    store.set_approval("bbbbbbbbbbbb")
+    (store.root / ".approved.taken.4242").write_text("aaaaaaaaaaaa\n")
+    assert store.approval() == "bbbbbbbbbbbb"
+    assert sorted(p.name for p in store.root.iterdir()) == ["approved"]
+    assert store.take_approval("bbbbbbbbbbbb") is True
+    assert store.approval() == ""
+
+
+def test_an_approval_left_moved_aside_can_be_taken(tmp_path):
+    store = FeedStore(tmp_path / "hd51")
+    store.root.mkdir(parents=True)
+    (store.root / ".approved.taken.4242").write_text("0123456789ab\n")
+    assert store.take_approval("0123456789ab") is True
+    assert sorted(p.name for p in store.root.iterdir()) == []
+
+
 def test_an_approval_written_while_one_is_taken_stays(tmp_path, monkeypatch):
     store = FeedStore(tmp_path / "hd51")
     store.set_approval("aaaaaaaaaaaa")

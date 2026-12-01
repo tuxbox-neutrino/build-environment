@@ -66,6 +66,9 @@ class GuardResult:
     fingerprint: str = ""
     #: Set by the release: a stored approval it discarded as not matching.
     discarded: str = ""
+    #: Set by the release: a stored approval it discarded because the line
+    #: serves a newer generation than the store had recorded.
+    outdated: str = ""
 
 
 def _located(feed: dict[str, dict[str, Package]]

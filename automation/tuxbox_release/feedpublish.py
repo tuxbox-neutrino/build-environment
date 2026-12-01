@@ -299,17 +299,23 @@ def _same_size(server: _Server, path: str, size: int, where: str) -> None:
 
 
 def _checked_line(body: bytes, where: str) -> dict[str, str]:
-    """line.json as written by the release: exactly its two string fields."""
+    """line.json as written by the release: exactly its three string fields.
+
+    generation is a build id, kernel_baseline a SHA-256 or "", rollback
+    the generation a rollback returned to or "".
+    """
     try:
         line = json.loads(body.decode("utf-8"))
     except ValueError as exc:  # includes UnicodeDecodeError
         raise RecordUnreadable(f"Feed {where}: unlesbar: {exc}") from exc
     if (not isinstance(line, dict) or
-            set(line) != {"generation", "kernel_baseline"} or
+            set(line) != {"generation", "kernel_baseline", "rollback"} or
             not all(isinstance(value, str) for value in line.values()) or
             not _BUILD_ID.fullmatch(line["generation"]) or
             not (line["kernel_baseline"] == "" or
-                 _SHA256.fullmatch(line["kernel_baseline"]))):
+                 _SHA256.fullmatch(line["kernel_baseline"])) or
+            not (line["rollback"] == "" or
+                 _BUILD_ID.fullmatch(line["rollback"]))):
         raise RecordUnreadable(f"Feed {where}: keine gueltige Linienangabe")
     return line
 
@@ -493,9 +499,10 @@ def require_new_generation(cfg: Config, machine: str, build_id: str) -> None:
 def published_line(cfg: Config, machine: str) -> dict[str, str] | None:
     """The line.json the line's pointer serves for machine.
 
-    It names the generation the pointer serves and the line's kernel
-    baseline. None when the server answers 404; anything but its two
-    string fields with a build id as generation raises RecordUnreadable.
+    It names the generation the pointer serves, the line's kernel
+    baseline and the generation a rollback holds the line at. None when
+    the server answers 404; anything but those three string fields
+    raises RecordUnreadable.
     """
     base = image_feed_url(cfg, machine)
     where = f"{machine}/line.json"

@@ -441,6 +441,45 @@ def test_after_a_rollback_the_next_release_waits_for_an_approval(
     assert store.rollback() == "" and store.approval() == ""
 
 
+def test_a_rollback_names_its_hold_on_the_line(tmp_path, cli, line):
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    assert _rollback(cli, env) == 0
+    served = json.loads((line.root / "hd51" / ROLLBACK_ID /
+                         "line.json").read_text())
+    assert served["generation"] == ROLLBACK_ID and served["rollback"] == ID1
+
+
+def test_a_store_restored_from_before_a_rollback_keeps_the_hold(
+        tmp_path, cli, line):
+    # The backup knows nothing of the rollback; the line does.
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    root = _store(env).root
+    shutil.copytree(root, tmp_path / "copy", symlinks=True)
+    assert _rollback(cli, env) == 0
+    shutil.rmtree(root)
+    shutil.copytree(tmp_path / "copy", root, symlinks=True)
+    assert _store(env).rollback() == ""
+
+    status, result = _release(tmp_path, env, ID3, "1.2-r0")
+    assert status == "held"
+    assert [(f.kind, f.old) for f in result.findings] == [("rolled-back", ID1)]
+    assert _store(env).rollback() == ID1
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+
+
+def test_an_approved_release_ends_the_hold_on_the_line(tmp_path, cli, line):
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    assert _rollback(cli, env) == 0
+    _, result = _release(tmp_path, env, ID3, "1.2-r0")
+    assert _approve(cli, env, result.fingerprint) == 0
+    assert _release(tmp_path, env, ID4, "1.2-r0")[0] == "released"
+    served = json.loads((line.root / "hd51" / ID4 / "line.json").read_text())
+    assert served["rollback"] == ""
+
+
 def test_an_approved_release_after_a_rollback_is_not_held_again(
         tmp_path, cli, line):
     # The approval and the hold are used up once the release is recorded,

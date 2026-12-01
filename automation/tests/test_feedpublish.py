@@ -30,8 +30,10 @@ ARCHS = ("all", "cortexa15hf-neon-vfpv4", "hd51")
 BASELINE = "ab" * 32
 
 
-def _line_json(generation: str = BUILD_ID, baseline: str = BASELINE) -> str:
-    return json.dumps({"generation": generation, "kernel_baseline": baseline},
+def _line_json(generation: str = BUILD_ID, baseline: str = BASELINE,
+               rollback: str = "") -> str:
+    return json.dumps({"generation": generation, "kernel_baseline": baseline,
+                       "rollback": rollback},
                       indent=2, sort_keys=True) + "\n"
 
 
@@ -432,9 +434,12 @@ def test_a_pointer_without_line_json_is_refused(tmp_path, server):
 
 def test_the_published_line_is_read_behind_the_pointer(tmp_path, server):
     cfg, line, _ = server
-    _serve_pointer(line, _source(tmp_path))
+    served = _serve_pointer(line, _source(tmp_path))
     assert published_line(cfg, "hd51") == {"generation": BUILD_ID,
-                                           "kernel_baseline": BASELINE}
+                                           "kernel_baseline": BASELINE,
+                                           "rollback": ""}
+    (served / "line.json").write_text(_line_json(rollback="20261201T030000Z"))
+    assert published_line(cfg, "hd51")["rollback"] == "20261201T030000Z"
 
 
 def test_a_line_without_line_json_has_no_published_line(tmp_path, server):
@@ -445,15 +450,18 @@ def test_a_line_without_line_json_has_no_published_line(tmp_path, server):
     assert published_line(cfg, "hd51") is None
 
 
+def _line(**fields) -> bytes:
+    return json.dumps({"generation": BUILD_ID, "kernel_baseline": "",
+                       "rollback": "", **fields}).encode()
+
+
 @pytest.mark.parametrize("body", [
     b"not json", b"[]", b"\xff\xfe",
     json.dumps({"generation": BUILD_ID}).encode(),
-    json.dumps({"generation": BUILD_ID, "kernel_baseline": "",
-                "extra": ""}).encode(),
-    json.dumps({"generation": BUILD_ID, "kernel_baseline": None}).encode(),
-    json.dumps({"generation": "../x", "kernel_baseline": ""}).encode(),
-    json.dumps({"generation": "2027", "kernel_baseline": ""}).encode(),
-    json.dumps({"generation": BUILD_ID, "kernel_baseline": "x"}).encode()])
+    json.dumps({"generation": BUILD_ID, "kernel_baseline": ""}).encode(),
+    _line(extra=""), _line(kernel_baseline=None), _line(generation="../x"),
+    _line(generation="2027"), _line(kernel_baseline="x"),
+    _line(rollback=None), _line(rollback="../x"), _line(rollback="2026")])
 def test_a_malformed_published_line_is_an_error(tmp_path, server, body):
     cfg, line, _ = server
     served = _serve_pointer(line, _source(tmp_path))

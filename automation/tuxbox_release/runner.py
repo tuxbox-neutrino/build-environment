@@ -516,6 +516,8 @@ class LineView:
     generation: str = ""
     #: The line serves a generation newer than the store recorded.
     ahead: bool = False
+    #: The generation a rollback holds the line at; "" when none.
+    rollback: str = ""
     #: Records a rollback went without, e.g. "line.json fehlt".
     missing: list[str] = field(default_factory=list)
 
@@ -543,7 +545,9 @@ def _reconcile(cfg: Config, machine: str, store: FeedStore,
     store's recorded one, and from the store otherwise: after a failed
     switch the line still serves what the store has already let go. The
     store takes the line's kernel baseline when it has none; two
-    different ones are an error. Saves the merged table.
+    different ones are an error. A line ahead that names a rollback sets
+    the store's rollback hold, which a store restored from an older copy
+    would not know. Saves the merged table.
 
     A line that serves indexes serves line.json and highwater.json too;
     for a release a missing or unreadable one is an error, since the line
@@ -575,6 +579,7 @@ def _reconcile(cfg: Config, machine: str, store: FeedStore,
                                   line["generation"] > recorded)
     if view is not None:
         view.generation = line["generation"] if line else ""
+        view.rollback = line["rollback"] if line else ""
         view.ahead = ahead
     local = store.load_highwater()
     conflict = "hat lokal und auf dem Server verschiedene Pruefsummen"
@@ -588,6 +593,8 @@ def _reconcile(cfg: Config, machine: str, store: FeedStore,
     store.save_highwater(table)
     if served_baseline and not baseline:
         store.set_kernel_baseline(served_baseline)
+    if ahead and line["rollback"]:
+        store.set_rollback(line["rollback"])
     return table, served
 
 
@@ -615,7 +622,9 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     pointer where it was.
 
     The result carries the fingerprint an approval must name: the
-    findings together with the generation the store had recorded. A
+    findings together with the newer of the generation the store had
+    recorded and the one the line serves. When the line is ahead of the
+    store, a stored approval is dropped as outdated (result.outdated). A
     stored approval that does not match is discarded once the guard has
     decided (and named in result.discarded when the feed is held), so it
     can never apply to a later state; one that matches stays until the
@@ -623,8 +632,16 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     """
     feed = read_feed(source)
     store = FeedStore(cfg.feed_state_dir / machine)
-    base = store.released_generation()
-    table, served = _reconcile(cfg, machine, store, feed.keys())
+    recorded = store.released_generation()
+    view = LineView()
+    table, served = _reconcile(cfg, machine, store, feed.keys(), view)
+    # An approval kept by a store that is older than the line (restored
+    # from a copy) may already have been used: it goes.
+    outdated = ""
+    if view.ahead and (stored := store.approval()):
+        store.take_approval(stored)
+        outdated = stored
+    base = max(recorded, view.generation)
 
     released = store.released_dir if store.released_dir.is_dir() else None
     result = evaluate(source, feed, table, released, store.kernel_baseline(),
@@ -634,7 +651,8 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
         result = replace(result, findings=result.findings + (
             Finding("rolled-back", "", rolled_back,
                     detail="Linie wurde zurueckgedreht"),))
-    result = replace(result, fingerprint=fingerprint(result.findings, base))
+    result = replace(result, fingerprint=fingerprint(result.findings, base),
+                     outdated=outdated)
     stored = store.approval()
     approved = (bool(result.findings) and is_approvable(result.findings) and
                 stored == result.fingerprint)
@@ -664,16 +682,18 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
 def _publish_generation(cfg: Config, machine: str, build_id: str,
                         source: Path, feed: Feed, today: date,
                         store: FeedStore, table: dict[str, dict],
-                        kernel_digest: str, approval: str = "") -> None:
+                        kernel_digest: str, approval: str = "",
+                        rollback: str = "") -> None:
     """Publish the staged tree source as generation build_id of machine.
 
     Writes table to source/highwater.json, so the line serves the very
-    table the store keeps, and source/line.json, which names build_id and
-    the line's kernel baseline. Uploads and verifies the generation while
-    the line still serves the previous one, records it locally, and only
-    then switches the pointer: a failure up to the record leaves
-    everything as it was; one after it leaves a recorded generation that
-    the next run uploads against.
+    table the store keeps, and source/line.json, which names build_id,
+    the line's kernel baseline and the generation a rollback holds the
+    line at (rollback; "" for a release, which ends a hold). Uploads and
+    verifies the generation while the line still serves the previous
+    one, records it locally, and only then switches the pointer: a
+    failure up to the record leaves everything as it was; one after it
+    leaves a recorded generation that the next run uploads against.
 
     approval is the fingerprint of the approval the release used. After
     the record it is taken first, then the rollback hold is cleared, then
@@ -698,7 +718,8 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     _write_public_json(source / "highwater.json", table)
     _write_public_json(source / "line.json", {
         "generation": build_id,
-        "kernel_baseline": store.kernel_baseline() or kernel_digest})
+        "kernel_baseline": store.kernel_baseline() or kernel_digest,
+        "rollback": rollback})
     upload_generation(cfg, machine, build_id, source, recorded or served)
     verify_generation_online(cfg, machine, build_id, source)
     store.record(build_id, source, feed, today)
@@ -773,9 +794,15 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     store.set_rollback(generation)
     store.clear_approval()
     _publish_generation(cfg, machine, build_id, source, feed,
-                        today, store, table, kernel_digest="")
+                        today, store, table, kernel_digest="",
+                        rollback=generation)
     shutil.rmtree(root, ignore_errors=True)
     return build_id
+
+
+def _outdated(approval: str) -> str:
+    return (f"Die vermerkte Freigabe {approval} stammt aus einem aelteren "
+            f"Stand und wurde verworfen.")
 
 
 def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
@@ -789,6 +816,8 @@ def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
             line += f" ({f.detail})"
         lines.append(line)
     held_fp = result.fingerprint
+    if result.outdated:
+        lines += ["", _outdated(result.outdated)]
     if result.discarded:
         lines += ["", f"Die vermerkte Freigabe {result.discarded} passte "
                       f"nicht zu diesen Befunden und wurde verworfen."]
@@ -854,6 +883,8 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
             open_issue(cfg, f"[feed] {machine} angehalten",
                        _held_issue(machine, build_id, result),
                        issue_fingerprint(issue_key, f"angehalten {held_fp}"))
+        if result is not None and result.outdated:
+            extra["notice"] = _outdated(result.outdated)
         recorded = (build_id if status == "released"
                     else _released_generation(cfg, machine))
         # A failed feed may be recorded locally without being online.
@@ -886,6 +917,8 @@ def _feed_line(machine: str, entry: dict) -> str:
         line += f" - {entry['error']}"
     if entry.get("fingerprint"):
         line += f" (Fingerabdruck {entry['fingerprint']})"
+    if entry.get("notice"):
+        line += f"\n  {entry['notice']}"
     return line
 
 

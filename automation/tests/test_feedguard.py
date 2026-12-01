@@ -9,8 +9,9 @@ from feedhelpers import make_feed, make_ipk, write_indexes
 
 from tuxbox_release.feedguard import (APPROVABLE, META_PACKAGE, REMOVAL_LIST,
                                       Change, Finding, evaluate, fingerprint,
-                                      is_approvable, kernel_image_digest,
-                                      merge_highwater, removal_list)
+                                      is_approvable, is_fingerprint,
+                                      kernel_image_digest, merge_highwater,
+                                      removal_list)
 from tuxbox_release.feedindex import read_feed
 
 ARCH = "cortexa15hf-neon-vfpv4"
@@ -541,6 +542,24 @@ def test_the_fingerprint_ignores_order_and_follows_versions():
     assert fingerprint([b, a]) == first
     assert fingerprint([a, dataclasses.replace(b, detail="other")]) == first
     assert fingerprint([a, dataclasses.replace(b, new="3")]) != first
+
+
+def test_the_fingerprint_covers_the_generation_it_was_found_against():
+    findings = [Finding("vanished", "libc6", "2.35-r0")]
+    lines = "vanished|libc6|2.35-r0|\nbase|20261101T060000Z\n"
+    assert fingerprint(findings, "20261101T060000Z") == hashlib.sha256(
+        lines.encode()).hexdigest()[:12]
+    assert fingerprint(findings, "20261101T060000Z") != fingerprint(
+        findings, "20261102T060000Z")
+    assert fingerprint(findings) == fingerprint(findings, "")
+    assert is_fingerprint(fingerprint(findings, "20261101T060000Z"))
+
+
+@pytest.mark.parametrize("value", ["", "0123456789a", "0123456789abc",
+                                   "0123456789AB", "0123456789ag",
+                                   " 0123456789a", "0123456789ab\n"])
+def test_only_twelve_lowercase_hex_digits_are_a_fingerprint(value):
+    assert not is_fingerprint(value)
 
 
 def test_merging_never_lowers_a_version(tmp_path):

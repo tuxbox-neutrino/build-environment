@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 from datetime import date, timedelta
 from pathlib import Path
@@ -101,6 +102,62 @@ def test_unreadable_state_fails_closed(tmp_path):
     (root / "highwater.json").write_text("{not json")
     with pytest.raises(RuntimeError, match="highwater.json"):
         FeedStore(root).load_highwater()
+
+
+@pytest.mark.parametrize("content", ["", "\n", "xyz\n", "AB" * 32 + "\n",
+                                     "ab" * 31 + "\n"])
+def test_an_unreadable_kernel_baseline_is_refused(tmp_path, content):
+    root = tmp_path / "hd51"
+    root.mkdir()
+    (root / "kernel.sha256").write_text(content)
+    with pytest.raises(RuntimeError,
+                       match="^Feed-Zustand: Kernel-Baseline unlesbar$"):
+        FeedStore(root).kernel_baseline()
+
+
+def test_writes_reach_the_disk_before_and_after_the_rename(tmp_path,
+                                                           monkeypatch):
+    synced = []
+    real = os.fsync
+
+    def recording(fd):
+        synced.append(os.readlink(f"/proc/self/fd/{fd}"))
+        real(fd)
+    monkeypatch.setattr(feedstore.os, "fsync", recording)
+    root = tmp_path / "hd51"
+    FeedStore(root).set_approval("0123456789ab")
+    assert len(synced) == 2
+    assert Path(synced[0]).parent == root
+    assert Path(synced[0]).name.startswith(".approved.")
+    assert synced[1] == str(root)
+
+
+# --- an approval is taken only by the run it was meant for ---------------------
+
+def test_taking_an_approval_removes_only_a_matching_one(tmp_path):
+    store = FeedStore(tmp_path / "hd51")
+    assert store.take_approval("0123456789ab") is False
+    store.set_approval("0123456789ab")
+    assert store.take_approval("ba9876543210") is False
+    assert store.approval() == "0123456789ab"
+    assert store.take_approval("0123456789ab") is True
+    assert store.approval() == ""
+    assert sorted(p.name for p in store.root.iterdir()) == []
+
+
+def test_an_approval_written_while_one_is_taken_stays(tmp_path, monkeypatch):
+    store = FeedStore(tmp_path / "hd51")
+    store.set_approval("aaaaaaaaaaaa")
+    real = os.rename
+
+    def approve_meanwhile(src, dst):
+        real(src, dst)
+        if Path(src).name == "approved":
+            store.set_approval("cccccccccccc")
+    monkeypatch.setattr(feedstore.os, "rename", approve_meanwhile)
+    assert store.take_approval("bbbbbbbbbbbb") is False
+    assert store.approval() == "cccccccccccc"
+    assert sorted(p.name for p in store.root.iterdir()) == ["approved"]
 
 
 def test_stage_keeps_the_replaced_ipk_of_the_previous_generation(tmp_path):
@@ -273,6 +330,118 @@ def test_failed_switch_removes_the_new_index_copy(tmp_path, monkeypatch):
     assert [p.name for p in (store.root / "released.d").iterdir()
             if p.name != "current"] == [
         (store.root / "released.d" / "current").readlink().name]
+
+
+def test_an_exception_right_after_the_switch_keeps_the_new_state(
+        tmp_path, monkeypatch):
+    # A signal can arrive between the switch of current and the end of
+    # record; the cleanup must not take the state current now selects.
+    store = FeedStore(tmp_path / "store")
+    _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
+    staged_b, feed_b = _staged(tmp_path, "B", {ARCH: _pkgs(("foo", "2.0"))})
+    states = store.root / "released.d"
+    real = feedstore._sync_dir
+
+    def interrupted(path):
+        if Path(path) == states:  # the sync that follows the switch
+            raise RuntimeError("SIGTERM erhalten, Lauf abgebrochen")
+        real(path)
+    monkeypatch.setattr(feedstore, "_sync_dir", interrupted)
+    with pytest.raises(RuntimeError, match="SIGTERM"):
+        store.record("B", staged_b, feed_b, DAY0)
+
+    monkeypatch.setattr(feedstore, "_sync_dir", real)
+    again = FeedStore(store.root)
+    assert again.released_generation() == "B"
+    assert _tree(again.released_dir) == _tree(staged_b)
+    assert again.generation_indexes("B") is not None
+
+
+def test_record_flushes_before_it_switches(tmp_path, monkeypatch):
+    events = []
+    monkeypatch.setattr(feedstore.os, "sync", lambda: events.append("sync"))
+    real = feedstore._swap_symlink
+
+    def swap(link, target):
+        events.append("switch")
+        real(link, target)
+    monkeypatch.setattr(feedstore, "_swap_symlink", swap)
+    store = FeedStore(tmp_path / "store")
+    _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
+    assert events == ["sync", "switch"]
+
+
+def test_a_failed_first_record_leaves_an_empty_store(tmp_path, monkeypatch):
+    store = FeedStore(tmp_path / "store")
+    staged, feed = _staged(tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))})
+
+    def broken(link, target):
+        raise OSError("rename failed")
+    monkeypatch.setattr(feedstore, "_swap_symlink", broken)
+    with pytest.raises(OSError):
+        store.record("A", staged, feed, DAY0)
+    assert store.released_generation() == ""
+    assert store.stage(staged, feed, DAY0, KEEP) == []
+    assert not os.path.lexists(store.root / "released.json")
+
+
+# --- a damaged store is refused, not read as "nothing released" ----------------
+
+def _damaged(store: FeedStore, tmp_path: Path) -> list:
+    """What must refuse a damaged store."""
+    staged, feed = _staged(tmp_path, "Z", {ARCH: _pkgs(("foo", "9.0"))})
+    return [store.released_generation,
+            lambda: store.stage(staged, feed, DAY0, KEEP),
+            lambda: store.record("Z", staged, feed, DAY0),
+            lambda: store.restage("A", tmp_path / "rollback")]
+
+
+def test_a_dangling_current_is_refused(tmp_path):
+    store = FeedStore(tmp_path / "store")
+    _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
+    current = store.root / "released.d" / "current"
+    shutil.rmtree(current.parent / os.readlink(current))
+    for call in _damaged(store, tmp_path):
+        with pytest.raises(RuntimeError, match=r"^Feed-Zustand .* ist "
+                                               r"beschaedigt$"):
+            call()
+
+
+@pytest.mark.parametrize("link", ["released.json", "released"])
+def test_a_fixed_link_whose_target_is_gone_is_refused(tmp_path, link):
+    store = FeedStore(tmp_path / "store")
+    _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
+    current = store.root / "released.d" / "current"
+    target = current.parent / os.readlink(current) / link
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    for call in _damaged(store, tmp_path):
+        with pytest.raises(RuntimeError,
+                           match=f"^Feed-Zustand .*{link} ist beschaedigt$"):
+            call()
+
+
+def test_state_directories_without_current_are_refused(tmp_path):
+    store = FeedStore(tmp_path / "store")
+    _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
+    (store.root / "released.d" / "current").unlink()
+    (store.root / "released.json").unlink()
+    (store.root / "released").unlink()
+    for call in _damaged(store, tmp_path):
+        with pytest.raises(RuntimeError,
+                           match=r"^Feed-Zustand .*released\.d ist "
+                                 r"beschaedigt$"):
+            call()
+
+
+def test_a_missing_fixed_link_beside_current_is_refused(tmp_path):
+    store = FeedStore(tmp_path / "store")
+    _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
+    (store.root / "released.json").unlink()
+    with pytest.raises(RuntimeError, match="beschaedigt"):
+        store.released_generation()
 
 
 def test_repeated_record_keeps_the_index_copy(tmp_path):

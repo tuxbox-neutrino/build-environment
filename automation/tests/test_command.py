@@ -349,7 +349,8 @@ def test_after_a_rollback_the_next_release_waits_for_an_approval(
         ("rolled-back", "", ID1, "", "Linie wurde zurueckgedreht")]
     assert line.pointer == {"hd51": ROLLBACK_ID}
 
-    assert _approve(cli, env, fingerprint(result.findings)) == 0
+    assert result.fingerprint == fingerprint(result.findings, ROLLBACK_ID)
+    assert _approve(cli, env, result.fingerprint) == 0
     status, _ = _release(tmp_path, env, ID4, "1.2-r0")
     assert status == "released" and line.pointer == {"hd51": ID4}
     store = _store(env)
@@ -364,7 +365,7 @@ def test_an_approved_release_after_a_rollback_is_not_held_again(
     _two_generations(tmp_path, env)
     assert _rollback(cli, env) == 0
     _, result = _release(tmp_path, env, ID3, "1.2-r0")
-    assert _approve(cli, env, fingerprint(result.findings)) == 0
+    assert _approve(cli, env, result.fingerprint) == 0
     line.fail_switch.add("hd51")
     with pytest.raises(RuntimeError, match="Umschalten"):
         _release(tmp_path, env, ID4, "1.2-r0")
@@ -381,8 +382,9 @@ def test_the_held_issue_of_a_rollback_has_no_empty_package(tmp_path):
     result = GuardResult(
         findings=(Finding("rolled-back", "", ID1,
                           detail="Linie wurde zurueckgedreht"),),
-        changes=(), kernel_digest="", removed=frozenset())
+        changes=(), kernel_digest="", removed=frozenset(), fingerprint=FP)
     body = runner._held_issue("hd51", ID3, result)
+    assert f"--fingerprint {FP}" in body
     assert (f"- `rolled-back`: `{ID1}` -> `-` (Linie wurde zurueckgedreht)"
             in body.splitlines())
     assert "``" not in body

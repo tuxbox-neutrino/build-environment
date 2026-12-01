@@ -485,9 +485,10 @@ def test_a_vanished_package_is_released_once_approved(tmp_path, line):
     (status, result), _ = _release(tmp_path, ID2, _spec(b=None))
     assert status == "held"
     assert [(f.kind, f.package) for f in result.findings] == [("vanished", "b")]
+    assert result.fingerprint == fingerprint(result.findings, ID1)
 
     store = _store(tmp_path)
-    store.set_approval(fingerprint(result.findings))
+    store.set_approval(result.fingerprint)
     (status, _), _ = _release(tmp_path, ID3, _spec(b=None))
     assert status == "released"
     assert store.approval() == ""
@@ -495,21 +496,103 @@ def test_a_vanished_package_is_released_once_approved(tmp_path, line):
     assert line.pointer == {"hd51": ID3}
 
 
-def test_an_approval_for_other_findings_does_not_help(tmp_path, line):
+def test_an_approval_for_other_findings_is_discarded(tmp_path, line):
     _release(tmp_path, ID1, _spec())
     _store(tmp_path).set_approval("0123456789ab")
-    (status, _), _ = _release(tmp_path, ID2, _spec(b=None))
+    (status, result), _ = _release(tmp_path, ID2, _spec(b=None))
     assert status == "held"
-    assert _store(tmp_path).approval() == "0123456789ab"
+    assert result.discarded == "0123456789ab"
+    assert _store(tmp_path).approval() == ""
     assert len(line.uploads) == 1
+    body = runner_module._held_issue("hd51", ID2, result)
+    assert ("Die vermerkte Freigabe 0123456789ab passte nicht zu diesen "
+            "Befunden und wurde verworfen.") in body
+
+
+@pytest.mark.parametrize("spec, expected", [(_spec(a="1.1-r0"), "released"),
+                                            (_spec(), "unchanged")])
+def test_an_approval_a_clean_run_does_not_need_is_discarded(
+        tmp_path, line, spec, expected):
+    _release(tmp_path, ID1, _spec())
+    _store(tmp_path).set_approval("0123456789ab")
+    (status, result), _ = _release(tmp_path, ID2, spec)
+    assert (status, result.findings) == (expected, ())
+    assert _store(tmp_path).approval() == ""
+
+
+def test_an_approval_belongs_to_the_generation_it_was_given_against(
+        tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
+    # Another release makes ID3 the recorded generation; only then is the
+    # approval for the findings against ID1 given.
+    assert _release(tmp_path, ID3, _spec(a="1.1-r0"))[0][0] == "released"
+    _store(tmp_path).set_approval(held.fingerprint)
+    (status, result), _ = _release(tmp_path, "20261104T060000Z",
+                                   _spec(a="1.1-r0", b=None))
+    assert result.findings == held.findings
+    assert status == "held" and result.fingerprint != held.fingerprint
+    assert result.discarded == held.fingerprint
+    assert line.pointer == {"hd51": ID3}
 
 
 def test_an_unapprovable_finding_stays_held_with_its_approval(tmp_path, line):
     _release(tmp_path, ID1, _spec())
     (_, result), _ = _release(tmp_path, ID2, _spec(a="0.9-r0"))
-    _store(tmp_path).set_approval(fingerprint(result.findings))
-    (status, _), _ = _release(tmp_path, ID3, _spec(a="0.9-r0"))
+    _store(tmp_path).set_approval(result.fingerprint)
+    (status, again), _ = _release(tmp_path, ID3, _spec(a="0.9-r0"))
+    assert status == "held" and again.discarded == ""
+    assert _store(tmp_path).approval() == result.fingerprint
+
+
+def test_a_failed_upload_keeps_a_matching_approval(tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
+    _store(tmp_path).set_approval(held.fingerprint)
+    line.fail_upload.add("hd51")
+    with pytest.raises(RuntimeError, match="Feed-Upload"):
+        _release(tmp_path, ID3, _spec(b=None))
+    assert _store(tmp_path).approval() == held.fingerprint
+    line.fail_upload.clear()
+    assert _release(tmp_path, "20261104T060000Z",
+                    _spec(b=None))[0][0] == "released"
+    assert _store(tmp_path).approval() == ""
+
+
+def test_an_approval_written_during_a_release_survives_it(tmp_path, line,
+                                                          monkeypatch):
+    _release(tmp_path, ID1, _spec())
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
+    store = _store(tmp_path)
+    store.set_approval(held.fingerprint)
+
+    def upload(cfg, machine, build_id, source, previous):
+        store.set_approval("fedcba987654")  # approve runs meanwhile
+        line.upload_generation(cfg, machine, build_id, source, previous)
+    monkeypatch.setattr("tuxbox_release.runner.upload_generation", upload)
+    assert _release(tmp_path, ID3, _spec(b=None))[0][0] == "released"
+    assert store.approval() == "fedcba987654"
+
+
+def test_a_release_killed_after_taking_its_approval_asks_again(
+        tmp_path, line, monkeypatch):
+    _release(tmp_path, ID1, _spec())
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
+    _store(tmp_path).set_approval(held.fingerprint)
+
+    def killed(self):
+        raise runner_module.RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr(FeedStore, "clear_rollback", killed)
+    with pytest.raises(runner_module.RunAborted):
+        _release(tmp_path, ID3, _spec(b=None))
+    monkeypatch.undo()
+    line.install(monkeypatch)
+    store = _store(tmp_path)
+    assert store.approval() == "" and store.released_generation() == ID3
+    (status, result), _ = _release(tmp_path, "20261104T060000Z",
+                                   _spec(b=None))
     assert status == "held"
+    assert [f.kind for f in result.findings] == ["vanished"]
 
 
 def test_a_failed_switch_keeps_the_record_and_the_next_run_links_to_it(
@@ -546,7 +629,7 @@ def test_an_approved_release_with_a_failed_switch_needs_no_new_approval(
     # approval let go; that must not bring the package back into the table.
     _release(tmp_path, ID1, _spec())
     (_, result), _ = _release(tmp_path, ID2, _spec(b=None))
-    _store(tmp_path).set_approval(fingerprint(result.findings))
+    _store(tmp_path).set_approval(result.fingerprint)
     line.fail_switch.add("hd51")
     with pytest.raises(RuntimeError, match="Umschalten"):
         _release(tmp_path, ID3, _spec(b=None))

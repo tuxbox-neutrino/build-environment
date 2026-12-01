@@ -30,6 +30,7 @@ _KERNEL_IMAGE = "kernel-image"
 _MODULES = ("lib/modules/", "usr/lib/modules/")
 _KERNEL_DEPENDENCY = re.compile(r"kernel-\d")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_FINGERPRINT = re.compile(r"[0-9a-f]{12}")
 _CHUNK = 1 << 20
 
 
@@ -61,6 +62,10 @@ class GuardResult:
     changes: tuple[Change, ...]
     kernel_digest: str  # "" when the feed has no kernel-image package
     removed: frozenset[str]  # left the feed and are on the removal list
+    #: Set by the release: what an approval of these findings must name.
+    fingerprint: str = ""
+    #: Set by the release: a stored approval it discarded as not matching.
+    discarded: str = ""
 
 
 def _located(feed: dict[str, dict[str, Package]]
@@ -269,10 +274,20 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
                        kernel_digest=digest, removed=frozenset(removed))
 
 
-def fingerprint(findings: Iterable[Finding]) -> str:
-    """Short digest that names one set of findings for an approval."""
+def fingerprint(findings: Iterable[Finding], base: str = "") -> str:
+    """Short digest that names one set of findings for an approval.
+
+    base is the generation the store had recorded when the findings were
+    found: an approval holds only for the state it was given against.
+    """
     lines = sorted(f"{f.kind}|{f.package}|{f.old}|{f.new}\n" for f in findings)
+    lines.append(f"base|{base}\n")
     return hashlib.sha256("".join(lines).encode()).hexdigest()[:12]
+
+
+def is_fingerprint(value: str) -> bool:
+    """True for what fingerprint() writes: 12 lowercase hex digits."""
+    return bool(_FINGERPRINT.fullmatch(value))
 
 
 def is_approvable(findings: Iterable[Finding]) -> bool:

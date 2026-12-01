@@ -10,9 +10,11 @@ work.
 
 ``released`` and ``released.json`` are fixed symlinks into
 ``released.d/current``, which points at one complete state directory. A
-record builds the next state directory beside the current one and then
-switches ``current`` with a single rename, so a record that fails half-way
-leaves the previous state untouched.
+record builds the next state directory beside the current one, flushes it
+to disk and then switches ``current`` with a single rename, so a record
+that fails half-way leaves the previous state untouched. Links or state
+directories that do not fit together mark a damaged store, which is
+refused rather than read as one that never released anything.
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ from .feedindex import Package, read_feed
 _INDEXES = ("Packages", "Packages.gz")
 #: Generation ids are build ids: a plain directory name, no dot first.
 _GENERATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _CHUNK = 1 << 20
 
 Feed = dict[str, dict[str, Package]]
@@ -40,17 +43,29 @@ def _check_generation(generation: str) -> None:
         raise RuntimeError(f"Generation {generation!r}: ungueltige Kennung")
 
 
+def _sync_dir(path: Path) -> None:
+    """Make the entries of the directory path durable."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
-    """Write through a temporary file in the same directory, then rename."""
+    """Write through a synced temporary file, rename, sync the directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    _sync_dir(path.parent)
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -154,7 +169,14 @@ class FeedStore:
         _write_json(self.root / "highwater.json", table)
 
     def kernel_baseline(self) -> str:
-        return (_read_text(self.root / "kernel.sha256") or "").strip()
+        """The kernel image digest of the line; "" before there is one."""
+        text = _read_text(self.root / "kernel.sha256")
+        if text is None:
+            return ""
+        digest = text.strip()
+        if not _SHA256.fullmatch(digest):
+            raise RuntimeError("Feed-Zustand: Kernel-Baseline unlesbar")
+        return digest
 
     def set_kernel_baseline(self, digest: str) -> None:
         _atomic_write(self.root / "kernel.sha256", f"{digest}\n".encode())
@@ -168,6 +190,32 @@ class FeedStore:
     def clear_approval(self) -> None:
         (self.root / "approved").unlink(missing_ok=True)
 
+    def take_approval(self, fingerprint: str) -> bool:
+        """Remove the stored approval if, and only if, it is fingerprint.
+
+        The approval is moved aside before it is read, so one that the
+        approve command writes meanwhile is never removed in its place: a
+        moved one that does not match goes back only where no newer one
+        has arrived. Returns whether the approval was taken.
+        """
+        path = self.root / "approved"
+        taken = self.root / f".approved.taken.{os.getpid()}"
+        try:
+            os.rename(path, taken)
+        except FileNotFoundError:
+            return False
+        try:
+            if taken.read_text(encoding="utf-8").strip() == fingerprint:
+                return True
+            try:
+                os.link(taken, path)
+            except FileExistsError:
+                pass
+            return False
+        finally:
+            taken.unlink(missing_ok=True)
+            _sync_dir(self.root)
+
     def rollback(self) -> str:
         """The generation the line was rolled back to; "" when none."""
         return (_read_text(self.root / "rollback") or "").strip()
@@ -180,7 +228,33 @@ class FeedStore:
 
     # -- released state -------------------------------------------------
 
+    def _check_intact(self) -> None:
+        """Refuse a store whose links and state directories do not fit.
+
+        A fixed link or current pointing nowhere, current without both
+        fixed links, or state directories without current: reading such a
+        store would make it look as if nothing had been released.
+        """
+        for link in (self._released_json, self.released_dir, self._current):
+            if link.is_symlink() and not link.exists():
+                raise RuntimeError(f"Feed-Zustand {link} ist beschaedigt")
+        if self._current.is_symlink():
+            for link in (self._released_json, self.released_dir):
+                if not link.is_symlink():
+                    raise RuntimeError(f"Feed-Zustand {link} ist beschaedigt")
+        elif self._states.is_dir() and any(
+                path.is_dir() for path in self._states.iterdir()):
+            raise RuntimeError(f"Feed-Zustand {self._states} ist beschaedigt")
+
+    def _selects(self, state: Path) -> bool:
+        """True when current names the state directory state."""
+        try:
+            return os.readlink(self._current) == state.name
+        except OSError:
+            return False
+
     def _released(self) -> tuple[str, dict[str, str]]:
+        self._check_intact()
         data = _read_json(self._released_json)
         if data is None:
             return "", {}
@@ -260,11 +334,18 @@ class FeedStore:
                         {"generation": build_id, "retired": retired})
             generation = self._save_indexes(build_id, staged)
             self._ensure_links()
+            # The new state must be on disk before current selects it.
+            os.sync()
             _swap_symlink(self._current, state.name)
+            _sync_dir(self._states)
         except BaseException:
-            shutil.rmtree(state, ignore_errors=True)
-            if generation is not None:
-                shutil.rmtree(generation, ignore_errors=True)
+            # Whether the switch happened is read from the link itself: an
+            # exception can arrive right after the rename.
+            if not self._selects(state):
+                shutil.rmtree(state, ignore_errors=True)
+                if generation is not None:
+                    shutil.rmtree(generation, ignore_errors=True)
+                self._drop_dangling_links()
             raise
         for path in self._states.iterdir():
             if path.name in (self._current.name, state.name):
@@ -309,6 +390,19 @@ class FeedStore:
             if link.exists():
                 raise RuntimeError(f"Feed-Zustand: {link} ist kein Verweis")
             os.symlink(target, link)
+        _sync_dir(self.root)
+
+    def _drop_dangling_links(self) -> None:
+        """Remove the fixed links a failed first record left pointing nowhere.
+
+        Only while no current exists: then nothing was ever released and
+        the links are this record's own.
+        """
+        if os.path.lexists(self._current):
+            return
+        for link in (self.released_dir, self._released_json):
+            if link.is_symlink() and not link.exists():
+                link.unlink()
 
     # -- earlier generations --------------------------------------------
 
@@ -325,6 +419,7 @@ class FeedStore:
         ipk they name from the released tree; refuses when one is gone or
         no longer matches its index.
         """
+        self._check_intact()
         source = self.generation_indexes(generation)
         if source is None:
             raise RuntimeError(f"Generation {generation} ist unbekannt")

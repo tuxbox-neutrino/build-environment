@@ -420,9 +420,17 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     rollback every feed is held until it is approved; otherwise the next
     run would publish the newer state again. Any RuntimeError leaves the
     pointer where it was.
+
+    The result carries the fingerprint an approval must name: the
+    findings together with the generation the store had recorded. A
+    stored approval that does not match is discarded once the guard has
+    decided (and named in result.discarded when the feed is held), so it
+    can never apply to a later state; one that matches stays until the
+    release records its generation.
     """
     feed = read_feed(source)
     store = FeedStore(cfg.feed_state_dir / machine)
+    base = store.released_generation()
 
     # What the line serves counts as published even when this host lost
     # its own record of it.
@@ -443,12 +451,16 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
         result = replace(result, findings=result.findings + (
             Finding("rolled-back", "", rolled_back,
                     detail="Linie wurde zurueckgedreht"),))
-    approved = False
-    if result.findings:
-        if not (is_approvable(result.findings) and
-                store.approval() == fingerprint(result.findings)):
-            return "held", result
-        approved = True
+    result = replace(result, fingerprint=fingerprint(result.findings, base))
+    stored = store.approval()
+    approved = (bool(result.findings) and is_approvable(result.findings) and
+                stored == result.fingerprint)
+    if stored and (not result.findings or stored != result.fingerprint):
+        store.take_approval(stored)
+        if result.findings:
+            result = replace(result, discarded=stored)
+    if result.findings and not approved:
+        return "held", result
     if (not approved and not result.changes and not result.removed
             and served is not None and _versions(served) == _versions(feed)):
         return "unchanged", result
@@ -459,14 +471,15 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     new_table = merge_highwater(table, feed, gone=frozenset(gone))
     store.stage(source, feed, today, cfg.feed_keep_days)
     _publish_generation(cfg, machine, build_id, source, feed, today, store,
-                        new_table, result.kernel_digest, approved)
+                        new_table, result.kernel_digest,
+                        approval=result.fingerprint if approved else "")
     return "released", result
 
 
 def _publish_generation(cfg: Config, machine: str, build_id: str,
                         source: Path, feed: Feed, today: date,
                         store: FeedStore, table: dict[str, dict],
-                        kernel_digest: str, approval_used: bool) -> None:
+                        kernel_digest: str, approval: str = "") -> None:
     """Publish the staged tree source as generation build_id of machine.
 
     Writes table to source/highwater.json, so the line serves the very
@@ -475,6 +488,12 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     switches the pointer: a failure up to the record leaves everything as
     it was; one after it leaves a recorded generation that the next run
     uploads against.
+
+    approval is the fingerprint of the approval the release used. After
+    the record it is taken first, then the rollback hold is cleared, then
+    the table and the kernel baseline are saved: whichever step a crash
+    interrupts, the next run asks for an approval again rather than using
+    one twice, and a failed switch afterwards does not ask again.
     """
     (source / "highwater.json").write_text(
         json.dumps(table, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -482,15 +501,13 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
                       store.released_generation())
     verify_generation_online(cfg, machine, build_id, source)
     store.record(build_id, source, feed, today)
-    store.prune_generations()
+    if approval:
+        store.take_approval(approval)
+        store.clear_rollback()
     store.save_highwater(table)
     if kernel_digest and not store.kernel_baseline():
         store.set_kernel_baseline(kernel_digest)
-    if approval_used:
-        # Used up with the record: a failed switch below must not ask for
-        # the same approval again.
-        store.clear_approval()
-        store.clear_rollback()
+    store.prune_generations()
     switch_pointer(cfg, machine, build_id)
     verify_pointer_online(cfg, machine, source)
 
@@ -518,7 +535,7 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     store.stage(source, feed, today, cfg.feed_keep_days)
     _publish_generation(cfg, machine, build_id, source, feed,
                         today, store, store.load_highwater(),
-                        kernel_digest="", approval_used=False)
+                        kernel_digest="")
     store.set_rollback(generation)
     shutil.rmtree(root)
     return build_id
@@ -534,7 +551,10 @@ def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
         if f.detail:
             line += f" ({f.detail})"
         lines.append(line)
-    held_fp = fingerprint(result.findings)
+    held_fp = result.fingerprint
+    if result.discarded:
+        lines += ["", f"Die vermerkte Freigabe {result.discarded} passte "
+                      f"nicht zu diesen Befunden und wurde verworfen."]
     lines.append("")
     if is_approvable(result.findings):
         lines += ["Die Befunde sind freigebbar. Wenn sie gewollt sind, auf dem "
@@ -581,7 +601,7 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
                        f"Lauf `{build_id}`.\n\n{_public(cfg, str(exc))}",
                        issue_fingerprint(machine, "feed fehlgeschlagen"))
         if status == "held":
-            held_fp = fingerprint(result.findings)
+            held_fp = result.fingerprint
             extra = {"fingerprint": held_fp,
                      "findings": [asdict(f) for f in result.findings]}
             open_issue(cfg, f"[feed] {machine} angehalten",

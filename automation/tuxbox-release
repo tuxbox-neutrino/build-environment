@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Entry point for the Tuxbox-OS release runs and the operator's commands."""
 import argparse
-import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -10,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from tuxbox_release.config import Config, load_config
 from tuxbox_release.feed import feed_config_problem
+from tuxbox_release.feedguard import is_fingerprint
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import (deadman_message, mail_subject,
                                    send_mail)
@@ -18,8 +18,6 @@ from tuxbox_release.runner import (install_signal_handlers, rollback_feed,
 from tuxbox_release.state import acquire_lock, last_state
 
 DEFAULT_ENV = "/etc/tuxbox-release.env"
-#: What feedguard.fingerprint() writes and the issue of a held feed names.
-_FINGERPRINT = re.compile(r"[0-9a-f]{12}")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -143,7 +141,7 @@ def _approve(cfg: Config, machine: str, given: str) -> int:
     """Store the approval; it needs neither the release secrets nor the lock."""
     fingerprint = given.lower()
     problem = _unknown_machine(cfg, machine)
-    if not problem and not _FINGERPRINT.fullmatch(fingerprint):
+    if not problem and not is_fingerprint(fingerprint):
         problem = f"Fingerabdruck {given!r} hat nicht 12 Hex-Zeichen"
     if problem:
         print(problem, file=sys.stderr)

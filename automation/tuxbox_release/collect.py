@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -207,11 +209,31 @@ def archive_release(cfg: Config, build_id: str, files: list[Path]) -> Path:
 
     Only the given files: the next run diffs against the newest archived
     package list of a machine, so an unpublished build must not be there.
+    The copy is made under a temporary dot-name beside the target and
+    renamed into place, so nothing incomplete ever has the final name. An
+    archive of the same build id stays until the new one is complete;
+    then it is moved aside and replaced by the rename (no single rename
+    replaces a directory that is not empty).
     """
+    cfg.archive_root.mkdir(parents=True, exist_ok=True)
     target = cfg.archive_root / build_id
-    if target.exists():
-        shutil.rmtree(target)
-    target.mkdir(parents=True)
-    for path in files:
-        shutil.copy2(path, target / path.name)
+    tmp = Path(tempfile.mkdtemp(dir=cfg.archive_root, prefix=f".{build_id}."))
+    aside = None
+    try:
+        for path in files:
+            shutil.copy2(path, tmp / path.name)
+        if target.exists():
+            aside = Path(tempfile.mkdtemp(dir=cfg.archive_root,
+                                          prefix=f".{build_id}.old."))
+            os.rename(target, aside / build_id)
+        os.rename(tmp, target)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if aside is not None:
+            if not os.path.lexists(target):
+                os.rename(aside / build_id, target)  # the earlier one goes back
+            shutil.rmtree(aside, ignore_errors=True)
+        raise
+    if aside is not None:
+        shutil.rmtree(aside, ignore_errors=True)
     return target

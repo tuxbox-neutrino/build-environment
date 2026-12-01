@@ -1,11 +1,14 @@
 """Publish one monthly release to GitHub."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 
+from .collect import EXTRA_SUFFIXES, IMAGE_SUFFIXES
 from .config import Config
 
 
@@ -54,6 +57,52 @@ def release_exists(cfg: Config, tag: str) -> bool:
                             capture_output=True, text=True, env=env,
                             check=False)
     return result.returncode == 0
+
+
+def foreign_machines(cfg: Config, tag: str,
+                     released: Iterable[str]) -> list[str]:
+    """What the published release tag holds that this run does not release.
+
+    A rerun of a month that releases fewer machines than the release
+    already carries must not shrink it. Each image asset belongs to the
+    longest configured machine name it carries as "-<machine>-"; the
+    machines among them that are not in released are returned, and an
+    image asset of no configured machine under its own name. Empty when
+    the release does not exist or is still a draft.
+    """
+    env = dict(os.environ, GH_TOKEN=cfg.token)
+    result = subprocess.run(["gh", "release", "view", tag,
+                             "--repo", cfg.publish_repo,
+                             "--json", "isDraft,assets"],
+                            capture_output=True, text=True, env=env,
+                            check=False)
+    if result.returncode != 0:
+        return []
+    try:
+        listing = json.loads(result.stdout)
+        draft = listing["isDraft"]
+        names = [asset["name"] for asset in listing["assets"]]
+        if not isinstance(draft, bool) or not all(isinstance(name, str)
+                                                  for name in names):
+            raise TypeError("unexpected value")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"Release {tag}: Liste der Assets unlesbar "
+                           f"({exc})") from None
+    if draft:
+        return []
+    machines = sorted((m.machine for m in cfg.machines), key=len,
+                      reverse=True)
+    released = set(released)
+    foreign = set()
+    for name in names:
+        if not name.endswith(IMAGE_SUFFIXES + EXTRA_SUFFIXES):
+            continue
+        owner = next((m for m in machines if f"-{m}-" in name), None)
+        if owner is None:
+            foreign.add(name)
+        elif owner not in released:
+            foreign.add(owner)
+    return sorted(foreign)
 
 
 def _run(cmd: list[str], cfg: Config) -> str:
@@ -121,8 +170,14 @@ def publish(cfg: Config, tag: str, notes: str, assets: list[Path],
         return f"(dry-run) would publish {tag} with {len(assets)} assets"
 
     if release_exists(cfg, tag):
-        # Rerun: keep the release, but refresh the notes - they now describe
-        # more machines than the first attempt's did.
+        # Rerun: keep the release. The new assets go up and are verified
+        # first; only then the notes are refreshed (they now describe more
+        # machines than the first attempt's did) and the earlier attempt's
+        # assets removed, so the release is never without its images.
+        # Equal names (SHA256SUMS) are replaced in place by the upload.
+        _run(gh_upload_command(cfg.publish_repo, tag,
+                               [str(a) for a in assets]), cfg)
+        verify_uploads(cfg, tag, assets)
         _run(["gh", "release", "edit", tag, "--repo", cfg.publish_repo,
               "--notes-file", str(notes_file)], cfg)
         prune_assets(cfg, tag, {a.name for a in assets})
@@ -131,8 +186,9 @@ def publish(cfg: Config, tag: str, notes: str, assets: list[Path],
         target = commit if cfg.publish_repo == cfg.repo else None
         _run(gh_create_draft_command(cfg.publish_repo, tag, str(notes_file),
                                      target), cfg)
-    _run(gh_upload_command(cfg.publish_repo, tag, [str(a) for a in assets]), cfg)
-    verify_uploads(cfg, tag, assets)
+        _run(gh_upload_command(cfg.publish_repo, tag,
+                               [str(a) for a in assets]), cfg)
+        verify_uploads(cfg, tag, assets)
     if keep_draft:
         return f"(draft) {tag} with {len(assets)} verified assets, not published"
     _run(["gh", "release", "edit", tag, "--repo", cfg.publish_repo, "--draft=false"], cfg)

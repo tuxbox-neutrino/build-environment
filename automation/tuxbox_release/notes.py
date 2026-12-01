@@ -43,9 +43,18 @@ def write_package_list(packages: dict[str, str], dest: Path, machine: str) -> Pa
     return target
 
 
+def _archived(archive_root: Path, name: str) -> list[Path]:
+    """name in every archived run, oldest first.
+
+    A directory starting with a dot is an archive copy still being made.
+    """
+    return sorted(path for path in Path(archive_root).glob(f"*/{name}")
+                  if not path.parent.name.startswith("."))
+
+
 def previous_package_list(archive_root: Path, machine: str) -> dict[str, str]:
     """Package set of the most recent archived run, empty on the first run."""
-    candidates = sorted(Path(archive_root).glob(f"*/packages-{machine}.txt"))
+    candidates = _archived(archive_root, f"packages-{machine}.txt")
     if not candidates:
         return {}
     versions: dict[str, str] = {}
@@ -71,7 +80,7 @@ def write_package_sections(sections: dict[str, str], dest: Path, machine: str) -
 
 def previous_package_sections(archive_root: Path, machine: str) -> dict[str, str]:
     """Sections of the most recent archived run, empty if none was kept."""
-    candidates = sorted(Path(archive_root).glob(f"*/sections-{machine}.txt"))
+    candidates = _archived(archive_root, f"sections-{machine}.txt")
     if not candidates:
         return {}
     sections: dict[str, str] = {}

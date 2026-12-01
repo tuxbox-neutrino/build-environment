@@ -130,6 +130,20 @@ def test_previous_list_uses_the_newest_archived_run(tmp_path):
     assert previous_package_list(tmp_path, "hd51") == {"neutrino": "2.0"}
 
 
+def test_an_unfinished_archive_copy_is_not_a_previous_run(tmp_path):
+    # archive_release writes under a dot-name until the copy is complete.
+    unfinished = tmp_path / ".20261101T060000Z.abcdefgh"
+    unfinished.mkdir()
+    write_package_list({"neutrino": "9.9"}, unfinished, "hd51")
+    write_package_sections({"neutrino": "half"}, unfinished, "hd51")
+    assert previous_package_list(tmp_path, "hd51") == {}
+    assert previous_package_sections(tmp_path, "hd51") == {}
+    run = tmp_path / "20261001T060000Z"
+    run.mkdir()
+    write_package_list({"neutrino": "1.0"}, run, "hd51")
+    assert previous_package_list(tmp_path, "hd51") == {"neutrino": "1.0"}
+
+
 # --- the PC build lives in its own repository and is only referenced ------
 
 GH_ANSWER = """{

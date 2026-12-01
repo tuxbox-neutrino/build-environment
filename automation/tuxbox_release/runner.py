@@ -34,7 +34,7 @@ from .notes import (fetch_appimage, package_diff, previous_package_list,
 from .notify import (issue_fingerprint, log_excerpt, mail_subject,
                      open_issue, send_mail)
 from .prdb import backup_pr_database
-from .publish import publish, release_tag
+from .publish import foreign_machines, publish, release_tag
 from .state import BuildState, acquire_lock, new_build_id, run_mode
 
 #: Phases in the order they run. Verification is not a phase of its own:
@@ -407,6 +407,29 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         assets.append(write_sha256sums(assets, artefact_dir))
     version = ok_results[0].image_version if ok_results else "0.0.0.0"
     tag = release_tag(version, today) if ok_results else f"dry-{today:%Y.%m}"
+
+    # A published release is never shrunk: when it holds images of a
+    # machine this run does not release, it stays as it is. The feeds of
+    # this run are online already.
+    kept_for = ([] if dry_run else
+                foreign_machines(cfg, tag, [r.machine for r in ok_results]))
+    if kept_for:
+        _note_cleanup(run_dir, cleanup)
+        state.finish("publish", "kept", tag=tag, feed=feed_status,
+                     release_kept_for=kept_for, **_cleanup_state(cleanup))
+        state.start("finish")
+        send_mail(cfg, mail_subject(f"Monatsbuild {tag} nicht aktualisiert"),
+                  "\n".join([f"Lauf {build_id}: das veroeffentlichte Release "
+                             f"{tag} enthaelt Images von "
+                             f"{', '.join(kept_for)}, die dieser Lauf nicht "
+                             f"veroeffentlicht. Es bleibt unveraendert; die "
+                             f"Paketfeeds sind veroeffentlicht.", "",
+                             _feed_summary(state),
+                             *_cleanup_lines(cleanup)]))
+        if should_power_off(dry_run, keep_draft):
+            SHUTDOWN_MARKER.touch()
+        state.finish("finish", "ok")
+        return 2
     notes = render_notes(ok_results, tag,
                          {r.machine: diffs[r.machine] for r in ok_results
                           if r.machine in diffs},

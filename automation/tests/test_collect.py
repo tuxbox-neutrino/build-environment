@@ -202,3 +202,71 @@ def test_the_archive_keeps_only_the_files_it_is_given(tmp_path):
     assert sorted(p.name for p in target.iterdir()) == [
         "SHA256SUMS", "image-hd60.zip", "packages-hd60.txt"]
     assert (target / "SHA256SUMS").read_text() == "SHA256SUMS"
+    assert sorted(p.name for p in cfg.archive_root.iterdir()) == [
+        "20261101T060000Z"]
+
+
+def _interrupted_copy(monkeypatch, after: int) -> None:
+    from tuxbox_release import collect as collect_mod
+    real = collect_mod.shutil.copy2
+    copied = []
+
+    def flaky(src, dst, *args, **kwargs):
+        if len(copied) == after:
+            raise OSError(28, "No space left on device")
+        copied.append(src)
+        return real(src, dst, *args, **kwargs)
+    monkeypatch.setattr(collect_mod.shutil, "copy2", flaky)
+
+
+def _artefacts(tmp_path: Path) -> list[Path]:
+    artefacts = tmp_path / "artefacts"
+    artefacts.mkdir()
+    for name in ("image-hd51.zip", "packages-hd51.txt", "SHA256SUMS"):
+        (artefacts / name).write_text(name)
+    return sorted(artefacts.iterdir())
+
+
+def test_an_interrupted_archive_copy_leaves_nothing_under_the_final_name(
+        tmp_path, monkeypatch):
+    # A partial directory would be read as the archived run next month.
+    cfg = make_config(tmp_path)
+    _interrupted_copy(monkeypatch, after=1)
+    with pytest.raises(OSError):
+        archive_release(cfg, "20261101T060000Z", _artefacts(tmp_path))
+    assert list(cfg.archive_root.iterdir()) == []
+
+
+def test_an_archive_is_replaced_only_by_a_complete_one(tmp_path,
+                                                       monkeypatch):
+    cfg = make_config(tmp_path)
+    earlier = cfg.archive_root / "20261101T060000Z"
+    earlier.mkdir(parents=True)
+    (earlier / "packages-hd51.txt").write_text("earlier")
+    _interrupted_copy(monkeypatch, after=2)
+    with pytest.raises(OSError):
+        archive_release(cfg, "20261101T060000Z", _artefacts(tmp_path))
+    assert sorted(p.name for p in cfg.archive_root.iterdir()) == [
+        "20261101T060000Z"]
+    assert (earlier / "packages-hd51.txt").read_text() == "earlier"
+
+
+def test_a_failed_swap_puts_the_earlier_archive_back(tmp_path, monkeypatch):
+    from tuxbox_release import collect as collect_mod
+    cfg = make_config(tmp_path)
+    earlier = cfg.archive_root / "20261101T060000Z"
+    earlier.mkdir(parents=True)
+    (earlier / "packages-hd51.txt").write_text("earlier")
+    real = collect_mod.os.rename
+
+    def rename(src, dst):
+        if Path(dst) == earlier and Path(src).name.startswith(
+                ".20261101T060000Z.") and "old" not in Path(src).name:
+            raise OSError(5, "Input/output error")
+        return real(src, dst)
+    monkeypatch.setattr(collect_mod.os, "rename", rename)
+    with pytest.raises(OSError):
+        archive_release(cfg, "20261101T060000Z", _artefacts(tmp_path))
+    assert (earlier / "packages-hd51.txt").read_text() == "earlier"
+    assert sorted(p.name for p in cfg.archive_root.iterdir()
+                  if not p.name.startswith(".")) == ["20261101T060000Z"]

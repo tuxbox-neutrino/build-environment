@@ -1,11 +1,15 @@
-import pytest
+import json
+import subprocess
 from datetime import date
 from pathlib import Path
+
+import pytest
 
 from tuxbox_release import publish as publish_mod
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.publish import (release_tag, gh_create_draft_command,
-                                    gh_upload_command, publish)
+                                    gh_upload_command, foreign_machines,
+                                    publish)
 
 
 def test_tag_combines_image_version_and_month():
@@ -209,6 +213,136 @@ def test_a_rerun_keeps_what_it_uploads_itself(tmp_path, monkeypatch):
     deleted = [cmd for cmd in calls if "delete-asset" in cmd]
     assert not any(asset.name in cmd for cmd in deleted), \
         f"this run deleted its own asset: {deleted}"
+
+
+def _kind(cmd: list[str]) -> str:
+    joined = " ".join(cmd)
+    if cmd[:3] == ["gh", "release", "upload"]:
+        return "upload"
+    if "delete-asset" in cmd:
+        return "delete"
+    if "--notes-file" in cmd:
+        return "notes"
+    if "view" in cmd and ".size" in joined:
+        return "verify"
+    return " ".join(cmd[1:3])
+
+
+def test_a_rerun_removes_old_assets_only_after_the_new_ones_are_verified(
+        tmp_path, monkeypatch):
+    # A published release must never be without its images: the earlier
+    # attempt's assets go only once the new ones are up and complete.
+    asset = tmp_path / "image-20260924.zip"
+    asset.write_bytes(b"payload")
+    calls: list = []
+    monkeypatch.setattr(publish_mod, "_run",
+                        _rerun_run(calls, ["image-20260923.zip", asset.name],
+                                   asset))
+    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: True)
+
+    publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
+            [asset], "277d6b8")
+
+    kinds = [_kind(cmd) for cmd in calls]
+    assert kinds.index("upload") < kinds.index("verify") < kinds.index("notes")
+    assert kinds.index("verify") < kinds.index("delete")
+
+
+def test_a_failed_upload_into_a_rerun_removes_nothing(tmp_path, monkeypatch):
+    asset = tmp_path / "image-20260924.zip"
+    asset.write_bytes(b"payload")
+    calls: list = []
+    rerun = _rerun_run(calls, ["image-20260923.zip"], asset)
+
+    def failing(cmd, cfg):
+        if cmd[:3] == ["gh", "release", "upload"]:
+            calls.append(cmd)
+            raise RuntimeError("gh release upload failed: timeout")
+        return rerun(cmd, cfg)
+    monkeypatch.setattr(publish_mod, "_run", failing)
+    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: True)
+    with pytest.raises(RuntimeError, match="upload"):
+        publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
+                [asset], "277d6b8")
+    assert [_kind(cmd) for cmd in calls] == ["upload"]
+
+
+# --- a published release is never shrunk ----------------------------------------
+
+TAG = "v4.0.35.501-2026.10"
+
+
+def _machines_config(tmp_path: Path, *machines: str) -> Config:
+    return Config(**{**make_config(tmp_path).__dict__,
+                     "machines": tuple(Machine(m, m) for m in machines)})
+
+
+def _release_view(monkeypatch, answer, returncode: int = 0) -> list:
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        out = answer if isinstance(answer, str) else json.dumps(answer)
+        return subprocess.CompletedProcess(cmd, returncode, out, "")
+    monkeypatch.setattr(publish_mod.subprocess, "run", fake_run)
+    return seen
+
+
+def _assets(*names: str) -> dict:
+    return {"isDraft": False, "assets": [{"name": name} for name in names]}
+
+
+def test_images_of_a_machine_this_run_does_not_release_are_found(
+        tmp_path, monkeypatch):
+    cfg = _machines_config(tmp_path, "hd51", "hd60", "h7")
+    seen = _release_view(monkeypatch, _assets(
+        "tuxbox-image-hd51-4.0.35.501-20261001_multi.zip",
+        "tuxbox-image-hd60-4.0.35.501-20261001_multi.zip",
+        "tuxbox-image-hd60-4.0.35.501-20261001_recovery_emmc.zip",
+        "SHA256SUMS"))
+    assert foreign_machines(cfg, TAG, ["hd51"]) == ["hd60"]
+    assert foreign_machines(cfg, TAG, ["hd51", "hd60"]) == []
+    assert seen[0][:4] == ["gh", "release", "view", TAG]
+    assert seen[0][seen[0].index("--repo") + 1] == cfg.publish_repo
+
+
+def test_an_image_of_no_configured_machine_counts_as_foreign(tmp_path,
+                                                            monkeypatch):
+    cfg = _machines_config(tmp_path, "hd51")
+    _release_view(monkeypatch, _assets(
+        "tuxbox-image-hd51-4.0.35.501-20261001_multi.zip",
+        "tuxbox-image-vuduo4k-4.0.35.501-20261001_usb.zip"))
+    assert foreign_machines(cfg, TAG, ["hd51"]) == [
+        "tuxbox-image-vuduo4k-4.0.35.501-20261001_usb.zip"]
+
+
+def test_the_longest_machine_name_owns_an_image(tmp_path, monkeypatch):
+    cfg = _machines_config(tmp_path, "hd51", "hd51-se")
+    _release_view(monkeypatch, _assets(
+        "tuxbox-image-hd51-se-4.0.35.501-20261001_multi.zip"))
+    assert foreign_machines(cfg, TAG, ["hd51"]) == ["hd51-se"]
+    assert foreign_machines(cfg, TAG, ["hd51-se"]) == []
+
+
+@pytest.mark.parametrize("answer, returncode", [
+    ({"isDraft": True,
+      "assets": [{"name": "tuxbox-image-hd60-4.0_multi.zip"}]}, 0),
+    ("", 1)])
+def test_a_draft_or_missing_release_holds_nothing_to_keep(
+        tmp_path, monkeypatch, answer, returncode):
+    cfg = _machines_config(tmp_path, "hd51", "hd60")
+    _release_view(monkeypatch, answer, returncode)
+    assert foreign_machines(cfg, TAG, ["hd51"]) == []
+
+
+@pytest.mark.parametrize("answer", ["not json", "[]", '{"isDraft": false}',
+                                    '{"isDraft": false, "assets": [1]}'])
+def test_an_unreadable_release_listing_is_an_error(tmp_path, monkeypatch,
+                                                   answer):
+    cfg = _machines_config(tmp_path, "hd51")
+    _release_view(monkeypatch, answer)
+    with pytest.raises(RuntimeError, match=TAG):
+        foreign_machines(cfg, TAG, ["hd51"])
 
 
 def test_a_first_run_deletes_nothing(tmp_path, monkeypatch):

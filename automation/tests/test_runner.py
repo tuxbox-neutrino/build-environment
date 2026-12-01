@@ -148,6 +148,9 @@ def _prepared_config(tmp_path: Path, monkeypatch) -> Config:
                         lambda cfg, run_dir: "deadbeef")
     monkeypatch.setattr("tuxbox_release.runner.backup_pr_database",
                         lambda cfg, build_id: None)
+    # No release exists yet unless a test says otherwise.
+    monkeypatch.setattr("tuxbox_release.runner.foreign_machines",
+                        lambda cfg, tag, released: [])
     return cfg
 
 
@@ -1329,6 +1332,35 @@ def test_a_feed_failed_after_its_record_names_the_recorded_generation(
     assert "generation" not in entry
     [(_, body)] = lr.mails
     assert f"aufgezeichnete Generation {ID1}" in body
+
+
+# --- published releases stay whole ---------------------------------------------
+
+def test_a_partial_rerun_leaves_a_complete_published_release_untouched(
+        tmp_path, monkeypatch):
+    from tuxbox_release import publish as publish_mod
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.build_rc["hd60"] = 1
+    listing = {"isDraft": False, "assets": [
+        {"name": "tuxbox-image-hd51-4.0.35.500-20261001_multi.zip"},
+        {"name": "tuxbox-image-hd60-4.0.35.500-20261001_multi.zip"},
+        {"name": "SHA256SUMS"}]}
+    monkeypatch.setattr(publish_mod.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(
+                            cmd, 0, json.dumps(listing), ""))
+    monkeypatch.setattr("tuxbox_release.runner.foreign_machines",
+                        publish_mod.foreign_machines)
+    assert lr.run(ID1) == 2
+    assert lr.published == [], "the release was touched"
+    assert lr.line.pointer == {"hd51": ID1}, "the feed was not released"
+    assert not (lr.cfg.archive_root / ID1).exists()
+    phases = {p["phase"]: p for p in last_state(lr.cfg.state_dir)["phases"]}
+    assert phases["publish"]["status"] == "kept"
+    assert phases["publish"]["release_kept_for"] == ["hd60"]
+    assert phases["finish"]["status"] == "ok"
+    subject, body = lr.mails[-1]
+    assert "v4.0.35.501-2026.11" in subject
+    assert "hd60" in body and "unveraendert" in body
 
 
 # --- text that becomes public ---------------------------------------------------

@@ -4,6 +4,7 @@ Pure functions over files already on disk; nothing here touches the network.
 """
 from __future__ import annotations
 
+import gzip
 import io
 import lzma
 import re
@@ -14,6 +15,15 @@ from pathlib import Path
 
 _MANDATORY = ("Package", "Version", "Architecture", "Filename", "Size",
               "SHA256sum")
+#: What the fields that name, locate and verify a package may hold. A
+#: file name is used as it stands in the URL opkg builds, so it is limited
+#: to characters that need no escaping there; a size has at most 20 digits.
+_PACKAGE_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]*")
+_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~-]*\.ipk")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_SIZE = re.compile(r"[0-9]{1,20}")
+#: An architecture directory of a feed: a plain name, no dot first.
+_ARCH_DIR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _AR_MAGIC = b"!<arch>\n"
 _AR_HEADER = 60
 _AR_END = b"`\n"
@@ -34,6 +44,7 @@ class Package:
     size: int
     sha256: str
     depends: tuple[str, ...] = ()  # package names only, constraints stripped
+    pre_depends: tuple[str, ...] = ()  # the same for Pre-Depends
 
 
 def _depends_names(value: str) -> tuple[str, ...]:
@@ -43,47 +54,87 @@ def _depends_names(value: str) -> tuple[str, ...]:
     return tuple(name for name in names if name)
 
 
-def _stanza_to_package(fields: dict[str, str]) -> Package:
-    missing = [key for key in _MANDATORY if key not in fields]
-    if missing:
-        raise ValueError(f"Stanza ohne {', '.join(missing)}: {fields}")
-    try:
-        size = int(fields["Size"])
-    except ValueError:
-        raise ValueError(f"{fields['Package']}: Size ist keine Zahl") from None
-    return Package(name=fields["Package"], version=fields["Version"],
+def _shown(value: str) -> str:
+    """A value that failed a check, short and on one line."""
+    return repr(value[:40])
+
+
+def _stanza_to_package(fields: dict[str, str], doubled: set[str]) -> Package:
+    """The package one stanza describes; ValueError names package and field.
+
+    Messages never repeat the stanza: they end up in public issues.
+    """
+    if "Package" in doubled:
+        raise ValueError("Stanza: Feld Package steht doppelt")
+    name = fields.get("Package")
+    if name is None:
+        raise ValueError("Stanza ohne Feld Package")
+    if not name:
+        raise ValueError("Stanza: Feld Package ist leer")
+    if not _PACKAGE_NAME.fullmatch(name):
+        raise ValueError(f"Paket {_shown(name)}: Feld Package ist kein "
+                         f"gueltiger Paketname")
+    if doubled:
+        raise ValueError(f"{name}: Feld {min(doubled)} steht doppelt")
+    for key in _MANDATORY:
+        if key not in fields:
+            raise ValueError(f"{name}: Feld {key} fehlt")
+        if not fields[key]:
+            raise ValueError(f"{name}: Feld {key} ist leer")
+    version = fields["Version"]
+    if any(char.isspace() for char in version):
+        raise ValueError(f"{name}: Version enthaelt Leerraum")
+    if not epoch_in_range(version):
+        raise ValueError(
+            f"{name}: Epoch ausserhalb des Bereichs, den opkg vergleicht")
+    if not _SIZE.fullmatch(fields["Size"]):
+        raise ValueError(f"{name}: Size ist keine Zahl")
+    if not _SHA256.fullmatch(fields["SHA256sum"]):
+        raise ValueError(f"{name}: SHA256sum ist keine SHA-256-Pruefsumme")
+    if not _FILENAME.fullmatch(fields["Filename"]):
+        raise ValueError(f"{name}: Filename ist kein einfacher ipk-Name")
+    return Package(name=name, version=version,
                    architecture=fields["Architecture"],
-                   filename=fields["Filename"], size=size,
+                   filename=fields["Filename"], size=int(fields["Size"]),
                    sha256=fields["SHA256sum"],
-                   depends=_depends_names(fields.get("Depends", "")))
+                   depends=_depends_names(fields.get("Depends", "")),
+                   pre_depends=_depends_names(fields.get("Pre-Depends", "")))
 
 
 def parse_index(text: str) -> dict[str, Package]:
-    """Parse the text of a Packages file into packages by name."""
+    """Parse the text of a Packages file into packages by name.
+
+    Lines end at a line feed only, as opkg reads them, so no other line
+    separator inside a value can start a field of its own.
+    """
     packages: dict[str, Package] = {}
     fields: dict[str, str] = {}
+    doubled: set[str] = set()
     last = ""
 
     def close() -> None:
-        nonlocal fields, last
+        nonlocal fields, doubled, last
         if fields:
-            package = _stanza_to_package(fields)
+            package = _stanza_to_package(fields, doubled)
             if package.name in packages:
                 raise ValueError(f"Paket {package.name} steht doppelt im Index")
             packages[package.name] = package
-        fields, last = {}, ""
+        fields, doubled, last = {}, set(), ""
 
-    for line in text.splitlines():
+    for line in text.split("\n"):
         if not line.strip():
             close()
         elif line[0] in " \t":
             if not last:
-                raise ValueError(f"Fortsetzungszeile ohne Feld: {line!r}")
+                raise ValueError(
+                    f"Fortsetzungszeile ohne Feld: {_shown(line)}")
             fields[last] += "\n" + line.strip()
         else:
             key, sep, value = line.partition(":")
             if not sep or not key:
-                raise ValueError(f"Zeile ohne Feldnamen: {line!r}")
+                raise ValueError(f"Zeile ohne Feldnamen: {_shown(line)}")
+            if key in fields:
+                doubled.add(key)
             fields[key] = value.strip()
             last = key
     close()
@@ -91,17 +142,34 @@ def parse_index(text: str) -> dict[str, Package]:
 
 
 def read_feed(feed_dir: Path) -> dict[str, dict[str, Package]]:
-    """Read every architecture directory of a feed into packages by name."""
+    """Read every architecture directory of a feed into packages by name.
+
+    Boxes fetch Packages.gz, so that is the index read. A plain Packages
+    beside it must hold the very same bytes. Any directory whose name is
+    not a plain architecture name is refused, not skipped.
+    """
     feed: dict[str, dict[str, Package]] = {}
     for arch_dir in sorted(p for p in feed_dir.iterdir() if p.is_dir()):
-        index = arch_dir / "Packages"
-        if not index.is_file():
-            raise RuntimeError(f"Feed {arch_dir.name}: Packages fehlt")
+        arch = arch_dir.name
+        if not _ARCH_DIR.fullmatch(arch):
+            raise RuntimeError(f"Feed: unerwartetes Verzeichnis {arch}")
+        compressed = arch_dir / "Packages.gz"
+        if not compressed.is_file():
+            raise RuntimeError(f"Feed {arch}: Packages.gz fehlt")
         try:
-            feed[arch_dir.name] = parse_index(index.read_bytes().decode("utf-8"))
-        except ValueError as error:  # includes UnicodeDecodeError
+            data = gzip.decompress(compressed.read_bytes())
+        except (OSError, EOFError, zlib.error) as error:
+            raise RuntimeError(f"Feed {arch}: Index unlesbar: {error}") \
+                from None
+        plain = arch_dir / "Packages"
+        if plain.is_file() and plain.read_bytes() != data:
             raise RuntimeError(
-                f"Feed {arch_dir.name}: Index unlesbar: {error}") from None
+                f"Feed {arch}: Packages und Packages.gz weichen voneinander ab")
+        try:
+            feed[arch] = parse_index(data.decode("utf-8"))
+        except ValueError as error:  # includes UnicodeDecodeError
+            raise RuntimeError(f"Feed {arch}: Index unlesbar: {error}") \
+                from None
     return feed
 
 
@@ -161,19 +229,45 @@ def _verrevcmp(a: str, b: str) -> int:
     return 0
 
 
-def _split_version(version: str) -> tuple[int, str, str]:
-    epoch = 0
+#: opkg compares epochs as 32-bit integers; a higher one is ordered wrongly.
+EPOCH_LIMIT = 2 ** 31
+
+
+def epoch_in_range(version: str) -> bool:
+    """False when version carries an epoch of EPOCH_LIMIT or more.
+
+    An epoch is a run of ASCII digits before the first colon. Ten digits
+    hold every value below EPOCH_LIMIT; a longer run is refused unread.
+    """
+    head, sep, _ = version.partition(":")
+    if not sep or not (head.isascii() and head.isdigit()):
+        return True
+    return len(head) <= 10 and int(head) < EPOCH_LIMIT
+
+
+def _split_version(version: str) -> tuple[tuple[int, str], str, str]:
+    """Epoch as a sort key, upstream version and revision.
+
+    The epoch key is (number of digits, digits) without leading zeros,
+    which orders like the number without converting it, so no epoch can
+    make the comparison fail.
+    """
+    epoch = ""
     head, sep, rest = version.partition(":")
     if sep and (not head or (head.isascii() and head.isdigit())):
-        epoch, version = int(head or 0), rest
+        epoch, version = head.lstrip("0"), rest
     upstream, sep, revision = version.rpartition("-")
     if not sep:
         upstream, revision = version, ""
-    return epoch, upstream, revision
+    return (len(epoch), epoch), upstream, revision
 
 
 def compare_versions(a: str, b: str) -> int:
-    """Order two versions as dpkg and opkg do: -1, 0 or 1."""
+    """Order two versions as dpkg and opkg do: -1, 0 or 1.
+
+    Never raises; whether an epoch is one opkg can compare is checked by
+    epoch_in_range where versions are read.
+    """
     epoch_a, upstream_a, revision_a = _split_version(a)
     epoch_b, upstream_b, revision_b = _split_version(b)
     if epoch_a != epoch_b:

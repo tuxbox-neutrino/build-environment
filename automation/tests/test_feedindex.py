@@ -1,12 +1,15 @@
+import gzip
 import signal
 from pathlib import Path
 
 import pytest
 from feedhelpers import make_feed, make_ipk, write_indexes
 
-from tuxbox_release.feedindex import (Package, compare_versions, flatten,
-                                      ipk_members, ipk_read, parse_index,
-                                      read_feed)
+from tuxbox_release.feedindex import (Package, compare_versions,
+                                      epoch_in_range, flatten, ipk_members,
+                                      ipk_read, parse_index, read_feed)
+
+SHA = "ab" * 32
 
 
 @pytest.mark.parametrize("a, b, expected", [
@@ -67,7 +70,7 @@ Priority: optional
 Package: libc6
 Version: 2.35-r0.0
 Architecture: all
-SHA256sum: 0123
+SHA256sum: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 Size: 10
 Filename: libc6_2.35-r0.0_all.ipk
 
@@ -75,7 +78,7 @@ Package: kernel-module-foo
 Version: 4.10.12-3r0
 Depends: kernel-4.10.12 (= 4.10.12-3r0), libc6 (>= 2.35)
 Architecture: hd51
-SHA256sum: abcd
+SHA256sum: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 Size: 20
 Filename: kernel-module-foo_4.10.12-3r0_hd51.ipk
 """
@@ -99,13 +102,14 @@ def test_an_index_is_parsed_into_packages():
 
 def test_fields_after_a_folded_field_are_kept():
     text = ("Package: a\nDescription: one\n two\n three\nVersion: 1\n"
-            "Architecture: all\nSHA256sum: x\nSize: 1\nFilename: a_1_all.ipk\n")
+            f"Architecture: all\nSHA256sum: {SHA}\nSize: 1\n"
+            "Filename: a_1_all.ipk\n")
     assert parse_index(text)["a"].version == "1"
 
 
 def test_trailing_blank_lines_and_tabs_are_tolerated():
     text = ("Package: a\nVersion: 1\nDepends: b,\n\tc\nArchitecture: all\n"
-            "SHA256sum: x\nSize: 1\nFilename: a_1_all.ipk\n\n\n\n")
+            f"SHA256sum: {SHA}\nSize: 1\nFilename: a_1_all.ipk\n\n\n\n")
     assert parse_index(text)["a"].depends == ("b", "c")
 
 
@@ -166,8 +170,64 @@ def test_a_feed_is_read_per_architecture(tmp_path):
 def test_an_architecture_without_an_index_is_refused(tmp_path):
     make_feed(tmp_path, {"all": [{"name": "libc6", "version": "1"}]})
     (tmp_path / "hd51").mkdir()
-    with pytest.raises(RuntimeError, match=r"Feed hd51: Packages fehlt"):
+    with pytest.raises(RuntimeError, match=r"^Feed hd51: Packages\.gz fehlt$"):
         read_feed(tmp_path)
+
+
+def test_a_plain_index_alone_is_not_enough(tmp_path):
+    # Boxes fetch Packages.gz; a feed without it serves them nothing.
+    make_feed(tmp_path, {"all": [{"name": "libc6", "version": "1"}]})
+    (tmp_path / "all" / "Packages.gz").unlink()
+    with pytest.raises(RuntimeError, match=r"^Feed all: Packages\.gz fehlt$"):
+        read_feed(tmp_path)
+
+
+def test_a_feed_with_only_packages_gz_is_read(tmp_path):
+    make_feed(tmp_path, {"all": [{"name": "libc6", "version": "1"}],
+                         "hd51": [{"name": "neutrino", "version": "2"}]})
+    expected = read_feed(tmp_path)
+    for arch in ("all", "hd51"):
+        (tmp_path / arch / "Packages").unlink()
+    assert read_feed(tmp_path) == expected
+    assert set(expected["hd51"]) == {"neutrino"}
+
+
+def test_a_packages_gz_that_names_other_packages_is_refused(tmp_path):
+    # The guard has to judge the index the boxes install from.
+    make_feed(tmp_path / "feed", {"all": [{"name": "libc6", "version": "1"}]})
+    make_feed(tmp_path / "other", {"all": [{"name": "libc6", "version": "1"},
+                                           {"name": "stale", "version": "1"}]})
+    (tmp_path / "feed" / "all" / "Packages.gz").write_bytes(
+        (tmp_path / "other" / "all" / "Packages.gz").read_bytes())
+    with pytest.raises(RuntimeError, match=(
+            r"^Feed all: Packages und Packages\.gz weichen voneinander ab$")):
+        read_feed(tmp_path / "feed")
+
+
+def test_a_packages_gz_that_is_no_gzip_is_refused(tmp_path):
+    make_feed(tmp_path, {"all": [{"name": "libc6", "version": "1"}]})
+    (tmp_path / "all" / "Packages.gz").write_bytes(b"not gzip")
+    with pytest.raises(RuntimeError, match=r"^Feed all: Index unlesbar"):
+        read_feed(tmp_path)
+
+
+@pytest.mark.parametrize("name", [".hidden", "-x", "a b", "_tmp"])
+def test_a_directory_that_is_no_architecture_is_refused(tmp_path, name):
+    make_feed(tmp_path, {"all": [{"name": "libc6", "version": "1"}]})
+    (tmp_path / name).mkdir()
+    with pytest.raises(RuntimeError,
+                       match=f"^Feed: unerwartetes Verzeichnis {name}$"):
+        read_feed(tmp_path)
+
+
+def test_the_helpers_write_both_indexes_in_step(tmp_path):
+    make_feed(tmp_path, {"all": [{"name": "a", "version": "1"},
+                                 {"name": "b", "version": "2",
+                                  "depends": "a"}]})
+    plain = (tmp_path / "all" / "Packages").read_bytes()
+    assert plain.count(b"Package: ") == 2
+    assert gzip.decompress(
+        (tmp_path / "all" / "Packages.gz").read_bytes()) == plain
 
 
 def test_a_package_in_two_architectures_is_refused(tmp_path):
@@ -241,10 +301,141 @@ def test_indexes_written_for_a_directory_cover_every_ipk(tmp_path):
 
 
 def test_dependency_names_are_stripped_of_constraints_and_alternatives():
-    text = ("Package: a\nVersion: 1\nArchitecture: all\nSHA256sum: x\n"
+    text = (f"Package: a\nVersion: 1\nArchitecture: all\nSHA256sum: {SHA}\n"
             "Size: 1\nFilename: a_1_all.ipk\n"
             "Depends: b(>= 1), c (= 2) | d,  e\n")
     assert parse_index(text)["a"].depends == ("b", "c", "d", "e")
+
+
+def test_pre_depends_are_read_like_depends():
+    text = (f"Package: a\nVersion: 1\nArchitecture: all\nSHA256sum: {SHA}\n"
+            "Size: 1\nFilename: a_1_all.ipk\n"
+            "Pre-Depends: kernel-4.10.12 (= 4.10.12-r0), libc6 | musl\n")
+    package = parse_index(text)["a"]
+    assert package.pre_depends == ("kernel-4.10.12", "libc6", "musl")
+    assert package.depends == ()
+
+
+# --- every field is checked before anything uses it ---------------------------
+
+STANZA = {"Package": "neutrino", "Version": "1:2026.12.5-r35.0",
+          "Architecture": "cortexa15hf-neon-vfpv4", "SHA256sum": SHA,
+          "Size": "1234",
+          "Filename": "neutrino_2026.12.5-r35.0_cortexa15hf-neon-vfpv4.ipk",
+          "Description": "secret-looking description text"}
+
+
+def _stanza(**changes: str) -> str:
+    fields = {**STANZA, **changes}
+    return "".join(f"{key}: {value}\n" for key, value in fields.items())
+
+
+def _refused(text: str) -> str:
+    with pytest.raises(ValueError) as error:
+        parse_index(text)
+    message = str(error.value)
+    # A message names a package and a field, never the stanza.
+    assert "secret-looking" not in message and "\n" not in message
+    return message
+
+
+def test_a_valid_stanza_passes_every_check():
+    package = parse_index(_stanza())["neutrino"]
+    assert (package.size, package.sha256) == (1234, SHA)
+
+
+@pytest.mark.parametrize("field", ["Package", "Version", "Architecture",
+                                   "Filename", "Size", "SHA256sum"])
+def test_an_empty_mandatory_value_is_refused(field):
+    message = _refused(_stanza(**{field: ""}))
+    assert field in message
+    if field != "Package":
+        assert message.startswith("neutrino: ")
+
+
+@pytest.mark.parametrize("field", ["Version", "Filename", "Description"])
+def test_a_field_twice_in_one_stanza_is_refused(field):
+    text = _stanza() + f"{field}: {STANZA[field]}\n"
+    assert _refused(text) == f"neutrino: Feld {field} steht doppelt"
+
+
+def test_a_package_field_twice_is_refused():
+    assert "Package" in _refused(_stanza() + "Package: other\n")
+
+
+@pytest.mark.parametrize("size", ["-1", "+5", "1.5", "1_0", "0x10", "1 2",
+                                  "٣", "1" * 21])
+def test_a_size_that_is_no_decimal_number_is_refused(size):
+    assert _refused(_stanza(Size=size)) == "neutrino: Size ist keine Zahl"
+
+
+def test_a_size_of_zero_is_accepted():
+    assert parse_index(_stanza(Size="0"))["neutrino"].size == 0
+
+
+@pytest.mark.parametrize("sha", [SHA.upper(), SHA[:-1], SHA + "a",
+                                 "g" * 64, "x"])
+def test_a_checksum_that_is_no_sha256_is_refused(sha):
+    message = _refused(_stanza(SHA256sum=sha))
+    assert message.startswith("neutrino: SHA256sum ")
+
+
+@pytest.mark.parametrize("filename", [
+    "../neutrino.ipk", "sub/neutrino.ipk", ".neutrino.ipk", "neutrino.deb",
+    "neutrino#1.ipk", "neutrino 1.ipk", "neutrino%20.ipk", "-x.ipk", ".ipk"])
+def test_a_file_name_that_is_no_plain_ipk_name_is_refused(filename):
+    message = _refused(_stanza(Filename=filename))
+    assert message.startswith("neutrino: Filename ")
+
+
+def test_a_file_name_with_the_usual_characters_is_accepted():
+    name = "lib+x_1.0~rc1-r0.1_all.ipk"
+    assert parse_index(_stanza(Filename=name))["neutrino"].filename == name
+
+
+@pytest.mark.parametrize("name", ["Neutrino", "-x", "a_b", "a b", "+x",
+                                  "neu/trino"])
+def test_a_package_name_outside_the_pattern_is_refused(name):
+    assert "Package" in _refused(_stanza(Package=name))
+
+
+@pytest.mark.parametrize("version", ["1.0 r0", "1.0\tr0", "1.0\x0br0"])
+def test_a_version_with_white_space_is_refused(version):
+    message = _refused(_stanza(Version=version))
+    assert message.startswith("neutrino: Version ")
+
+
+def test_a_line_separator_inside_a_value_does_not_start_a_field():
+    # opkg splits an index at line feeds only.
+    message = _refused(_stanza(Version="1.0\x1cFilename: evil.ipk"))
+    assert message.startswith("neutrino: Version ")
+
+
+@pytest.mark.parametrize("version", ["2147483647:1.0", "0:1.0",
+                                     "0000000001:1.0", "1.0", "x:1.0",
+                                     ":1.0"])
+def test_an_epoch_below_two_to_the_31_is_accepted(version):
+    assert epoch_in_range(version)
+    assert parse_index(_stanza(Version=version))["neutrino"].version == version
+
+
+@pytest.mark.parametrize("version", ["2147483648:1.0", "4294967296:1.0",
+                                     "00000000001:1.0", "9" * 5000 + ":1.0"])
+def test_an_epoch_opkg_cannot_compare_is_refused(version):
+    assert not epoch_in_range(version)
+    assert _refused(_stanza(Version=version)) == (
+        "neutrino: Epoch ausserhalb des Bereichs, den opkg vergleicht")
+
+
+@pytest.mark.parametrize("a, b, expected", [
+    ("9" * 5000 + ":1.0", "2147483647:9.0", 1),
+    ("9" * 5000 + ":1.0", "9" * 5000 + ":1.0", 0),
+    ("0" * 5000 + "1:1.0", "1:1.0", 0),
+    ("1" + "0" * 4999 + ":1.0", "9" * 4999 + ":1.0", 1),
+])
+def test_comparing_any_epoch_never_raises(a, b, expected):
+    assert compare_versions(a, b) == expected
+    assert compare_versions(b, a) == -expected
 
 
 @pytest.fixture
@@ -282,13 +473,15 @@ def test_a_negative_size_in_a_skipped_member_is_refused(tmp_path, no_hang):
 def test_a_broken_index_names_its_architecture(tmp_path):
     make_feed(tmp_path, {"all": [{"name": "libc6", "version": "1"}]})
     (tmp_path / "hd51").mkdir()
-    (tmp_path / "hd51" / "Packages").write_text("Package: a\nVersion: 1\n")
+    (tmp_path / "hd51" / "Packages.gz").write_bytes(
+        gzip.compress(b"Package: a\nVersion: 1\n"))
     with pytest.raises(RuntimeError, match=r"Feed hd51: Index unlesbar"):
         read_feed(tmp_path)
 
 
 def test_an_index_with_invalid_utf8_names_its_architecture(tmp_path):
     (tmp_path / "hd51").mkdir()
-    (tmp_path / "hd51" / "Packages").write_bytes(b"Package: \xff\xfe\n")
+    (tmp_path / "hd51" / "Packages.gz").write_bytes(
+        gzip.compress(b"Package: \xff\xfe\n"))
     with pytest.raises(RuntimeError, match=r"Feed hd51: Index unlesbar"):
         read_feed(tmp_path)

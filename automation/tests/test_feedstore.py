@@ -337,6 +337,17 @@ def test_restage_refuses_a_non_empty_directory(tmp_path):
         store.restage("A", target)
 
 
+def test_restage_refuses_saved_indexes_that_disagree(tmp_path):
+    store = FeedStore(tmp_path / "store")
+    _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
+    _, other = _staged(tmp_path, "other", {ARCH: _pkgs(("bar", "1.0"))})
+    saved = store.generation_indexes("A") / ARCH
+    shutil.copy(tmp_path / "other" / ARCH / "Packages.gz",
+                saved / "Packages.gz")
+    with pytest.raises(RuntimeError, match="weichen voneinander ab"):
+        store.restage("A", tmp_path / "rollback")
+
+
 def test_restage_refuses_a_released_file_that_changed(tmp_path):
     store = FeedStore(tmp_path / "store")
     _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)

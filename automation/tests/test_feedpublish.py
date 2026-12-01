@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -203,13 +204,15 @@ class FeedHandler(SimpleHTTPRequestHandler):
     """Serves a directory; a test can make it redirect, fail or hang up.
 
     trickle_suffix makes it send matching files one byte at a time;
-    short_suffix makes it declare more bytes than it sends, then hang up.
+    short_suffix makes it declare more bytes than it sends, then hang up;
+    answer_for answers a matching path with the given callable.
     """
     protocol_version = "HTTP/1.1"
     redirect_suffix = ""
     trickle_suffix = ""
     short_suffix = ""
     status_for: dict[str, int] = {}
+    answer_for: dict = {}
     drop_requests = 0
     connections = 0
 
@@ -261,6 +264,11 @@ class FeedHandler(SimpleHTTPRequestHandler):
             if self.path.endswith(suffix):
                 self.send_error(status)
                 return True
+        for suffix, answer in cls.answer_for.items():
+            if self.path.endswith(suffix):
+                answer(self)
+                self.close_connection = True
+                return True
         return False
 
     def do_GET(self):
@@ -279,6 +287,7 @@ def server(tmp_path):
 
     class Handler(FeedHandler):
         status_for = {}
+        answer_for = {}
     httpd = ThreadingHTTPServer(("127.0.0.1", 0),
                                 partial(Handler, directory=str(www)))
     thread = threading.Thread(target=httpd.serve_forever,
@@ -687,6 +696,79 @@ def test_an_answer_shorter_than_it_declares_is_refused(tmp_path, server,
             "^Feed hd51/all/Packages.gz: Antwort unvollstaendig$")):
         call(cfg, source)
 
+
+
+def _answer(status: int, headers: list[tuple[str, str]],
+            body: bytes = b"", chunked: bool = False):
+    """An answer as written, Content-Length headers included."""
+    def answer(handler) -> None:
+        handler.send_response(status)
+        for name, value in headers:
+            handler.send_header(name, value)
+        handler.end_headers()
+        if handler.command == "HEAD" or status in (204, 304):
+            return
+        if chunked:
+            handler.wfile.write(f"{len(body):x}\r\n".encode() + body +
+                                b"\r\n0\r\n\r\n")
+        else:
+            handler.wfile.write(body)
+    return answer
+
+
+@pytest.mark.parametrize("lengths", [
+    ["{n}, {n}"], ["{n}", "{m}"], ["{n}", "{n}"], ["+{n}"], ["{n}.0"],
+    ["0x{n}"], ["-1"], [""], ["{n} {n}"]])
+def test_an_answer_with_an_unclear_length_is_refused(tmp_path, server,
+                                                     lengths):
+    # The whole file arrives; how long it is meant to be is unclear.
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+    body = (source / "all" / "Packages.gz").read_bytes()
+    headers = [("Content-Length", value.format(n=len(body), m=len(body) + 1))
+               for value in lengths]
+    handler.answer_for = {"all/Packages.gz": _answer(200, headers, body)}
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51/all/Packages.gz: Antwort mit unklarer Laenge$")):
+        published_feed(cfg, "hd51", ARCHS)
+
+
+def test_a_head_answer_with_an_unclear_length_is_refused(tmp_path, server):
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_generation(line, source)
+    ipk = sorted((source / "all").glob("*.ipk"))[0]
+    size = ipk.stat().st_size
+    handler.answer_for = {ipk.name: _answer(
+        200, [("Content-Length", f"{size}, {size}")])}
+    with pytest.raises(RuntimeError, match=(
+            f"^Feed hd51/all/{re.escape(ipk.name)}: Antwort mit unklarer "
+            f"Laenge$")):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+
+def test_a_chunked_answer_is_not_measured_by_its_length_header(tmp_path,
+                                                                server):
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+    body = (source / "all" / "Packages.gz").read_bytes()
+    handler.answer_for = {"all/Packages.gz": _answer(
+        200, [("Transfer-Encoding", "chunked"),
+              ("Content-Length", str(len(body) + 10))], body, chunked=True)}
+    assert published_feed(cfg, "hd51", ARCHS) == read_feed(source)
+
+
+def test_an_answer_without_a_body_is_not_measured(tmp_path, server):
+    # A 304 names the length of the file it does not send.
+    cfg, line, handler = server
+    _serve_pointer(line, _source(tmp_path))
+    handler.answer_for = {"/line.json": _answer(
+        304, [("Content-Length", "1234")])}
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51/line.json: HTTP-Weiterleitung \\(304\\)$")):
+        published_line(cfg, "hd51")
 
 # --- HTTPS -----------------------------------------------------------------
 

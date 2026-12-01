@@ -598,6 +598,22 @@ class LineView:
     missing: list[str] = field(default_factory=list)
 
 
+def _served_table(cfg: Config, machine: str) -> dict[str, dict] | None:
+    """The table the line serves with every entry checked; None if none.
+
+    A table with an entry the guard cannot use raises RecordUnreadable,
+    like one that is not JSON.
+    """
+    table = published_highwater(cfg, machine)
+    if table is None:
+        return None
+    try:
+        return merge_highwater(table, {})
+    except RuntimeError as exc:
+        raise RecordUnreadable(
+            f"Feed {machine}/highwater.json: {exc}") from exc
+
+
 def _record(read, cfg: Config, machine: str):
     """A record of the line and what is wrong with it: "", fehlt, unlesbar."""
     try:
@@ -626,14 +642,15 @@ def _reconcile(cfg: Config, machine: str, store: FeedStore,
     would not know. Saves the merged table.
 
     A line that serves indexes serves line.json and highwater.json too;
-    for a release a missing or unreadable one is an error, since the line
-    can then not be compared. Without architectures no index is read and
-    missing records are only noted in view, so a rollback repairs a line
-    whose indexes or records are broken.
+    for a release a missing or unreadable one (a table entry the guard
+    cannot use included) is an error, since the line can then not be
+    compared. Without architectures no index is read and such records are
+    only noted in view and otherwise ignored, so a rollback repairs a
+    line whose indexes or records are broken.
     """
     recorded = store.released_generation()
     line, line_problem = _record(published_line, cfg, machine)
-    served_table, table_problem = _record(published_highwater, cfg, machine)
+    served_table, table_problem = _record(_served_table, cfg, machine)
     problems = [f"{name} {problem}" for name, problem in
                 (("line.json", line_problem),
                  ("highwater.json", table_problem)) if problem]
@@ -819,7 +836,8 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
 def _publish_generation(cfg: Config, machine: str, build_id: str,
                         source: Path, feed: Feed, today: date,
                         store: FeedStore, table: dict[str, dict],
-                        kernel_digest: str, rollback: str = "") -> None:
+                        kernel_digest: str, rollback: str = "",
+                        lacks=None) -> None:
     """Publish the staged tree source as generation build_id of machine.
 
     Writes table to source/highwater.json, so the line serves the very
@@ -840,9 +858,17 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     generation, every generation the store keeps and the one the line
     serves, and the server must not have it yet. Unchanged files are
     linked against the recorded generation or, when the store has none,
-    the served one.
+    the served one. A rollback passes lacks: an unreadable line.json is
+    then reported to it and taken as no served generation; a release
+    fails on it.
     """
-    line = published_line(cfg, machine)
+    try:
+        line = published_line(cfg, machine)
+    except RecordUnreadable:
+        if lacks is None:
+            raise
+        lacks(["line.json unlesbar"])
+        line = None
     served = line["generation"] if line else ""
     recorded = store.released_generation()
     newest = max([recorded, served, *store.generations()])
@@ -902,19 +928,27 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     published: a switch can take effect on the server and still report a
     failure, so the hold stays whatever happens after it. The tree is removed once the pointer is switched and kept for
     diagnosis after a failure, marked by ROLLBACK_STAGE so housekeeping
-    finds it. A rollback is the repair of a broken line: records the line
-    lacks are passed to warn as one line of text, and it goes on with
-    what the store holds.
+    finds it. A rollback is the repair of a broken line: wherever it reads
+    a record of the line that is missing or unreadable, it goes on with
+    what the store holds, and each such record is passed to warn once as
+    one line of text.
     """
     store = FeedStore(cfg.feed_state_dir / machine)
     if store.generation_indexes(generation) is None:
         raise RuntimeError(f"Generation {generation} ist unbekannt")
+    reported: set[str] = set()
+
+    def lacks(missing: list[str]) -> None:
+        new = [problem for problem in missing if problem not in reported]
+        reported.update(new)
+        if new and warn is not None:
+            warn(f"Warnung: der Linie von {machine} fehlen Angaben "
+                 f"({', '.join(new)}); die Rueckdrehung nimmt, was der "
+                 f"Feed-Zustand hat")
+
     view = LineView()
     table, _ = _reconcile(cfg, machine, store, view=view)
-    if view.missing and warn is not None:
-        warn(f"Warnung: der Linie von {machine} fehlen Angaben "
-             f"({', '.join(view.missing)}); die Rueckdrehung nimmt, was der "
-             f"Feed-Zustand hat")
+    lacks(view.missing)
     build_id = new_build_id()
     root = cfg.artifacts_dir / build_id
     source = root / "feed" / machine
@@ -927,7 +961,7 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     store.set_rollback(generation)
     _publish_generation(cfg, machine, build_id, source, feed,
                         today, store, table, kernel_digest="",
-                        rollback=generation)
+                        rollback=generation, lacks=lacks)
     shutil.rmtree(root, ignore_errors=True)
     return build_id
 

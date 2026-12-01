@@ -17,6 +17,7 @@ from feedhelpers import make_feed
 from tuxbox_release import runner
 from tuxbox_release.config import load_config
 from tuxbox_release.feedguard import Finding, fingerprint
+from tuxbox_release.feedpublish import RecordUnreadable
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.state import BuildState, acquire_lock
 
@@ -548,6 +549,62 @@ def test_a_rollback_repairs_a_line_without_its_records_and_warns(
     assert "highwater.json fehlt" in captured.err
     assert line.pointer == {"hd51": ROLLBACK_ID}
     assert "zurueckgedreht" in captured.out
+
+
+@pytest.mark.parametrize("record, content", [
+    ("line.json", "{not json"),
+    ("line.json", '{"generation": "x", "kernel_baseline": "", '
+                  '"rollback": ""}'),
+    ("highwater.json", "{not json"),
+    ("highwater.json", "[]"),
+    ("highwater.json", '{"p": {}}'),
+    ("highwater.json", '{"a": {"version": "1.0-r0", "sha256": "xyz"}}')])
+def test_a_rollback_repairs_a_line_whose_records_are_unreadable(
+        tmp_path, cli, line, capsys, record, content):
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    (line.root / "hd51" / ID2 / record).write_text(content)
+    capsys.readouterr()
+
+    assert _rollback(cli, env) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err == (f"Warnung: der Linie von hd51 fehlen Angaben "
+                            f"({record} unlesbar); die Rueckdrehung nimmt, "
+                            f"was der Feed-Zustand hat\n")
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+    served = line.root / "hd51" / ROLLBACK_ID
+    assert json.loads((served / "line.json").read_text())["rollback"] == ID1
+    table = json.loads((served / "highwater.json").read_text())
+    assert table == _store(env).load_highwater()
+    assert table["a"]["version"] == "1.1-r0"
+    # A release fails closed on the same input.
+    (line.root / "hd51" / ROLLBACK_ID / record).write_text(content)
+    with pytest.raises(RuntimeError, match=(
+            f"die Linie ist unvollstaendig \\({record} unlesbar\\)")):
+        _release(tmp_path, env, ID3, "1.2-r0")
+
+
+def test_a_rollback_ignores_a_line_json_its_upload_cannot_read(
+        tmp_path, cli, line, capsys, monkeypatch):
+    # Readable when the rollback starts, unreadable when it publishes.
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    reads = []
+
+    def flaky(cfg, machine):
+        reads.append(machine)
+        if len(reads) == 2:
+            raise RecordUnreadable("Feed hd51/line.json: unlesbar")
+        return line.published_line(cfg, machine)
+    monkeypatch.setattr("tuxbox_release.runner.published_line", flaky)
+    capsys.readouterr()
+    assert _rollback(cli, env) == 0
+    assert capsys.readouterr().err == (
+        "Warnung: der Linie von hd51 fehlen Angaben (line.json unlesbar); "
+        "die Rueckdrehung nimmt, was der Feed-Zustand hat\n")
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+    assert line.uploads[-1] == ("hd51", ROLLBACK_ID, ID2)
 
 
 def test_an_os_error_of_a_rollback_is_one_line_on_stderr(tmp_path, cli, line,

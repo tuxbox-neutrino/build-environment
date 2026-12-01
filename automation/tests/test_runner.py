@@ -732,7 +732,8 @@ def test_a_store_restored_from_an_older_copy_takes_marks_from_the_line(
     ("line.json", "missing", "line.json fehlt"),
     ("highwater.json", "missing", "highwater.json fehlt"),
     ("line.json", "garbage", "line.json unlesbar"),
-    ("highwater.json", "garbage", "highwater.json unlesbar")])
+    ("highwater.json", "garbage", "highwater.json unlesbar"),
+    ("highwater.json", "invalid", "highwater.json unlesbar")])
 def test_a_line_that_serves_indexes_without_its_records_is_refused(
         tmp_path, line, record, damage, says):
     # Every generation carries both records; a served line without one of
@@ -741,6 +742,8 @@ def test_a_line_that_serves_indexes_without_its_records_is_refused(
     path = line.served("hd51") / record
     if damage == "missing":
         path.unlink()
+    elif damage == "invalid":
+        path.write_text('{"p": {}}')
     else:
         path.write_text("{not json")
     with pytest.raises(RuntimeError, match=(

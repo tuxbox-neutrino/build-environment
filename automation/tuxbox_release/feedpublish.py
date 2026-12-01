@@ -45,6 +45,10 @@ _GENERATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 #: What line.json names as the generation: a build id.
 _BUILD_ID = re.compile(r"\d{8}T\d{6}Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+#: A Content-Length value: one plain decimal number.
+_LENGTH = re.compile(r"[0-9]+")
+#: Answers that never carry a body, whatever length they name.
+_BODYLESS = (204, 304)
 #: The connection broke between two requests; reopening it is safe.
 _DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
 
@@ -185,12 +189,7 @@ class _Server:
             self._settle()
             response = self._connection.getresponse()
             body = self._body(response)
-            # A body that ends before its declared length is not the file:
-            # a downloader that checks the length refuses it as well.
-            declared = response.headers.get("Content-Length")
-            if (method != "HEAD" and declared is not None and
-                    declared.isdigit() and int(declared) != len(body)):
-                raise _Incomplete()
+            _check_length(method, response, body)
             return response.status, response.headers, body
         except TimeoutError:
             self.close()
@@ -225,12 +224,38 @@ class _Server:
             self._connection = None
 
 
+def _check_length(method: str, response: http.client.HTTPResponse,
+                  body: bytes) -> None:
+    """Refuse an unclear Content-Length, or a body it does not describe.
+
+    The header must be there once with one plain decimal number. It is
+    compared with the body only where it frames it: not for HEAD, a
+    chunked answer or a status without a body. A body that ends before
+    its declared length is not the file; a downloader that checks the
+    length refuses it as well.
+    """
+    lengths = response.headers.get_all("Content-Length") or []
+    if not lengths:
+        return
+    if len(lengths) != 1 or not _LENGTH.fullmatch(lengths[0].strip()):
+        raise _Unclear()
+    if (method == "HEAD" or response.chunked or response.status < 200 or
+            response.status in _BODYLESS):
+        return
+    if int(lengths[0]) != len(body):
+        raise _Incomplete()
+
+
 class _TooLarge(Exception):
     """A response beyond what is read of it."""
 
 
 class _Incomplete(Exception):
     """A response that ended before the length it declared."""
+
+
+class _Unclear(Exception):
+    """A response whose Content-Length is not one plain decimal number."""
 
 
 class RecordUnreadable(RuntimeError):
@@ -269,6 +294,9 @@ def _fetch(server: _Server, method: str, path: str, where: str,
         raise RuntimeError(f"Feed {where}: Antwort zu gross") from None
     except _Incomplete:
         raise RuntimeError(f"Feed {where}: Antwort unvollstaendig") from None
+    except _Unclear:
+        raise RuntimeError(
+            f"Feed {where}: Antwort mit unklarer Laenge") from None
     except (OSError, http.client.HTTPException) as exc:
         raise RuntimeError(
             f"Feed {where}: HTTP-Pruefung fehlgeschlagen: {exc}") from exc

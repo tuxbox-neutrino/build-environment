@@ -656,6 +656,128 @@ def test_a_published_line_that_lags_behind_is_released_again(tmp_path, line):
     assert status == "released" and line.pointer == {"hd51": ID2}
 
 
+# --- the line names the generation it serves -----------------------------------
+
+ID4 = "20261104T060000Z"
+
+
+def test_every_generation_names_itself_and_the_kernel_baseline(tmp_path,
+                                                               line):
+    (_, result), source = _release(tmp_path, ID1, _spec())
+    expected = {"generation": ID1, "kernel_baseline": result.kernel_digest}
+    assert (source / "line.json").read_text() == json.dumps(
+        expected, indent=2, sort_keys=True) + "\n"
+    assert line.published_line(None, "hd51") == expected
+
+
+def _copy_store(tmp_path: Path, name: str) -> Path:
+    copy = tmp_path / name
+    shutil.copytree(_store(tmp_path).root, copy, symlinks=True)
+    return copy
+
+
+def _restore_store(tmp_path: Path, copy: Path) -> FeedStore:
+    root = _store(tmp_path).root
+    shutil.rmtree(root)
+    shutil.copytree(copy, root, symlinks=True)
+    return _store(tmp_path)
+
+
+def test_a_store_restored_from_an_older_copy_takes_marks_from_the_line(
+        tmp_path, line):
+    (_, first), _ = _release(tmp_path, ID1, _spec())
+    copy = _copy_store(tmp_path, "copy")
+    (copy / "kernel.sha256").unlink()  # a copy from before the baseline
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
+    _store(tmp_path).set_approval(held.fingerprint)
+    assert _release(tmp_path, ID3, _spec(b=None))[0][0] == "released"
+
+    store = _restore_store(tmp_path, copy)
+    assert "gone" not in store.load_highwater()["b"]
+    assert store.kernel_baseline() == ""
+    (status, result), _ = _release(tmp_path, ID4, _spec(a="1.1-r0", b=None))
+    assert (status, result.findings) == ("released", ())
+    assert store.load_highwater()["b"]["gone"] is True
+    assert store.kernel_baseline() == first.kernel_digest
+
+
+def test_a_line_without_line_json_is_not_ahead(tmp_path, line):
+    # Published before generations named themselves: nobody can tell which
+    # side is newer, so the store's entry stays at an equal version.
+    _release(tmp_path, ID1, _spec())
+    copy = _copy_store(tmp_path, "copy")
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
+    _store(tmp_path).set_approval(held.fingerprint)
+    assert _release(tmp_path, ID3, _spec(b=None))[0][0] == "released"
+    (line.served("hd51") / "line.json").unlink()
+    _restore_store(tmp_path, copy)
+    (status, result), _ = _release(tmp_path, ID4, _spec(a="1.1-r0", b=None))
+    assert status == "held"
+    assert [f.kind for f in result.findings] == ["vanished"]
+
+
+def test_an_equal_version_with_another_checksum_on_the_line_is_refused(
+        tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    store = _store(tmp_path)
+    table = store.load_highwater()
+    table["a"]["sha256"] = "0" * 64
+    store.save_highwater(table)
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51: a 1.0-r0 hat lokal und auf dem Server verschiedene "
+            "Pruefsummen$")):
+        _release(tmp_path, ID2, _spec(a="1.1-r0"))
+    assert len(line.uploads) == 1
+
+
+def test_a_kernel_baseline_that_differs_from_the_line_is_refused(tmp_path,
+                                                                 line):
+    _release(tmp_path, ID1, _spec())
+    _store(tmp_path).set_kernel_baseline("0" * 64)
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51: Kernel-Baseline lokal und auf dem Server "
+            "verschieden$")):
+        _release(tmp_path, ID2, _spec(a="1.1-r0"))
+    assert len(line.uploads) == 1
+
+
+def test_a_lower_served_version_of_a_locally_gone_package_stays_gone(
+        tmp_path, line):
+    # The rollback shape: the line serves b at 1.0 while the store has let
+    # b go at 2.0; the higher entry, gone mark and all, wins.
+    _release(tmp_path, ID1, _spec())
+    store = _store(tmp_path)
+    table = store.load_highwater()
+    table["b"] = {**table["b"], "version": "2.0-r0", "sha256": "1" * 64,
+                  "gone": True}
+    store.save_highwater(table)
+    merged, served = runner_module._reconcile(_line_config(tmp_path), "hd51",
+                                              store, ["all", "hd51"])
+    assert merged["b"] == table["b"]
+    assert served["all"]["b"].version == "1.0-r0"
+    assert store.load_highwater() == merged
+
+
+def test_reconciling_without_architectures_reads_no_index(tmp_path, line,
+                                                          monkeypatch):
+    _release(tmp_path, ID1, _spec())
+
+    def broken(*a):
+        raise AssertionError("indexes were read")
+    monkeypatch.setattr("tuxbox_release.runner.published_feed", broken)
+    table, served = runner_module._reconcile(_line_config(tmp_path), "hd51",
+                                             _store(tmp_path))
+    assert served is None and table["a"]["version"] == "1.0-r0"
+
+
+def test_a_line_with_a_missing_package_is_not_unchanged(tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    (line.served("hd51") / "all" / "b_1.0-r0_all.ipk").unlink()
+    with pytest.raises(RuntimeError, match="tuxbox-release feed-rollback"):
+        _release(tmp_path, ID2, _spec())
+    assert len(line.uploads) == 1
+
+
 # --- a whole run with the feed line ------------------------------------------
 
 class LineRun:
@@ -878,6 +1000,18 @@ def test_a_packages_only_run_never_releases_an_image(tmp_path, monkeypatch):
     assert {m: e["feed"] for m, e in lr.machines(ID2).items()} == {
         "hd51": "unchanged", "hd60": "unchanged"}
     assert len(lr.line.uploads) == 2
+
+
+def test_a_line_with_a_missing_package_fails_its_machine(tmp_path,
+                                                        monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    assert lr.run(ID1, packages_only=True) == 0
+    (lr.line.served("hd51") / "all" / "b_1.0-r0_all.ipk").unlink()
+    assert lr.run(ID2, packages_only=True) == 2
+    assert lr.machines(ID2)["hd51"]["feed"] == "failed"
+    [(title, body, _)] = lr.issues
+    assert title == "[feed] hd51 fehlgeschlagen"
+    assert "tuxbox-release feed-rollback" in body
 
 
 def test_a_packages_only_run_lists_the_changes(tmp_path, monkeypatch):

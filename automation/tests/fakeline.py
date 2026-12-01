@@ -26,9 +26,16 @@ class FakeLine:
     def install(self, monkeypatch) -> None:
         for name in ("upload_generation", "verify_generation_online",
                      "switch_pointer", "verify_pointer_online",
-                     "published_feed", "published_highwater"):
+                     "verify_line_online", "published_feed",
+                     "published_highwater", "published_line"):
             monkeypatch.setattr(f"tuxbox_release.runner.{name}",
                                 getattr(self, name))
+
+    def served(self, machine: str) -> Path | None:
+        """The generation directory the pointer of machine names."""
+        if machine not in self.pointer:
+            return None
+        return self.root / machine / self.pointer[machine]
 
     def upload_generation(self, cfg, machine, build_id, source, previous):
         self.uploads.append((machine, build_id, previous))
@@ -40,25 +47,47 @@ class FakeLine:
 
     def verify_generation_online(self, cfg, machine, build_id, source):
         served = self.root / machine / build_id
-        assert ((served / "highwater.json").read_bytes() ==
-                (source / "highwater.json").read_bytes())
+        for name in ("highwater.json", "line.json"):
+            if (served / name).read_bytes() != (source / name).read_bytes():
+                raise RuntimeError(f"Feed {machine}/{name}: Inhalt weicht ab")
 
     def switch_pointer(self, cfg, machine, build_id):
         if machine in self.fail_switch:
             raise RuntimeError(f"Feed {machine}: Umschalten fehlgeschlagen")
         self.pointer[machine] = build_id
 
-    def verify_pointer_online(self, cfg, machine, source):
-        assert self.pointer[machine]
+    def verify_pointer_online(self, cfg, machine, build_id, source):
+        line = self.published_line(cfg, machine)
+        if line is None or line["generation"] != build_id:
+            raise RuntimeError(f"Feed {machine}: der Zeiger bedient nicht "
+                               f"{build_id}")
+
+    def verify_line_online(self, cfg, machine, feed):
+        served = self.served(machine)
+        for arch, packages in feed.items():
+            for package in packages.values():
+                path = served / arch / package.filename
+                if not path.is_file() or path.stat().st_size != package.size:
+                    raise RuntimeError(
+                        f"Feed {machine}/{arch}/{package.filename}: fehlt "
+                        f"auf dem Server (404); Reparatur: tuxbox-release "
+                        f"feed-rollback --machine {machine}")
 
     def published_feed(self, cfg, machine, architectures):
-        if machine not in self.pointer:
+        served = self.served(machine)
+        if served is None:
             return None
-        feed = read_feed(self.root / machine / self.pointer[machine])
+        feed = read_feed(served)
         return {arch: feed[arch] for arch in architectures}
 
     def published_highwater(self, cfg, machine):
-        if machine not in self.pointer:
+        served = self.served(machine)
+        if served is None:
             return None
-        served = self.root / machine / self.pointer[machine]
         return json.loads((served / "highwater.json").read_text())
+
+    def published_line(self, cfg, machine):
+        served = self.served(machine)
+        if served is None or not (served / "line.json").is_file():
+            return None
+        return json.loads((served / "line.json").read_text())

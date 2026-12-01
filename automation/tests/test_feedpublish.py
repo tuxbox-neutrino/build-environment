@@ -14,12 +14,20 @@ from tuxbox_release import feedpublish
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.feedindex import read_feed
 from tuxbox_release.feedpublish import (published_feed, published_highwater,
-                                        switch_pointer, upload_generation,
+                                        published_line, switch_pointer,
+                                        upload_generation,
                                         verify_generation_online,
+                                        verify_line_online,
                                         verify_pointer_online)
 
 BUILD_ID = "20270102T030000Z"
 ARCHS = ("all", "cortexa15hf-neon-vfpv4", "hd51")
+BASELINE = "ab" * 32
+
+
+def _line_json(generation: str = BUILD_ID, baseline: str = BASELINE) -> str:
+    return json.dumps({"generation": generation, "kernel_baseline": baseline},
+                      indent=2, sort_keys=True) + "\n"
 
 
 def make_config(tmp_path: Path, **extra) -> Config:
@@ -41,6 +49,7 @@ def _source(tmp_path: Path) -> Path:
         for arch in ARCHS})
     (source / "highwater.json").write_text(
         json.dumps({"pkg-all": {"version": "1.0"}}), encoding="utf-8")
+    (source / "line.json").write_text(_line_json(), encoding="utf-8")
     return source
 
 
@@ -292,6 +301,16 @@ def test_a_changed_highwater_table_is_found(tmp_path, server):
         verify_generation_online(cfg, "hd51", BUILD_ID, source)
 
 
+def test_a_changed_line_json_is_found(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_generation(line, source)
+    (served / "line.json").write_text(_line_json(baseline=""),
+                                      encoding="utf-8")
+    with pytest.raises(RuntimeError, match="hd51/line.json: .*weicht ab"):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+
 @pytest.mark.parametrize("suffix", ["/Packages.gz", ".ipk", "/highwater.json"])
 def test_a_redirect_is_never_followed(tmp_path, server, suffix):
     cfg, line, handler = server
@@ -315,10 +334,96 @@ def test_the_pointer_serves_the_new_indexes(tmp_path, server):
     cfg, line, _ = server
     source = _source(tmp_path)
     served = _serve_pointer(line, source)
-    verify_pointer_online(cfg, "hd51", source)
+    verify_pointer_online(cfg, "hd51", BUILD_ID, source)
     (served / "all" / "Packages.gz").write_bytes(b"old generation")
     with pytest.raises(RuntimeError, match="hd51/all/Packages.gz"):
-        verify_pointer_online(cfg, "hd51", source)
+        verify_pointer_online(cfg, "hd51", BUILD_ID, source)
+
+
+def test_a_pointer_to_another_generation_with_the_same_indexes_is_refused(
+        tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_pointer(line, source)
+    (served / "line.json").write_text(_line_json("20261201T030000Z"),
+                                      encoding="utf-8")
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51: der Zeiger bedient 20261201T030000Z statt "
+            f"{BUILD_ID}$")):
+        verify_pointer_online(cfg, "hd51", BUILD_ID, source)
+
+
+def test_a_pointer_without_line_json_is_refused(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_pointer(line, source)
+    (served / "line.json").unlink()
+    with pytest.raises(RuntimeError, match="hd51/line.json"):
+        verify_pointer_online(cfg, "hd51", BUILD_ID, source)
+
+
+def test_the_published_line_is_read_behind_the_pointer(tmp_path, server):
+    cfg, line, _ = server
+    _serve_pointer(line, _source(tmp_path))
+    assert published_line(cfg, "hd51") == {"generation": BUILD_ID,
+                                           "kernel_baseline": BASELINE}
+
+
+def test_a_line_without_line_json_has_no_published_line(tmp_path, server):
+    cfg, line, _ = server
+    assert published_line(cfg, "hd51") is None
+    served = _serve_pointer(line, _source(tmp_path))
+    (served / "line.json").unlink()
+    assert published_line(cfg, "hd51") is None
+
+
+@pytest.mark.parametrize("body", [
+    b"not json", b"[]", b"\xff\xfe",
+    json.dumps({"generation": BUILD_ID}).encode(),
+    json.dumps({"generation": BUILD_ID, "kernel_baseline": "",
+                "extra": ""}).encode(),
+    json.dumps({"generation": BUILD_ID, "kernel_baseline": None}).encode(),
+    json.dumps({"generation": "../x", "kernel_baseline": ""}).encode(),
+    json.dumps({"generation": "2027", "kernel_baseline": ""}).encode(),
+    json.dumps({"generation": BUILD_ID, "kernel_baseline": "x"}).encode()])
+def test_a_malformed_published_line_is_an_error(tmp_path, server, body):
+    cfg, line, _ = server
+    served = _serve_pointer(line, _source(tmp_path))
+    (served / "line.json").write_bytes(body)
+    with pytest.raises(RuntimeError, match="^Feed hd51/line.json: "):
+        published_line(cfg, "hd51")
+
+
+def test_a_server_error_is_not_a_missing_line(tmp_path, server):
+    cfg, _, handler = server
+    handler.status_for = {"/line.json": 500}
+    with pytest.raises(RuntimeError, match="500"):
+        published_line(cfg, "hd51")
+
+
+def test_every_package_of_the_line_is_reachable(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+    verify_line_online(cfg, "hd51", read_feed(source))
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated"])
+def test_a_line_with_a_broken_package_names_the_repair(tmp_path, server,
+                                                       damage):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_pointer(line, source)
+    ipk = served / "hd51" / "lib-hd51_2.0_hd51.ipk"
+    if damage == "missing":
+        ipk.unlink()
+    else:
+        ipk.write_bytes(ipk.read_bytes()[:-1])
+    with pytest.raises(RuntimeError) as error:
+        verify_line_online(cfg, "hd51", read_feed(source))
+    message = str(error.value)
+    assert message.startswith("Feed hd51/hd51/lib-hd51_2.0_hd51.ipk: ")
+    assert "tuxbox-release feed-rollback --machine hd51" in message
 
 
 def test_the_published_feed_is_read_behind_the_pointer(tmp_path, server):
@@ -338,8 +443,9 @@ def test_a_published_feed_missing_one_architecture_is_an_error(tmp_path, server)
     source = _source(tmp_path)
     served = _serve_pointer(line, source)
     shutil.rmtree(served / "hd51")
-    with pytest.raises(RuntimeError, match="hd51/hd51/Packages.gz"):
+    with pytest.raises(RuntimeError, match="hd51/hd51/Packages.gz") as error:
         published_feed(cfg, "hd51", ARCHS)
+    assert "tuxbox-release feed-rollback --machine hd51" in str(error.value)
 
 
 def test_a_server_error_is_not_an_empty_feed(tmp_path, server):

@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import date
@@ -279,6 +280,26 @@ def test_a_rollback_keeps_the_packages_of_the_released_state(tmp_path, cli,
         assert (served / name).read_bytes() == (by_b / name).read_bytes()
     assert (served / "Packages").read_bytes() == (
         _store(env).generation_indexes(ID1) / "all" / "Packages").read_bytes()
+
+
+def test_a_rollback_from_a_store_behind_the_line_keeps_its_versions(
+        tmp_path, cli, line):
+    # The store was restored from a copy taken before ID2: the rollback
+    # must not publish a table lower than the one the line serves.
+    env = _env(tmp_path)
+    assert _release(tmp_path, env, ID1, "1.0-r0")[0] == "released"
+    root = _store(env).root
+    shutil.copytree(root, tmp_path / "copy", symlinks=True)
+    assert _release(tmp_path, env, ID2, "1.1-r0")[0] == "released"
+    shutil.rmtree(root)
+    shutil.copytree(tmp_path / "copy", root, symlinks=True)
+    assert _store(env).load_highwater()["a"]["version"] == "1.0-r0"
+
+    assert _rollback(cli, env) == 0
+    served = json.loads((line.root / "hd51" / ROLLBACK_ID /
+                         "highwater.json").read_text())
+    assert served["a"]["version"] == "1.1-r0"
+    assert _store(env).load_highwater() == served
 
 
 def test_a_rollback_whose_switch_fails_keeps_its_tree_and_sets_no_hold(

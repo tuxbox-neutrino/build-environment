@@ -22,8 +22,9 @@ from .feedguard import (Finding, GuardResult, evaluate, fingerprint,
                         is_approvable, merge_highwater)
 from .feedindex import compare_versions, read_feed
 from .feedpublish import (published_feed, published_highwater,
-                          switch_pointer, upload_generation,
-                          verify_generation_online, verify_pointer_online)
+                          published_line, switch_pointer, upload_generation,
+                          verify_generation_online, verify_line_online,
+                          verify_pointer_online)
 from .feedstore import Feed, FeedStore
 from .notes import (fetch_appimage, package_diff, previous_package_list,
                     previous_package_sections, read_package_list,
@@ -387,21 +388,74 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
 
 # --- the package feed ---------------------------------------------------------
 
-def _merge_tables(table: dict[str, dict], other: dict[str, dict]
-                  ) -> dict[str, dict]:
-    """table with every entry of other whose version is higher or unknown.
+def _merged(machine: str, first: dict[str, dict], second: dict[str, dict],
+            conflict: str) -> dict[str, dict]:
+    """first with every entry of second merged in; the higher version wins.
 
-    At an equal version the entry of table stays, "gone" included: after a
-    release whose pointer switch failed the line still serves packages the
-    local record already let go.
+    At an equal version the checksums must agree (else RuntimeError with
+    conflict) and the entry of first stays, its gone mark included.
     """
-    merged = merge_highwater(table, {})  # validated copy
-    for name, entry in merge_highwater(other, {}).items():
+    merged = merge_highwater(first, {})  # validated copy
+    for name, entry in merge_highwater(second, {}).items():
         mine = merged.get(name)
-        if mine is None or compare_versions(entry["version"],
-                                            mine["version"]) > 0:
+        if mine is None:
             merged[name] = entry
+            continue
+        order = compare_versions(entry["version"], mine["version"])
+        if order > 0:
+            merged[name] = entry
+        elif order == 0 and entry["sha256"] != mine["sha256"]:
+            raise RuntimeError(
+                f"Feed {machine}: {name} {mine['version']} {conflict}")
     return merged
+
+
+def _reconcile(cfg: Config, machine: str, store: FeedStore,
+               architectures=None) -> tuple[dict[str, dict], Feed | None]:
+    """The table to guard against and the indexes the line serves.
+
+    What the line serves counts as published even when this host lost
+    its record or went back to an older copy of it. The store's table,
+    the served table and, for the given architectures, the served
+    indexes are merged; the higher version wins. At an equal version the
+    checksums must agree, and the entry (gone mark included) comes from
+    the line when it is ahead, i.e. serves a generation newer than the
+    store's recorded one, and from the store otherwise: after a failed
+    switch the line still serves what the store has already let go. A
+    line without line.json is never ahead. The store takes the line's
+    kernel baseline when it has none; two different ones are an error.
+    Saves the merged table. Without architectures no index is read, so a
+    rollback works on a line whose indexes are broken.
+    """
+    recorded = store.released_generation()
+    line = published_line(cfg, machine)
+    served_table = published_highwater(cfg, machine) or {}
+    served = (published_feed(cfg, machine, architectures)
+              if architectures is not None else None)
+    remote = _merged(machine, served_table,
+                     merge_highwater({}, served) if served else {},
+                     "steht auf dem Server mit zwei Pruefsummen")
+    ahead = line is not None and (not recorded or
+                                  line["generation"] > recorded)
+    local = store.load_highwater()
+    conflict = "hat lokal und auf dem Server verschiedene Pruefsummen"
+    table = (_merged(machine, remote, local, conflict) if ahead
+             else _merged(machine, local, remote, conflict))
+    served_baseline = line["kernel_baseline"] if line else ""
+    baseline = store.kernel_baseline()
+    if served_baseline and baseline and served_baseline != baseline:
+        raise RuntimeError(f"Feed {machine}: Kernel-Baseline lokal und auf "
+                           f"dem Server verschieden")
+    store.save_highwater(table)
+    if served_baseline and not baseline:
+        store.set_kernel_baseline(served_baseline)
+    return table, served
+
+
+def _write_public_json(path: Path, data: dict) -> None:
+    """A file the line serves: sorted keys, one trailing newline."""
+    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8")
 
 
 def _versions(feed: Feed) -> dict:
@@ -431,17 +485,7 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     feed = read_feed(source)
     store = FeedStore(cfg.feed_state_dir / machine)
     base = store.released_generation()
-
-    # What the line serves counts as published even when this host lost
-    # its own record of it.
-    table = store.load_highwater()
-    served_table = published_highwater(cfg, machine)
-    if served_table is not None:
-        table = _merge_tables(table, served_table)
-    served = published_feed(cfg, machine, feed.keys())
-    if served is not None:
-        table = _merge_tables(table, merge_highwater({}, served))
-    store.save_highwater(table)
+    table, served = _reconcile(cfg, machine, store, feed.keys())
 
     released = store.released_dir if store.released_dir.is_dir() else None
     result = evaluate(source, feed, table, released, store.kernel_baseline(),
@@ -463,6 +507,8 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
         return "held", result
     if (not approved and not result.changes and not result.removed
             and served is not None and _versions(served) == _versions(feed)):
+        # Only a line whose packages are all there is left as it is.
+        verify_line_online(cfg, machine, served)
         return "unchanged", result
 
     gone = set(result.removed)
@@ -483,11 +529,12 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     """Publish the staged tree source as generation build_id of machine.
 
     Writes table to source/highwater.json, so the line serves the very
-    table the store keeps. Uploads and verifies the generation while the
-    line still serves the previous one, records it locally, and only then
-    switches the pointer: a failure up to the record leaves everything as
-    it was; one after it leaves a recorded generation that the next run
-    uploads against.
+    table the store keeps, and source/line.json, which names build_id and
+    the line's kernel baseline. Uploads and verifies the generation while
+    the line still serves the previous one, records it locally, and only
+    then switches the pointer: a failure up to the record leaves
+    everything as it was; one after it leaves a recorded generation that
+    the next run uploads against.
 
     approval is the fingerprint of the approval the release used. After
     the record it is taken first, then the rollback hold is cleared, then
@@ -495,8 +542,10 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     interrupts, the next run asks for an approval again rather than using
     one twice, and a failed switch afterwards does not ask again.
     """
-    (source / "highwater.json").write_text(
-        json.dumps(table, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_public_json(source / "highwater.json", table)
+    _write_public_json(source / "line.json", {
+        "generation": build_id,
+        "kernel_baseline": store.kernel_baseline() or kernel_digest})
     upload_generation(cfg, machine, build_id, source,
                       store.released_generation())
     verify_generation_online(cfg, machine, build_id, source)
@@ -509,7 +558,7 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
         store.set_kernel_baseline(kernel_digest)
     store.prune_generations()
     switch_pointer(cfg, machine, build_id)
-    verify_pointer_online(cfg, machine, source)
+    verify_pointer_online(cfg, machine, build_id, source)
 
 
 def rollback_feed(cfg: Config, machine: str, generation: str,
@@ -519,14 +568,15 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     The tree is rebuilt from the store under <artifacts_dir>/<new build
     id>/feed/<machine>. It keeps every ipk the released state retains, as
     a release does, so a box that read the newer index still finds its
-    files. It is published without the guard, with the table the store
-    holds unchanged: boxes may already run the newer versions, so every
-    later feed is still guarded against them. Holds the next release
-    of machine until it is approved and returns the new build id. The tree
-    is removed once the pointer is switched and kept for diagnosis after a
-    failure.
+    files. It is published without the guard, with the table reconciled
+    with the line and otherwise unchanged: boxes may already run the
+    newer versions, so every later feed is still guarded against them.
+    Holds the next release of machine until it is approved and returns
+    the new build id. The tree is removed once the pointer is switched
+    and kept for diagnosis after a failure.
     """
     store = FeedStore(cfg.feed_state_dir / machine)
+    table, _ = _reconcile(cfg, machine, store)
     build_id = new_build_id()
     root = cfg.artifacts_dir / build_id
     source = root / "feed" / machine
@@ -534,8 +584,7 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     feed = read_feed(source)
     store.stage(source, feed, today, cfg.feed_keep_days)
     _publish_generation(cfg, machine, build_id, source, feed,
-                        today, store, store.load_highwater(),
-                        kernel_digest="")
+                        today, store, table, kernel_digest="")
     store.set_rollback(generation)
     shutil.rmtree(root)
     return build_id

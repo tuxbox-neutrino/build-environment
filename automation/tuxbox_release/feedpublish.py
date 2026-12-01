@@ -34,8 +34,17 @@ UPLOAD_TIMEOUT = 3600
 VERIFY_TIMEOUT = 15
 #: A generation id names one directory below .gen/<machine>/.
 _GENERATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+#: What line.json names as the generation: a build id.
+_BUILD_ID = re.compile(r"\d{8}T\d{6}Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 #: The connection broke between two requests; reopening it is safe.
 _DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+
+
+def _repair(machine: str) -> str:
+    """How the operator repairs a line that serves something broken."""
+    return (f"Reparatur: tuxbox-release feed-rollback --machine {machine} "
+            f"--generation <Generation>")
 
 
 def _rsync(cmd: list[str], failure: str) -> None:
@@ -167,6 +176,30 @@ def _same_content(server: _Server, path: str, local: Path, where: str) -> None:
         raise RuntimeError(f"Feed {where}: Inhalt weicht ab")
 
 
+def _same_size(server: _Server, path: str, size: int, where: str) -> None:
+    """HEAD path; the answer must announce exactly size bytes."""
+    headers, _ = _fetch(server, "HEAD", path, where)
+    length = headers.get("Content-Length")
+    if length is None or not length.isdigit() or int(length) != size:
+        raise RuntimeError(f"Feed {where}: Groesse weicht ab")
+
+
+def _checked_line(body: bytes, where: str) -> dict[str, str]:
+    """line.json as written by the release: exactly its two string fields."""
+    try:
+        line = json.loads(body.decode("utf-8"))
+    except ValueError as exc:  # includes UnicodeDecodeError
+        raise RuntimeError(f"Feed {where}: unlesbar: {exc}") from exc
+    if (not isinstance(line, dict) or
+            set(line) != {"generation", "kernel_baseline"} or
+            not all(isinstance(value, str) for value in line.values()) or
+            not _BUILD_ID.fullmatch(line["generation"]) or
+            not (line["kernel_baseline"] == "" or
+                 _SHA256.fullmatch(line["kernel_baseline"]))):
+        raise RuntimeError(f"Feed {where}: keine gueltige Linienangabe")
+    return line
+
+
 def _architectures(machine: str, source: Path) -> list[Path]:
     arch_dirs = sorted(p for p in source.iterdir() if p.is_dir())
     if not arch_dirs:
@@ -180,8 +213,8 @@ def verify_generation_online(cfg: Config, machine: str, build_id: str,
 
     Each architecture's Packages.gz must match byte for byte and every ipk
     must answer HEAD with its local size, which also catches a web server
-    that serves indexes but not packages. highwater.json, when present,
-    must match as well.
+    that serves indexes but not packages. highwater.json and line.json,
+    when present, must match as well.
     """
     base = generation_url(cfg, machine, build_id)
     server = _Server(base)
@@ -196,23 +229,25 @@ def verify_generation_online(cfg: Config, machine: str, build_id: str,
             _same_content(server, _path(base, arch, index.name), index,
                           f"{machine}/{arch}/{index.name}")
             for package in packages:
-                where = f"{machine}/{arch}/{package.name}"
-                headers, _ = _fetch(server, "HEAD",
-                                    _path(base, arch, package.name), where)
-                length = headers.get("Content-Length")
-                if (length is None or not length.isdigit() or
-                        int(length) != package.stat().st_size):
-                    raise RuntimeError(f"Feed {where}: Groesse weicht ab")
-        highwater = source / "highwater.json"
-        if highwater.is_file():
-            _same_content(server, _path(base, highwater.name), highwater,
-                          f"{machine}/{highwater.name}")
+                _same_size(server, _path(base, arch, package.name),
+                           package.stat().st_size,
+                           f"{machine}/{arch}/{package.name}")
+        for name in ("highwater.json", "line.json"):
+            local = source / name
+            if local.is_file():
+                _same_content(server, _path(base, name), local,
+                              f"{machine}/{name}")
     finally:
         server.close()
 
 
-def verify_pointer_online(cfg: Config, machine: str, source: Path) -> None:
-    """Prove the line's pointer now serves the indexes of source."""
+def verify_pointer_online(cfg: Config, machine: str, build_id: str,
+                          source: Path) -> None:
+    """Prove the line's pointer now serves generation build_id.
+
+    The indexes must be those of source and line.json must name build_id:
+    another generation can carry the very same indexes.
+    """
     base = image_feed_url(cfg, machine)
     server = _Server(base)
     try:
@@ -220,6 +255,34 @@ def verify_pointer_online(cfg: Config, machine: str, source: Path) -> None:
             index = arch_dir / "Packages.gz"
             _same_content(server, _path(base, arch_dir.name, index.name),
                           index, f"{machine}/{arch_dir.name}/{index.name}")
+        where = f"{machine}/line.json"
+        _, body = _fetch(server, "GET", _path(base, "line.json"), where)
+        serving = _checked_line(body, where)["generation"]
+        if serving != build_id:
+            raise RuntimeError(f"Feed {machine}: der Zeiger bedient "
+                               f"{serving} statt {build_id}")
+    finally:
+        server.close()
+
+
+def verify_line_online(cfg: Config, machine: str,
+                       feed: dict[str, dict[str, Package]]) -> None:
+    """Prove every ipk the served indexes name is there behind the pointer.
+
+    HEAD through the pointer URL with the size the index names, as a box
+    would download it. A failure names the rollback that repairs the line.
+    """
+    base = image_feed_url(cfg, machine)
+    server = _Server(base)
+    try:
+        for arch, packages in sorted(feed.items()):
+            for package in sorted(packages.values(),
+                                  key=lambda package: package.filename):
+                _same_size(server, _path(base, arch, package.filename),
+                           package.size,
+                           f"{machine}/{arch}/{package.filename}")
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}; {_repair(machine)}") from exc
     finally:
         server.close()
 
@@ -259,7 +322,7 @@ def published_feed(cfg: Config, machine: str, architectures: Iterable[str]
     if missing:
         raise RuntimeError(
             f"Feed {machine}: nur teilweise veroeffentlicht, es fehlen "
-            f"{', '.join(missing)}")
+            f"{', '.join(missing)}; {_repair(machine)}")
     return feed
 
 
@@ -283,3 +346,22 @@ def published_highwater(cfg: Config, machine: str) -> dict[str, dict] | None:
             isinstance(entry, dict) for entry in table.values()):
         raise RuntimeError(f"Feed {where}: keine Tabelle")
     return table
+
+
+def published_line(cfg: Config, machine: str) -> dict[str, str] | None:
+    """The line.json the line's pointer serves for machine.
+
+    It names the generation the pointer serves and the line's kernel
+    baseline. None when there is none (nothing published, or published
+    before generations named themselves); anything but its two string
+    fields with a build id as generation raises.
+    """
+    base = image_feed_url(cfg, machine)
+    where = f"{machine}/line.json"
+    server = _Server(base)
+    try:
+        found = _fetch(server, "GET", _path(base, "line.json"), where,
+                       missing_ok=True)
+    finally:
+        server.close()
+    return None if found is None else _checked_line(found[1], where)

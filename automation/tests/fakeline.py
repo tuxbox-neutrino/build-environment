@@ -42,7 +42,7 @@ class FakeLine:
         names = ["line.json", "highwater.json",
                  *(f"{arch}/Packages.gz" for arch in architectures)]
         if any((generation / name).exists() for name in names):
-            raise RuntimeError(
+            raise feedpublish.GenerationExists(
                 f"Generation {build_id} gibt es auf dem Server schon")
 
     def served(self, machine: str) -> Path | None:

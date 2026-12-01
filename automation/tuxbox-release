@@ -173,7 +173,8 @@ def _approve(cfg: Config, machine: str, run: str, given: str) -> int:
     install_signal_handlers()
     try:
         with acquire_lock(cfg.state_dir):
-            release_held(cfg, machine, run, fingerprint, date.today())
+            release_held(cfg, machine, run, fingerprint, date.today(),
+                         warn=lambda text: print(text, file=sys.stderr))
     except (RuntimeError, OSError, ValueError) as exc:
         print(exc, file=sys.stderr)
         return 1

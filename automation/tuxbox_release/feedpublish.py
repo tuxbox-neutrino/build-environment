@@ -262,6 +262,10 @@ class RecordUnreadable(RuntimeError):
     """line.json or highwater.json of the line that cannot be read."""
 
 
+class GenerationExists(RuntimeError):
+    """The server already has the generation that was to be uploaded."""
+
+
 def _gunzip(data: bytes, where: str) -> bytes:
     """data unpacked like gzip does, member after member, up to MAX_INDEX.
 
@@ -529,7 +533,7 @@ def require_new_generation(cfg: Config, machine: str, build_id: str,
             if _fetch(server, "GET", _path(base, *parts),
                       f"{machine}/{build_id}/{'/'.join(parts)}",
                       missing_ok=True) is not None:
-                raise RuntimeError(
+                raise GenerationExists(
                     f"Generation {build_id} gibt es auf dem Server schon")
     finally:
         server.close()

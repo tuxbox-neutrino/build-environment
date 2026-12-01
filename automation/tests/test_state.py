@@ -114,7 +114,6 @@ def test_update_machine_adds_to_the_entry(tmp_path):
     assert entry["feed"] == "released" and entry["changes"] == 3
 
 
-
 def test_update_run_changes_one_machine_of_an_earlier_run(tmp_path,
                                                          monkeypatch):
     older = BuildState(tmp_path, "20261101T060000Z")

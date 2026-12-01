@@ -697,7 +697,6 @@ def test_an_answer_shorter_than_it_declares_is_refused(tmp_path, server,
         call(cfg, source)
 
 
-
 def _answer(status: int, headers: list[tuple[str, str]],
             body: bytes = b"", chunked: bool = False):
     """An answer as written, Content-Length headers included."""

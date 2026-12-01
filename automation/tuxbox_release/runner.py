@@ -24,9 +24,9 @@ from .feed import (collect_feed, feed_config_problem, feed_dest_path,
 from .feedguard import (Finding, GuardResult, evaluate, fingerprint,
                         is_approvable, merge_highwater)
 from .feedindex import compare_versions, read_feed
-from .feedpublish import (RecordUnreadable, published_feed,
-                          published_highwater, published_line,
-                          require_new_generation,
+from .feedpublish import (GenerationExists, RecordUnreadable,
+                          published_feed, published_highwater,
+                          published_line, require_new_generation,
                           switch_pointer, upload_generation,
                           verify_generation_online, verify_line_online,
                           verify_pointer_online)
@@ -794,20 +794,36 @@ def _linked_copy(tree: Path) -> Path:
     return copy
 
 
+def _held_by(cfg: Config, run: str, machine: str) -> bool:
+    """True when the state of run records that it held machine's feed."""
+    try:
+        data = json.loads((cfg.state_dir / f"{run}.json")
+                          .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    machines = data.get("machines") if isinstance(data, dict) else None
+    entry = machines.get(machine) if isinstance(machines, dict) else None
+    return isinstance(entry, dict) and entry.get("feed") == "held"
+
+
 def release_held(cfg: Config, machine: str, run: str, given: str,
-                 today: date) -> None:
+                 today: date, warn=None) -> None:
     """Publish the feed tree that run held for machine, exactly as built.
 
     The tree is the one the run kept under <artifacts_dir>/<run>/feed/
-    <machine>. The guard decides on it again, as the release did, against
+    <machine>, and the run's state must record that it held machine's
+    feed. The guard decides on it again, as the release did, against
     the line as it is now: it is published only when it still has
     findings, all of them approvable, and their fingerprint is given.
     Then it goes online as generation run, the approved vanished packages
     marked gone and a rollback hold ended. The tree is published from a
     linked copy, so a failed attempt leaves it as built for the next one.
+    Raises RuntimeError with the reason when nothing is published.
+
     Once the pointer serves it, the run's state records the machine as
-    released and approved and the tree is removed. Raises RuntimeError
-    with the reason when nothing is published.
+    released and approved and the tree is removed. The feed is online
+    then: a failure of either step goes to warn as one line of text
+    instead of being raised.
     """
     if not is_build_id(run):
         raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
@@ -816,6 +832,9 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
         raise RuntimeError(f"Feed {machine}: der angehaltene Stand des Laufs "
                            f"{run} liegt nicht mehr vor; den naechsten Lauf "
                            f"abwarten")
+    if not _held_by(cfg, run, machine):
+        raise RuntimeError(f"Feed {machine}: der Lauf {run} hat den Feed "
+                           f"dieser Maschine nicht angehalten")
     feed = read_feed(tree)
     store = FeedStore(cfg.feed_state_dir / machine)
     result, table, _ = _guard(cfg, machine, tree, feed, store)
@@ -839,11 +858,33 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
         store.stage(source, feed, today, cfg.feed_keep_days)
         _publish_generation(cfg, machine, run, source, feed, today, store,
                             new_table, result.kernel_digest)
+    except GenerationExists:
+        # An earlier attempt got as far as the upload; the run id cannot
+        # be used again.
+        raise RuntimeError(f"Feed {machine}: die Generation {run} liegt nach "
+                           f"einem abgebrochenen Versuch schon auf dem "
+                           f"Server; den naechsten Lauf abwarten") from None
     finally:
         shutil.rmtree(source, ignore_errors=True)
-    update_run(cfg.state_dir, run, machine, feed="released", generation=run,
-               approved=True)
-    shutil.rmtree(tree, ignore_errors=True)
+
+    def failed(what: str, exc: Exception) -> None:
+        if warn is not None:
+            warn(f"Warnung: Feed von {machine} ist online, aber {what} ist "
+                 f"fehlgeschlagen: {exc}")
+    try:
+        update_run(cfg.state_dir, run, machine, feed="released",
+                   generation=run, approved=True)
+    except RunAborted:
+        raise
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        failed("das Vermerken im Laufzustand", exc)
+    try:
+        _remove(tree)
+    except RunAborted:
+        raise
+    except OSError as exc:
+        failed("das Entfernen des angehaltenen Stands", exc)
+        return
     try:
         tree.parent.rmdir()
     except OSError:
@@ -943,8 +984,9 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     Holds the next release of machine until a held build is approved and
     returns the new build id. The hold is set before anything is
     published: a switch can take effect on the server and still report a
-    failure, so the hold stays whatever happens after it. The tree is removed once the pointer is switched and kept for
-    diagnosis after a failure, marked by ROLLBACK_STAGE so housekeeping
+    failure, so the hold stays whatever happens after it. The tree is
+    removed once the pointer is switched and kept for diagnosis after a
+    failure, marked by ROLLBACK_STAGE so housekeeping
     finds it. A rollback is the repair of a broken line: wherever it reads
     a record of the line that is missing or unreadable, it goes on with
     what the store holds, and each such record is passed to warn once as

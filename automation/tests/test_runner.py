@@ -214,7 +214,6 @@ def test_a_failing_phase_leaves_the_traceback_on_disk(tmp_path, monkeypatch):
     assert "RuntimeError" in logs[0].read_text(encoding="utf-8")
 
 
-
 # --- SIGTERM must not leave the lock behind -------------------------------
 # These run in a child process on purpose: sending the signal to the test
 # process would take pytest down whenever the handler is missing - precisely
@@ -393,10 +392,6 @@ def test_a_run_keeps_what_it_took_from_the_mirror(tmp_path, monkeypatch):
     assert len(kept) == 1
 
 
-
-
-
-
 # --- the package feed: one release per machine --------------------------------
 
 ID1, ID2, ID3 = "20261101T060000Z", "20261102T060000Z", "20261103T060000Z"
@@ -436,10 +431,15 @@ def _tree(tmp_path: Path, build_id: str) -> Path:
 
 
 def _release(tmp_path: Path, build_id: str, spec: dict):
-    """Stage spec as a fresh tree, as a run does, and release it for hd51."""
+    """Stage spec as a fresh tree, as a run does, release it for hd51 and
+    record the feed status in the run's state."""
+    cfg = _line_config(tmp_path)
     source = make_feed(_tree(tmp_path, build_id), spec)
-    return release_feed(_line_config(tmp_path), "hd51", build_id, source,
-                        date(2026, 11, 1)), source
+    status, result = release_feed(cfg, "hd51", build_id, source,
+                                  date(2026, 11, 1))
+    BuildState(cfg.state_dir, build_id, mode="packages").update_machine(
+        "hd51", feed=status)
+    return (status, result), source
 
 
 def _approve(tmp_path: Path, build_id: str, fp: str) -> None:
@@ -536,6 +536,51 @@ def test_an_approval_whose_upload_failed_can_be_given_again(tmp_path, line):
     _approve(tmp_path, ID2, held.fingerprint)
     assert line.pointer == {"hd51": ID2}
     assert not _tree(tmp_path, ID2).parent.exists()
+
+
+def test_the_fingerprint_base_is_the_served_generation_of_a_lost_store(
+        tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    shutil.rmtree(_line_config(tmp_path).feed_state_dir)
+    (status, result), _ = _release(tmp_path, ID2, _spec(b=None))
+    assert status == "held"
+    assert [(f.kind, f.package) for f in result.findings] == [("vanished", "b")]
+    assert result.fingerprint == fingerprint(result.findings, ID1)
+    assert result.fingerprint != fingerprint(result.findings, "")
+
+
+def test_an_approval_killed_between_record_and_table_is_held_again(
+        tmp_path, line, monkeypatch):
+    # The record is there, the table without the gone mark is not saved:
+    # the next run must ask the operator again, not release on its own.
+    _release(tmp_path, ID1, _spec())
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
+    record, save = FeedStore.record, FeedStore.save_highwater
+    recorded = []
+
+    def recording(self, *args, **kwargs):
+        record(self, *args, **kwargs)
+        recorded.append(True)
+
+    def killed(self, table):
+        if recorded:
+            raise runner_module.RunAborted("SIGTERM erhalten, Lauf "
+                                           "abgebrochen")
+        save(self, table)
+    monkeypatch.setattr(FeedStore, "record", recording)
+    monkeypatch.setattr(FeedStore, "save_highwater", killed)
+    with pytest.raises(runner_module.RunAborted):
+        _approve(tmp_path, ID2, held.fingerprint)
+    monkeypatch.undo()
+    line.install(monkeypatch)
+
+    store = _store(tmp_path)
+    assert store.released_generation() == ID2
+    assert "gone" not in store.load_highwater()["b"]
+    (status, result), _ = _release(tmp_path, ID3, _spec(b=None))
+    assert status == "held"
+    assert [(f.kind, f.package) for f in result.findings] == [("vanished", "b")]
+    assert line.pointer == {"hd51": ID1}
 
 
 def test_a_failed_switch_keeps_the_record_and_the_next_run_links_to_it(
@@ -1227,7 +1272,6 @@ def test_sigterm_during_a_feed_release_stops_the_run(tmp_path, monkeypatch):
 
 
 # --- one machine's failure stays with that machine -----------------------------
-
 
 @pytest.mark.parametrize("error", [OSError(28, "No space left on device"),
                                    ValueError("kaputt"),

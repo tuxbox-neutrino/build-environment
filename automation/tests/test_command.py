@@ -94,19 +94,15 @@ def _tree_of(env: Path, build_id: str, machine: str = "hd51") -> Path:
 
 def _release(tmp_path: Path, env: Path, build_id: str, a: str,
              b: bool = True, c: bool = False):
-    """Stage a feed with package a at version a (b and c at 1.0-r0 when
-    given) where a run stages it, and release it."""
+    """One packages run of hd51 as the runner makes it: stage a feed with
+    package a at version a (b and c at 1.0-r0 when given) where a run
+    stages it, release it and record the outcome in the run's state."""
     packages = [{"name": "a", "version": a}]
     packages += [{"name": name, "version": "1.0-r0"}
                  for name, there in (("b", b), ("c", c)) if there]
     source = make_feed(_tree_of(env, build_id), {"all": packages})
-    return runner.release_feed(_cfg(env), "hd51", build_id, source, DAY)
-
-
-def _run(tmp_path: Path, env: Path, build_id: str, a: str = "1.0-r0",
-         b: bool = True, c: bool = False):
-    """One packages run of hd51 as the runner records it in its state."""
-    status, result = _release(tmp_path, env, build_id, a, b, c)
+    status, result = runner.release_feed(_cfg(env), "hd51", build_id, source,
+                                         DAY)
     state = BuildState(_cfg(env).state_dir, build_id, mode="packages")
     state.machine_result("hd51", "ok")
     extra = ({"fingerprint": result.fingerprint,
@@ -117,6 +113,11 @@ def _run(tmp_path: Path, env: Path, build_id: str, a: str = "1.0-r0",
     state.update_machine("hd51", feed=status, generation=generation,
                          changes=len(result.changes), **extra)
     return status, result
+
+
+def _run(tmp_path: Path, env: Path, build_id: str, a: str = "1.0-r0",
+         b: bool = True, c: bool = False):
+    return _release(tmp_path, env, build_id, a, b, c)
 
 
 def _rollback(cli, env: Path, generation: str = ID1,
@@ -404,6 +405,136 @@ def test_approve_refuses_a_run_without_findings_any_more(tmp_path, cli,
     _refused(cli, env, line, capsys, ID2, held.fingerprint,
              f"Feed hd51: der Stand des Laufs {ID2} hat keine Befunde mehr; "
              f"der naechste Lauf gibt ihn frei")
+
+
+def test_a_repeated_approve_after_a_completed_upload_says_what_to_do(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    checks = []
+
+    def flaky(cfg, machine, build_id, source):
+        checks.append(build_id)
+        if len(checks) == 1:
+            raise RuntimeError(f"Feed {machine}/line.json: Inhalt weicht ab")
+        line.verify_generation_online(cfg, machine, build_id, source)
+    monkeypatch.setattr("tuxbox_release.runner.verify_generation_online",
+                        flaky)
+    assert _approve(cli, env, ID2, held.fingerprint) == 1
+    assert [upload[1] for upload in line.uploads] == [ID1, ID2]
+
+    _refused(cli, env, line, capsys, ID2, held.fingerprint,
+             f"Feed hd51: die Generation {ID2} liegt nach einem "
+             f"abgebrochenen Versuch schon auf dem Server; den naechsten "
+             f"Lauf abwarten")
+    assert line.pointer == {"hd51": ID1}
+    assert "gone" not in _store(env).load_highwater()["b"]
+    assert _tree_of(env, ID2).is_dir()
+
+
+def test_an_approve_whose_state_file_breaks_still_succeeds(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    state_file = _cfg(env).state_dir / f"{ID2}.json"
+
+    def upload(cfg, machine, build_id, source, previous):
+        state_file.write_text("{not json")
+        line.upload_generation(cfg, machine, build_id, source, previous)
+    monkeypatch.setattr("tuxbox_release.runner.upload_generation", upload)
+    capsys.readouterr()
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+    captured = capsys.readouterr()
+    assert captured.out == (f"Feed von hd51 freigegeben: der Stand des Laufs "
+                            f"{ID2} ist online.\n")
+    assert captured.err.startswith(
+        "Warnung: Feed von hd51 ist online, aber das Vermerken im "
+        "Laufzustand ist fehlgeschlagen: ")
+    assert captured.err.count("\n") == 1
+    assert line.pointer == {"hd51": ID2}
+    assert not _tree_of(env, ID2).exists()
+
+
+def test_an_approve_whose_tree_cannot_be_removed_still_succeeds(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+
+    def broken(path):
+        raise OSError(13, "Permission denied")
+    monkeypatch.setattr("tuxbox_release.runner._remove", broken)
+    capsys.readouterr()
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+    captured = capsys.readouterr()
+    assert captured.out == (f"Feed von hd51 freigegeben: der Stand des Laufs "
+                            f"{ID2} ist online.\n")
+    assert captured.err == (
+        "Warnung: Feed von hd51 ist online, aber das Entfernen des "
+        "angehaltenen Stands ist fehlgeschlagen: [Errno 13] Permission "
+        "denied\n")
+    assert line.pointer == {"hd51": ID2}
+    entry = json.loads((_cfg(env).state_dir / f"{ID2}.json").read_text()
+                       )["machines"]["hd51"]
+    assert entry["feed"] == "released" and entry["approved"] is True
+
+
+def test_an_approve_whose_pointer_check_fails_is_an_error(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+
+    def broken(cfg, machine, build_id, source):
+        raise RuntimeError(f"Feed {machine}: der Zeiger bedient nicht "
+                           f"{build_id}")
+    monkeypatch.setattr("tuxbox_release.runner.verify_pointer_online", broken)
+    capsys.readouterr()
+    assert _approve(cli, env, ID2, held.fingerprint) == 1
+    captured = capsys.readouterr()
+    assert captured.err == f"Feed hd51: der Zeiger bedient nicht {ID2}\n"
+    assert not captured.out
+
+
+def _no_line_reads(monkeypatch) -> None:
+    def unread(*a):
+        raise AssertionError("the line was read")
+    for name in ("published_line", "published_highwater", "published_feed"):
+        monkeypatch.setattr(f"tuxbox_release.runner.{name}", unread)
+
+
+@pytest.mark.parametrize("recorded", ["failed", "released", "unchanged",
+                                      None])
+def test_approve_takes_only_a_run_that_held_the_machine(
+        tmp_path, cli, line, capsys, monkeypatch, recorded):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    state_dir = _cfg(env).state_dir
+    if recorded is None:
+        (state_dir / f"{ID2}.json").unlink()
+    else:
+        BuildState(state_dir, ID2).update_machine("hd51", feed=recorded)
+    _no_line_reads(monkeypatch)
+    _refused(cli, env, line, capsys, ID2, held.fingerprint,
+             f"Feed hd51: der Lauf {ID2} hat den Feed dieser Maschine nicht "
+             f"angehalten")
+    assert _tree_of(env, ID2).is_dir()
+
+
+def test_approve_refuses_another_run_s_tree_named_by_mistake(
+        tmp_path, cli, line, capsys, monkeypatch):
+    # ID3 kept a tree with the same findings, but did not hold hd51.
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    make_feed(_tree_of(env, ID3), {"all": [{"name": "a",
+                                            "version": "1.0-r0"}]})
+    BuildState(_cfg(env).state_dir, ID3, mode="packages").update_machine(
+        "hd51", feed="failed")
+    with monkeypatch.context() as patched:
+        _no_line_reads(patched)
+        _refused(cli, env, line, capsys, ID3, held.fingerprint,
+                 f"Feed hd51: der Lauf {ID3} hat den Feed dieser Maschine "
+                 f"nicht angehalten")
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+    assert line.pointer == {"hd51": ID2}
 
 
 def test_approve_waits_for_a_running_build(tmp_path, cli, line, capsys):

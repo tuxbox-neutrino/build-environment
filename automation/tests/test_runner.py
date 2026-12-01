@@ -272,9 +272,10 @@ def _publishing_run_with(cfg: Config, tmp_path: Path, monkeypatch) -> dict:
                                 assets=[image], manifest={"git_hash": "deadbee"},
                                 deploy_ipk=deploy.parent)
     monkeypatch.setattr("tuxbox_release.runner.collect_machine", fake_collect)
-    monkeypatch.setattr("tuxbox_release.runner.upload_feed", lambda *a: None)
-    monkeypatch.setattr("tuxbox_release.runner.verify_image_feed", lambda *a: None)
-    monkeypatch.setattr("tuxbox_release.runner.verify_feed_online", lambda *a: None)
+    for name in ("upload_generation", "verify_image_feed",
+                 "verify_generation_online", "switch_pointer",
+                 "verify_pointer_online"):
+        monkeypatch.setattr(f"tuxbox_release.runner.{name}", lambda *a: None)
     monkeypatch.setattr("tuxbox_release.runner.scan_build_log",
                         lambda cfg, machine, dest: (report, 0))
     monkeypatch.setattr("tuxbox_release.runner.fetch_appimage",
@@ -418,19 +419,26 @@ def _feed_run(tmp_path, monkeypatch, upload_rc_error: bool = False,
                                 deploy_ipk=deploy.parent)
     monkeypatch.setattr("tuxbox_release.runner.collect_machine", fake_collect)
 
-    def fake_upload(cfg, machine, source):
+    def fake_upload(cfg, machine, build_id, source, previous):
         events.append(("upload", machine, sorted(p.name for p in source.rglob("*"))))
         if upload_rc_error:
             raise RuntimeError(f"Feed-Upload {machine} fehlgeschlagen")
-    monkeypatch.setattr("tuxbox_release.runner.upload_feed", fake_upload)
+    monkeypatch.setattr("tuxbox_release.runner.upload_generation", fake_upload)
     monkeypatch.setattr("tuxbox_release.runner.verify_image_feed",
                         lambda image, url, archs:
                         events.append(("image-feed", url, archs)))
-    def fake_verify(cfg, machine, source):
+    def fake_verify(cfg, machine, build_id, source):
         events.append(("verify", machine))
         if verify_error:
             raise RuntimeError(f"Feed {machine}: HTTP-Index weicht ab")
-    monkeypatch.setattr("tuxbox_release.runner.verify_feed_online", fake_verify)
+    monkeypatch.setattr("tuxbox_release.runner.verify_generation_online",
+                        fake_verify)
+    monkeypatch.setattr("tuxbox_release.runner.switch_pointer",
+                        lambda cfg, machine, build_id:
+                        events.append(("switch", machine)))
+    monkeypatch.setattr("tuxbox_release.runner.verify_pointer_online",
+                        lambda cfg, machine, source:
+                        events.append(("pointer", machine)))
     published = {}
 
     def fake_publish(cfg, tag, notes, assets, commit, **kw):
@@ -458,7 +466,9 @@ def test_the_feed_is_taken_before_the_tmpdir_goes(tmp_path, monkeypatch):
 def test_the_feed_is_online_before_the_release_points_at_it(tmp_path, monkeypatch):
     _, events, _, published, _ = _feed_run(tmp_path, monkeypatch)
     kinds = [e[0] for e in events]
-    assert kinds.index("upload") < kinds.index("verify") < kinds.index("publish")
+    assert (kinds.index("upload") < kinds.index("verify") <
+            kinds.index("switch") < kinds.index("pointer") <
+            kinds.index("publish"))
     assert "https://feed.example.org/ipk/4.0/" in published["notes"]
 
 
@@ -480,7 +490,7 @@ def test_a_failed_http_feed_check_stops_the_release(tmp_path, monkeypatch):
 def test_missing_staged_feed_stops_before_image_release(tmp_path):
     cfg = make_config(tmp_path)
     with pytest.raises(RuntimeError, match="Feed-Staging fehlt"):
-        _publish_feed(cfg, tmp_path / "missing",
+        _publish_feed(cfg, "20261101T000000Z", tmp_path / "missing",
                       {"hd51": tmp_path / "image_multi.zip"}, False)
 
 

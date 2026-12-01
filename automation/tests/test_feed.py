@@ -1,20 +1,14 @@
 import io
-import shutil
-import subprocess
 import tarfile
-import threading
 import zipfile
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from tuxbox_release import feed as feed_mod
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.feed import (collect_feed, feed_config_problem,
-                                 generation_url, image_feed_url, upload_feed,
-                                 verify_feed_online, verify_image_feed)
+                                 generation_url, image_feed_url,
+                                 verify_image_feed)
 
 
 def make_config(tmp_path: Path, **extra) -> Config:
@@ -85,50 +79,6 @@ def test_flash_archive_must_contain_the_exact_published_sources(tmp_path):
         verify_image_feed(image, expected, {"all", "hd51", "cortex"})
 
 
-def test_public_http_feed_must_serve_the_uploaded_indexes_and_packages(tmp_path):
-    source = collect_feed(_deploy_ipk(tmp_path), tmp_path / "staging" / "hd51")
-    served = tmp_path / "www" / "ipk" / "4.0" / "hd51"
-    shutil.copytree(source, served)
-
-    class QuietHandler(SimpleHTTPRequestHandler):
-        redirect_indexes = False
-
-        def log_message(self, *args):
-            pass
-
-        def do_GET(self):
-            if self.redirect_indexes and self.path.endswith("/Packages.gz"):
-                self.send_response(302)
-                self.send_header("Location", self.path + "?redirected=1")
-                self.end_headers()
-                return
-            super().do_GET()
-
-    server = ThreadingHTTPServer(
-        ("127.0.0.1", 0), partial(QuietHandler, directory=str(tmp_path / "www")))
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        cfg = Config(**{**make_config(tmp_path).__dict__,
-                        "feed_base_url": f"http://127.0.0.1:{server.server_port}/ipk"})
-        verify_feed_online(cfg, "hd51", source)
-        QuietHandler.redirect_indexes = True
-        with pytest.raises(RuntimeError, match="HTTP-Weiterleitung"):
-            verify_feed_online(cfg, "hd51", source)
-        QuietHandler.redirect_indexes = False
-        (served / "all" / "Packages.gz").write_bytes(b"stale index")
-        with pytest.raises(RuntimeError, match="HTTP-Index weicht ab"):
-            verify_feed_online(cfg, "hd51", source)
-        shutil.copy2(source / "all" / "Packages.gz", served / "all" / "Packages.gz")
-        next((served / "all").glob("*.ipk")).unlink()
-        with pytest.raises(RuntimeError, match="HTTP-Pruefung fehlgeschlagen"):
-            verify_feed_online(cfg, "hd51", source)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-
-
 def _deploy_ipk(tmp_path: Path) -> Path:
     deploy = tmp_path / "deploy" / "ipk"
     for arch in ("all", "cortexa15hf-neon-vfpv4", "hd51"):
@@ -153,55 +103,3 @@ def test_the_feed_is_copied_with_packages_and_indexes_only(tmp_path):
 
 def test_no_feed_means_nothing_to_copy(tmp_path):
     assert collect_feed(tmp_path / "nope", tmp_path / "staging" / "hd51") is None
-
-
-def _recording(calls: list, rc: int = 0):
-    def fake_run(cmd, **kw):
-        calls.append((cmd, kw))
-        return subprocess.CompletedProcess(cmd, rc, "", "rsync: boom")
-    return fake_run
-
-
-def test_packages_go_up_before_their_index(tmp_path, monkeypatch):
-    # A box must never read an index that names a package not yet uploaded.
-    calls: list = []
-    monkeypatch.setattr(feed_mod.subprocess, "run", _recording(calls))
-    source = collect_feed(_deploy_ipk(tmp_path), tmp_path / "staging" / "hd51")
-
-    upload_feed(make_config(tmp_path), "hd51", source)
-
-    first, second = (cmd for cmd, _ in calls)
-    assert first[0] == second[0] == "rsync"
-    assert "--exclude=Packages*" in first
-    assert "--exclude=Packages*" not in second
-    assert first[-1] == second[-1] == "feed-host:4.0/hd51/"
-    assert first[-2] == second[-2] == f"{source}/"
-
-
-def test_the_upload_is_bounded_and_world_readable(tmp_path, monkeypatch):
-    calls: list = []
-    monkeypatch.setattr(feed_mod.subprocess, "run", _recording(calls))
-    source = collect_feed(_deploy_ipk(tmp_path), tmp_path / "staging" / "hd51")
-    upload_feed(make_config(tmp_path), "hd51", source)
-    for cmd, kw in calls:
-        assert "--chmod=D755,F644" in cmd and "--mkpath" in cmd
-        assert any(a.startswith("--timeout=") for a in cmd)
-        assert kw.get("timeout")
-
-
-def test_a_failed_upload_is_reported(tmp_path, monkeypatch):
-    calls: list = []
-    monkeypatch.setattr(feed_mod.subprocess, "run", _recording(calls, rc=12))
-    source = collect_feed(_deploy_ipk(tmp_path), tmp_path / "staging" / "hd51")
-    with pytest.raises(RuntimeError, match="hd51"):
-        upload_feed(make_config(tmp_path), "hd51", source)
-    assert len(calls) == 1, "the index went up after its packages had failed"
-
-
-def test_a_hanging_upload_is_reported(tmp_path, monkeypatch):
-    def hang(cmd, **kw):
-        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
-    monkeypatch.setattr(feed_mod.subprocess, "run", hang)
-    source = collect_feed(_deploy_ipk(tmp_path), tmp_path / "staging" / "hd51")
-    with pytest.raises(RuntimeError, match="hd51"):
-        upload_feed(make_config(tmp_path), "hd51", source)

@@ -1,26 +1,18 @@
 """The opkg package feed of one version line."""
 from __future__ import annotations
 
-import hashlib
 import ipaddress
 import re
 import shutil
-import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
-from urllib.parse import quote, urlsplit
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
 from .config import Config
 
 #: What a box needs from the feed: the packages and their index.
 FEED_FILES = ("*.ipk", "Packages", "Packages.gz")
-#: rsync gives up after this long without any data moving.
-IO_TIMEOUT = 120
-#: And the whole upload of one machine after this long.
-UPLOAD_TIMEOUT = 3600
-VERIFY_TIMEOUT = 15
 #: A feed line or PR authority names a directory or a database; neither may
 #: start with a dot or contain a separator.
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -131,74 +123,3 @@ def collect_feed(deploy_ipk: Path, dest: Path) -> Path | None:
                 shutil.copy2(source, dest / arch.name / source.name)
                 copied = True
     return dest if copied else None
-
-
-def _rsync(source: Path, target: str, extra: list[str]) -> list[str]:
-    return ["rsync", "-a", "--chmod=D755,F644", "--mkpath",
-            f"--timeout={IO_TIMEOUT}", *extra, f"{source}/", target]
-
-
-def upload_feed(cfg: Config, machine: str, source: Path) -> None:
-    """Upload one machine's feed: packages first, then the indexes.
-
-    A box reading the index while the upload runs must never find a package
-    named there that is not on the server yet. Raises RuntimeError on any
-    failure; the caller decides whether that stops the release.
-    """
-    target = f"{cfg.feed_dest}{cfg.feed_line}/{machine}/"
-    for extra in (["--exclude=Packages*"], ["--delete-after"]):
-        try:
-            result = subprocess.run(_rsync(source, target, extra),
-                                    capture_output=True, text=True,
-                                    timeout=UPLOAD_TIMEOUT, check=False)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeError(f"Feed-Upload {machine} abgebrochen: {exc}") from exc
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"Feed-Upload {machine} fehlgeschlagen ({result.returncode}): "
-                f"{result.stderr.strip()[-300:]}")
-
-
-def verify_feed_online(cfg: Config, machine: str, source: Path) -> None:
-    """Check the public URL after upload, before publishing its image.
-
-    Every staged architecture needs an index and at least one package. The
-    served compressed index must equal the one just uploaded, while HEAD on a
-    package catches a web-server mapping that serves indexes but not IPKs.
-    """
-    arch_dirs = sorted(p for p in source.iterdir() if p.is_dir())
-    if not arch_dirs:
-        raise RuntimeError(f"Feed {machine}: keine Architekturverzeichnisse")
-    base = image_feed_url(cfg, machine)
-    for arch_dir in arch_dirs:
-        index = arch_dir / "Packages.gz"
-        packages = sorted(arch_dir.glob("*.ipk"))
-        if not index.is_file() or not packages:
-            raise RuntimeError(
-                f"Feed {machine}/{arch_dir.name}: Packages.gz oder IPKs fehlen")
-        index_url = f"{base}/{quote(arch_dir.name)}/Packages.gz"
-        try:
-            request = Request(index_url, headers={"Cache-Control": "no-cache"})
-            with urlopen(request, timeout=VERIFY_TIMEOUT) as response:
-                if response.geturl() != index_url:
-                    raise RuntimeError(
-                        f"Feed {machine}/{arch_dir.name}: HTTP-Weiterleitung im Index")
-                remote = response.read(index.stat().st_size + 1)
-            if hashlib.sha256(remote).digest() != hashlib.sha256(
-                    index.read_bytes()).digest():
-                raise RuntimeError(f"Feed {machine}/{arch_dir.name}: HTTP-Index weicht ab")
-
-            package = packages[0]
-            package_url = f"{base}/{quote(arch_dir.name)}/{quote(package.name)}"
-            with urlopen(Request(package_url, method="HEAD"),
-                         timeout=VERIFY_TIMEOUT) as response:
-                if response.geturl() != package_url:
-                    raise RuntimeError(
-                        f"Feed {machine}/{arch_dir.name}: HTTP-Weiterleitung beim IPK")
-                length = response.headers.get("Content-Length")
-            if length is None or int(length) != package.stat().st_size:
-                raise RuntimeError(
-                    f"Feed {machine}/{arch_dir.name}: HTTP-IPK-Groesse weicht ab")
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(
-                f"Feed {machine}/{arch_dir.name}: HTTP-Pruefung fehlgeschlagen: {exc}") from exc

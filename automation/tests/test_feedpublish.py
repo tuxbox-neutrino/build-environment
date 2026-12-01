@@ -1,0 +1,400 @@
+import json
+import os
+import shutil
+import subprocess
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from feedhelpers import make_feed
+from tuxbox_release import feedpublish
+from tuxbox_release.config import Config, Machine
+from tuxbox_release.feedindex import read_feed
+from tuxbox_release.feedpublish import (published_feed, published_highwater,
+                                        switch_pointer, upload_generation,
+                                        verify_generation_online,
+                                        verify_pointer_online)
+
+BUILD_ID = "20270102T030000Z"
+ARCHS = ("all", "cortexa15hf-neon-vfpv4", "hd51")
+
+
+def make_config(tmp_path: Path, **extra) -> Config:
+    return Config(
+        work_root=tmp_path / "work", tmp_root=tmp_path / "ssd",
+        archive_root=tmp_path / "archive", image="tuxbox-build:ci",
+        machines=(Machine("hd51", "mutant51"),),
+        repo="tuxbox-neutrino/build-environment", channel="release",
+        mail_to="ops@example.org", token="secret",
+        feed_base_url="https://feed.example.org/ipk/", feed_dest="feed-host:",
+        feed_line="4.0", pr_authority="a1", **extra)
+
+
+def _source(tmp_path: Path) -> Path:
+    source = make_feed(tmp_path / "staging" / "hd51", {
+        arch: [{"name": f"pkg-{arch}", "version": "1.0",
+                "files": {"usr/share/x": arch.encode()}},
+               {"name": f"lib-{arch}", "version": "2.0"}]
+        for arch in ARCHS})
+    (source / "highwater.json").write_text(
+        json.dumps({"pkg-all": {"version": "1.0"}}), encoding="utf-8")
+    return source
+
+
+# --- rsync ---------------------------------------------------------------
+
+def _recording(calls: list, rc: int = 0):
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw))
+        return subprocess.CompletedProcess(cmd, rc, "", "x" * 400 + "rsync: boom")
+    return fake_run
+
+
+def test_a_generation_goes_up_in_one_rsync(tmp_path, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(feedpublish.subprocess, "run", _recording(calls))
+    source = _source(tmp_path)
+
+    upload_generation(make_config(tmp_path), "hd51", BUILD_ID, source, "")
+
+    assert [cmd for cmd, _ in calls] == [[
+        "rsync", "-a", "--checksum", "--chmod=D755,F644", "--mkpath",
+        "--timeout=120", f"{source}/",
+        f"feed-host:4.0/.gen/hd51/{BUILD_ID}/"]]
+    assert calls[0][1]["timeout"] == 3600
+
+
+def test_unchanged_files_are_linked_to_the_previous_generation(tmp_path, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(feedpublish.subprocess, "run", _recording(calls))
+    source = _source(tmp_path)
+
+    upload_generation(make_config(tmp_path), "hd51", BUILD_ID, source,
+                      "20261201T030000Z")
+
+    assert [cmd for cmd, _ in calls] == [[
+        "rsync", "-a", "--checksum", "--chmod=D755,F644", "--mkpath",
+        "--timeout=120", "--link-dest=../20261201T030000Z/", f"{source}/",
+        f"feed-host:4.0/.gen/hd51/{BUILD_ID}/"]]
+
+
+def test_a_failed_upload_is_reported_with_the_end_of_stderr(tmp_path, monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(feedpublish.subprocess, "run", _recording(calls, rc=12))
+    with pytest.raises(RuntimeError, match="hd51") as error:
+        upload_generation(make_config(tmp_path), "hd51", BUILD_ID,
+                          _source(tmp_path), "")
+    assert str(error.value).endswith("rsync: boom")
+    assert "x" * 300 not in str(error.value)
+
+
+def test_a_hanging_upload_is_reported(tmp_path, monkeypatch):
+    def hang(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+    monkeypatch.setattr(feedpublish.subprocess, "run", hang)
+    with pytest.raises(RuntimeError, match="hd51"):
+        upload_generation(make_config(tmp_path), "hd51", BUILD_ID,
+                          _source(tmp_path), "")
+
+
+@pytest.mark.parametrize("build_id, previous", [
+    ("../x", ""), ("", ""), (BUILD_ID, "../../4.1"), (BUILD_ID, ".hidden")])
+def test_a_generation_name_must_be_a_plain_directory(tmp_path, monkeypatch,
+                                                      build_id, previous):
+    calls: list = []
+    monkeypatch.setattr(feedpublish.subprocess, "run", _recording(calls))
+    with pytest.raises(RuntimeError, match="hd51"):
+        upload_generation(make_config(tmp_path), "hd51", build_id,
+                          _source(tmp_path), previous)
+    assert calls == []
+
+
+def test_the_pointer_is_switched_by_sending_one_symbolic_link(tmp_path, monkeypatch):
+    seen: list = []
+
+    def fake_run(cmd, **kw):
+        link = Path(cmd[-2])
+        seen.append((cmd, link.name, link.is_symlink(),
+                     os.readlink(link) if link.is_symlink() else None, kw))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr(feedpublish.subprocess, "run", fake_run)
+
+    switch_pointer(make_config(tmp_path), "hd51", BUILD_ID)
+
+    (cmd, name, is_link, target, kw), = seen
+    assert cmd[:3] == ["rsync", "-l", "--timeout=120"]
+    assert cmd[-1] == "feed-host:4.0/"
+    assert (name, is_link, target) == ("hd51", True, f".gen/hd51/{BUILD_ID}")
+    assert kw.get("timeout")
+    assert not Path(cmd[-2]).parent.exists(), "temporary directory left behind"
+
+
+@pytest.mark.parametrize("failure", ["rc", "hang"])
+def test_a_failed_switch_is_reported_and_leaves_nothing_behind(tmp_path, monkeypatch,
+                                                               failure):
+    links: list = []
+
+    def fake_run(cmd, **kw):
+        links.append(Path(cmd[-2]))
+        if failure == "hang":
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+        return subprocess.CompletedProcess(cmd, 23, "", "rsync: denied")
+    monkeypatch.setattr(feedpublish.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="Feed hd51: Umschalten fehlgeschlagen"):
+        switch_pointer(make_config(tmp_path), "hd51", BUILD_ID)
+    assert not links[0].parent.exists(), "temporary directory left behind"
+
+
+# --- HTTP ----------------------------------------------------------------
+
+class FeedHandler(SimpleHTTPRequestHandler):
+    """Serves a directory; a test can make it redirect, fail or hang up."""
+    protocol_version = "HTTP/1.1"
+    redirect_suffix = ""
+    status_for: dict[str, int] = {}
+    drop_requests = 0
+    connections = 0
+
+    def log_message(self, *args):
+        pass
+
+    def setup(self):
+        type(self).connections += 1
+        super().setup()
+
+    def _special(self) -> bool:
+        cls = type(self)
+        if cls.drop_requests:
+            cls.drop_requests -= 1
+            self.close_connection = True
+            return True
+        if cls.redirect_suffix and self.path.endswith(cls.redirect_suffix):
+            self.send_response(302)
+            self.send_header("Location", self.path + "?redirected=1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        for suffix, status in cls.status_for.items():
+            if self.path.endswith(suffix):
+                self.send_error(status)
+                return True
+        return False
+
+    def do_GET(self):
+        if not self._special():
+            super().do_GET()
+
+    def do_HEAD(self):
+        if not self._special():
+            super().do_HEAD()
+
+
+@pytest.fixture
+def server(tmp_path):
+    www = tmp_path / "www"
+    www.mkdir()
+
+    class Handler(FeedHandler):
+        status_for = {}
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0),
+                                partial(Handler, directory=str(www)))
+    thread = threading.Thread(target=httpd.serve_forever,
+                              kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        cfg = Config(**{**make_config(tmp_path).__dict__,
+                        "feed_base_url":
+                        f"http://127.0.0.1:{httpd.server_port}/ipk/"})
+        yield cfg, www / "ipk" / "4.0", Handler
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def _serve_generation(line: Path, source: Path) -> Path:
+    served = line / ".gen" / "hd51" / BUILD_ID
+    shutil.copytree(source, served)
+    return served
+
+
+def _serve_pointer(line: Path, source: Path) -> Path:
+    served = _serve_generation(line, source)
+    (line / "hd51").symlink_to(Path(".gen") / "hd51" / BUILD_ID)
+    return served
+
+
+def test_a_complete_generation_verifies_over_one_connection(tmp_path, server):
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_generation(line, source)
+    verify_generation_online(cfg, "hd51", BUILD_ID, source)
+    assert handler.connections == 1
+
+
+def test_a_dropped_connection_is_reopened_once(tmp_path, server):
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_generation(line, source)
+    handler.drop_requests = 1
+    verify_generation_online(cfg, "hd51", BUILD_ID, source)
+    assert handler.connections == 2
+
+
+def test_a_connection_that_keeps_dropping_is_an_error(tmp_path, server):
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_generation(line, source)
+    handler.drop_requests = 2
+    with pytest.raises(RuntimeError, match="hd51/all/Packages.gz"):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+
+def test_a_missing_ipk_is_found(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_generation(line, source)
+    (served / "hd51" / "lib-hd51_2.0_hd51.ipk").unlink()
+    with pytest.raises(RuntimeError, match="hd51/hd51/lib-hd51_2.0_hd51.ipk"):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+
+def test_a_truncated_ipk_is_found(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_generation(line, source)
+    ipk = served / "all" / "pkg-all_1.0_all.ipk"
+    ipk.write_bytes(ipk.read_bytes()[:-1])
+    with pytest.raises(RuntimeError, match="hd51/all/pkg-all_1.0_all.ipk: .*Groesse"):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+
+def test_a_changed_index_is_found(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_generation(line, source)
+    (served / "cortexa15hf-neon-vfpv4" / "Packages.gz").write_bytes(b"stale")
+    with pytest.raises(RuntimeError,
+                       match="hd51/cortexa15hf-neon-vfpv4/Packages.gz: .*weicht ab"):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+
+def test_a_changed_highwater_table_is_found(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_generation(line, source)
+    (served / "highwater.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="hd51/highwater.json: .*weicht ab"):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+
+@pytest.mark.parametrize("suffix", ["/Packages.gz", ".ipk", "/highwater.json"])
+def test_a_redirect_is_never_followed(tmp_path, server, suffix):
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_generation(line, source)
+    handler.redirect_suffix = suffix
+    with pytest.raises(RuntimeError, match="Weiterleitung"):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+
+def test_a_generation_without_architectures_is_refused(tmp_path, server):
+    cfg, _, _ = server
+    empty = tmp_path / "staging" / "hd51"
+    empty.mkdir(parents=True)
+    (empty / "highwater.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="hd51"):
+        verify_generation_online(cfg, "hd51", BUILD_ID, empty)
+
+
+def test_the_pointer_serves_the_new_indexes(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_pointer(line, source)
+    verify_pointer_online(cfg, "hd51", source)
+    (served / "all" / "Packages.gz").write_bytes(b"old generation")
+    with pytest.raises(RuntimeError, match="hd51/all/Packages.gz"):
+        verify_pointer_online(cfg, "hd51", source)
+
+
+def test_the_published_feed_is_read_behind_the_pointer(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+    assert published_feed(cfg, "hd51", ARCHS) == read_feed(source)
+
+
+def test_a_line_without_this_machine_has_no_published_feed(tmp_path, server):
+    cfg, _, _ = server
+    assert published_feed(cfg, "hd51", ARCHS) is None
+
+
+def test_a_published_feed_missing_one_architecture_is_an_error(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_pointer(line, source)
+    shutil.rmtree(served / "hd51")
+    with pytest.raises(RuntimeError, match="hd51/hd51/Packages.gz"):
+        published_feed(cfg, "hd51", ARCHS)
+
+
+def test_a_server_error_is_not_an_empty_feed(tmp_path, server):
+    cfg, _, handler = server
+    handler.status_for = {"/Packages.gz": 500}
+    with pytest.raises(RuntimeError, match="500"):
+        published_feed(cfg, "hd51", ARCHS)
+
+
+def test_an_unreadable_published_index_is_an_error(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_pointer(line, source)
+    (served / "all" / "Packages.gz").write_bytes(b"not gzip")
+    with pytest.raises(RuntimeError, match="hd51/all/Packages.gz"):
+        published_feed(cfg, "hd51", ARCHS)
+
+
+def test_the_published_highwater_table_is_read(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+    assert published_highwater(cfg, "hd51") == {"pkg-all": {"version": "1.0"}}
+
+
+def test_no_published_highwater_table_is_none(tmp_path, server):
+    cfg, _, _ = server
+    assert published_highwater(cfg, "hd51") is None
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[]", b'{"a": 1}'])
+def test_a_malformed_published_highwater_table_is_an_error(tmp_path, server, body):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_pointer(line, source)
+    (served / "highwater.json").write_bytes(body)
+    with pytest.raises(RuntimeError, match="hd51/highwater.json"):
+        published_highwater(cfg, "hd51")
+
+
+def test_a_server_error_is_not_a_missing_highwater_table(tmp_path, server):
+    cfg, _, handler = server
+    handler.status_for = {"/highwater.json": 503}
+    with pytest.raises(RuntimeError, match="503"):
+        published_highwater(cfg, "hd51")
+
+
+def test_requests_ask_past_caches(tmp_path, server):
+    cfg, line, handler = server
+    seen: list = []
+    original = handler.do_GET
+
+    def recording(self):
+        seen.append(self.headers.get("Cache-Control"))
+        original(self)
+    handler.do_GET = recording
+    assert published_highwater(cfg, "hd51") is None
+    assert seen == ["no-cache"]

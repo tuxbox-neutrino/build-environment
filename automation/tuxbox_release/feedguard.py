@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from .feedindex import Package, compare_versions, flatten, ipk_members, ipk_read
+from .feedindex import (Package, compare_versions, epoch_in_range, flatten,
+                        ipk_links, ipk_members, ipk_read)
 
 #: Finding kinds the operator may approve for one run.
 APPROVABLE = frozenset({"vanished", "kernel-bound-changed", "too-many-changes",
@@ -25,8 +26,10 @@ META_PACKAGE = "tuxbox-image-content"
 REMOVAL_LIST = "usr/share/tuxbox/removed-packages"
 
 _KERNEL_IMAGE = "kernel-image"
-_MODULES = "lib/modules/"
+#: Where kernel modules live, with and without a merged /usr.
+_MODULES = ("lib/modules/", "usr/lib/modules/")
 _KERNEL_DEPENDENCY = re.compile(r"kernel-\d")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _CHUNK = 1 << 20
 
 
@@ -94,10 +97,12 @@ def _staged_file(feed_dir: Path, arch: str, package: Package) -> Path:
 
 
 def kernel_image_digest(feed_dir: Path, feed) -> str:
-    """SHA-256 over the regular files of every kernel-image* package.
+    """SHA-256 over the files and links of every kernel-image* package.
 
-    Hashes member names and contents, not versions, so a rebuilt package
-    with the same kernel keeps the digest. "" when no such package exists.
+    Hashes member names with the contents of regular files and the
+    targets of links ("<member> -> <target>"), not versions, so a rebuilt
+    package with the same kernel keeps the digest. "" when no such
+    package exists.
     """
     lines = []
     found = False
@@ -106,7 +111,11 @@ def kernel_image_digest(feed_dir: Path, feed) -> str:
             continue
         found = True
         path = feed_dir / arch / package.filename
+        links = ipk_links(path)
         for member in ipk_members(path):
+            if member in links:
+                lines.append(f"{member} -> {links[member]}\n")
+                continue
             content = ipk_read(path, member)
             if content is not None:
                 lines.append(f"{member} {hashlib.sha256(content).hexdigest()}\n")
@@ -133,11 +142,19 @@ def removal_list(feed_dir: Path, feed) -> frozenset[str]:
     return frozenset(name for name in names if name)
 
 
+def _valid_entry(entry) -> bool:
+    """A table entry: a version opkg can compare, a SHA-256, a real mark."""
+    return (isinstance(entry, dict) and
+            isinstance(entry.get("version"), str) and
+            bool(entry["version"]) and epoch_in_range(entry["version"]) and
+            isinstance(entry.get("sha256"), str) and
+            bool(_SHA256.fullmatch(entry["sha256"])) and
+            isinstance(entry.get("gone", False), bool))
+
+
 def _checked_table(highwater: dict[str, dict]) -> dict[str, dict]:
     for name, entry in highwater.items():
-        if not (isinstance(entry, dict) and
-                isinstance(entry.get("version"), str) and
-                isinstance(entry.get("sha256"), str)):
+        if not _valid_entry(entry):
             raise RuntimeError(
                 f"Hochwassertabelle: {name} hat keinen gueltigen Eintrag")
     return highwater
@@ -147,13 +164,30 @@ def _kernel_bound(name: str, package: Package, members: list[str]) -> str:
     """Why a package is bound to the running kernel, "" when it is not."""
     if name == "kernel" or name.startswith("kernel-"):
         return "Name"
-    for dependency in package.depends:
-        if _KERNEL_DEPENDENCY.match(dependency):
-            return f"Depends {dependency}"
+    for field, dependencies in (("Depends", package.depends),
+                                ("Pre-Depends", package.pre_depends)):
+        for dependency in dependencies:
+            if _KERNEL_DEPENDENCY.match(dependency):
+                return f"{field} {dependency}"
     for member in members:
         if member.startswith(_MODULES):
             return member
     return ""
+
+
+def _unindexed(feed_dir: Path, feed) -> None:
+    """Refuse an ipk in an architecture directory that no index names.
+
+    The whole tree is uploaded, so a file outside the index would reach
+    the server unchecked.
+    """
+    for arch_dir in sorted(p for p in feed_dir.iterdir() if p.is_dir()):
+        named = {package.filename
+                 for package in feed.get(arch_dir.name, {}).values()}
+        for path in sorted(arch_dir.glob("*.ipk")):
+            if path.name not in named:
+                raise RuntimeError(
+                    f"Feed {arch_dir.name}/{path.name}: steht nicht im Index")
 
 
 def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
@@ -161,17 +195,29 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
              change_limit: int) -> GuardResult:
     """Compare a staged feed with the high-water table and the released files.
 
-    Raises RuntimeError when a file does not match its index entry or an
-    archive cannot be read; everything else is reported as a Finding.
+    Raises RuntimeError when a file does not match its index entry in
+    size or SHA-256, an ipk is not in the index or an archive cannot be
+    read; everything else is reported as a Finding.
     """
     table = _checked_table(highwater)
     first_release = not table
     located = _located(feed)
     findings: list[Finding] = []
     changes: list[Change] = []
+    digests: dict[Path, str] = {}
+
+    def digest(path: Path) -> str:
+        if path not in digests:
+            digests[path] = _sha256(path)
+        return digests[path]
 
     for name, (arch, package) in sorted(located.items()):
         path = _staged_file(feed_dir, arch, package)
+        # Every file, changed or not: an unchanged entry still decides
+        # what boxes download, and the meta package's removal list is
+        # read from the file.
+        if digest(path) != package.sha256:
+            raise _mismatch(arch, package)
         entry = table.get(name)
         old = entry["version"] if entry else ""
         if entry:
@@ -186,11 +232,9 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
                                             package.version))
                 continue
         changes.append(Change(name, old, package.version))
-        if _sha256(path) != package.sha256:
-            raise _mismatch(arch, package)
         if released_dir is not None:
             released = released_dir / arch / package.filename
-            if released.is_file() and _sha256(released) != package.sha256:
+            if released.is_file() and digest(released) != package.sha256:
                 findings.append(Finding("same-file-changed", name, old,
                                         package.version,
                                         detail=package.filename))
@@ -199,6 +243,7 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
             if reason:
                 findings.append(Finding("kernel-bound-changed", name, old,
                                         package.version, detail=reason))
+    _unindexed(feed_dir, feed)
 
     listed = removal_list(feed_dir, feed)
     removed = set()

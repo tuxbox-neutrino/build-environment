@@ -1,10 +1,11 @@
 import dataclasses
+import gzip
 import hashlib
 import shutil
 from pathlib import Path
 
 import pytest
-from feedhelpers import make_feed
+from feedhelpers import make_feed, make_ipk, write_indexes
 
 from tuxbox_release.feedguard import (APPROVABLE, META_PACKAGE, REMOVAL_LIST,
                                       Change, Finding, evaluate, fingerprint,
@@ -15,6 +16,7 @@ from tuxbox_release.feedindex import read_feed
 ARCH = "cortexa15hf-neon-vfpv4"
 MACHINE = "hd51"
 ZIMAGE = "kernel-image-zimage-4.10.12"
+SHA_A, SHA_B, SHA_C = "a" * 64, "b" * 64, "c" * 64
 
 
 def _table(feed_dir: Path) -> dict[str, dict]:
@@ -177,6 +179,12 @@ def test_a_package_moving_to_the_machine_architecture_is_a_change(tmp_path):
      "Depends kernel-4.10.12"),
     ({"name": "kernel-module-dvb-core", "version": "2.0-r0"}, "Name"),
     ({"name": "kernel", "version": "2.0-r0"}, "Name"),
+    ({"name": "gfutures-tntfs-3798mv200", "version": "2.0-r0",
+      "pre_depends": "kernel-4.10.12"},
+     "Pre-Depends kernel-4.10.12"),
+    ({"name": "airdigital-dvb-modules-h7", "version": "2.0-r0",
+      "files": {"usr/lib/modules/4.10.12/extra/x.ko": b"ko"}},
+     "usr/lib/modules/4.10.12/extra/x.ko"),
 ])
 def test_a_changed_kernel_bound_package_is_found(tmp_path, entry, detail):
     old = make_feed(tmp_path / "old", {MACHINE: [
@@ -195,8 +203,21 @@ def test_a_dependency_must_name_a_kernel_version_to_bind(tmp_path, depends):
         {"name": "tool", "version": "1.0-r0"}]})
     new = make_feed(tmp_path / "new", {MACHINE: [
         {"name": "tool", "version": "2.0-r0", "depends": depends,
-         "files": {"usr/lib/modules/readme": b"not a module"}}]})
+         "pre_depends": depends,
+         "files": {"usr/lib/modules-load.d/tool.conf": b"not a module",
+                   "usr/share/modules/readme": b"not a module"}}]})
     assert _evaluate(new, _table(old)).findings == ()
+
+
+@pytest.mark.parametrize("member", ["./lib/modules/4.10.12/x.ko",
+                                    "usr/lib/../lib/modules/4.10.12/x.ko"])
+def test_a_module_path_counts_however_it_is_spelled(tmp_path, member):
+    old = make_feed(tmp_path / "old", {MACHINE: [
+        {"name": "tool", "version": "1.0-r0"}]})
+    new = make_feed(tmp_path / "new", {MACHINE: [
+        {"name": "tool", "version": "2.0-r0", "files": {member: b"ko"}}]})
+    assert [f.kind for f in _evaluate(new, _table(old)).findings] == [
+        "kernel-bound-changed"]
 
 
 KERNEL_OLD = {MACHINE: [
@@ -246,6 +267,133 @@ def test_the_kernel_digest_follows_content_not_version(tmp_path):
 def test_a_feed_without_a_kernel_image_has_no_digest(tmp_path):
     feed = make_feed(tmp_path / "feed", BASE)
     assert kernel_image_digest(feed, read_feed(feed)) == ""
+
+
+def _kernel_with_link(root: Path, target: str) -> Path:
+    return make_feed(root, {MACHINE: [
+        {"name": ZIMAGE, "version": "4.10.12-3r0",
+         "files": {"boot/zImage-4.10.12": b"zimage one"},
+         "links": {"boot/zImage": target}}]})
+
+
+def test_a_changed_link_target_changes_the_kernel_digest(tmp_path):
+    first = _kernel_with_link(tmp_path / "first", "zImage-4.10.12")
+    same = _kernel_with_link(tmp_path / "same", "zImage-4.10.12")
+    moved = _kernel_with_link(tmp_path / "moved", "zImage-other")
+    digest = kernel_image_digest(first, read_feed(first))
+    assert kernel_image_digest(same, read_feed(same)) == digest
+    assert kernel_image_digest(moved, read_feed(moved)) != digest
+    lines = (f"boot/zImage -> zImage-4.10.12\n"
+             f"boot/zImage-4.10.12 "
+             f"{hashlib.sha256(b'zimage one').hexdigest()}\n")
+    assert digest == hashlib.sha256(lines.encode()).hexdigest()
+
+
+def test_a_baseline_with_no_kernel_image_left_is_a_kernel_change(tmp_path):
+    old = make_feed(tmp_path / "old", {**KERNEL_OLD, **BASE})
+    baseline = kernel_image_digest(old, read_feed(old))
+    new = make_feed(tmp_path / "new", BASE)
+    result = _evaluate(new, _table(old), kernel_baseline=baseline)
+    assert result.kernel_digest == ""
+    assert Finding("kernel-image-changed", "kernel-image", baseline[:12],
+                   "") in result.findings
+    assert not is_approvable(result.findings)
+
+
+def test_a_version_below_a_gone_entry_is_still_backwards(tmp_path):
+    old = make_feed(tmp_path / "old", BASE)
+    table = _table(old)
+    table["libc6"]["gone"] = True
+    new = make_feed(tmp_path / "new", {ARCH: [
+        {"name": "libc6", "version": "2.30-r0"},
+        {"name": "neutrino", "version": "1:2026.11.1036-r35",
+         "files": {"usr/bin/neutrino": b"old"}}]})
+    result = _evaluate(new, table)
+    assert result.findings == (Finding("backwards", "libc6", "2.35-r0",
+                                       "2.30-r0"),)
+
+
+# --- every file of the staged feed is checked ----------------------------------
+
+def _rewrite_index(arch_dir: Path, old: str, new: str) -> None:
+    """Replace text in both indexes of arch_dir, keeping them in step."""
+    text = (arch_dir / "Packages").read_text().replace(old, new)
+    (arch_dir / "Packages").write_text(text)
+    (arch_dir / "Packages.gz").write_bytes(gzip.compress(text.encode(),
+                                                         mtime=0))
+
+
+def test_an_unchanged_package_whose_bytes_changed_is_refused(tmp_path):
+    old = make_feed(tmp_path / "old", BASE)
+    new = make_feed(tmp_path / "new", BASE)
+    ipk = new / ARCH / "libc6_2.35-r0_cortexa15hf-neon-vfpv4.ipk"
+    blob = bytearray(ipk.read_bytes())
+    blob[-1] ^= 0xFF  # same length, other bytes, index untouched
+    ipk.write_bytes(bytes(blob))
+    with pytest.raises(RuntimeError, match=(
+            "^Feed cortexa15hf-neon-vfpv4/libc6_2.35-r0_cortexa15hf-neon-"
+            "vfpv4.ipk: Datei passt nicht zum Index$")):
+        _evaluate(new, _table(old))
+
+
+def test_an_ipk_the_index_does_not_name_is_refused(tmp_path):
+    old = make_feed(tmp_path / "old", BASE)
+    new = make_feed(tmp_path / "new", BASE)
+    make_ipk(new / ARCH, "stray", "1.0", ARCH)
+    with pytest.raises(RuntimeError, match=(
+            "^Feed cortexa15hf-neon-vfpv4/stray_1.0_cortexa15hf-neon-vfpv4"
+            ".ipk: steht nicht im Index$")):
+        _evaluate(new, _table(old))
+
+
+def test_an_ipk_in_an_architecture_without_index_entries_is_refused(tmp_path):
+    new = make_feed(tmp_path / "new", BASE)
+    (new / MACHINE).mkdir()
+    write_indexes(new / MACHINE)  # an empty index
+    make_ipk(new / MACHINE, "stray", "1.0", MACHINE)
+    with pytest.raises(RuntimeError, match="hd51/stray_1.0_hd51.ipk: steht "
+                                           "nicht im Index"):
+        _evaluate(new, {})
+
+
+def test_a_meta_package_with_a_new_removal_list_at_its_version_is_refused(
+        tmp_path):
+    # Same version, same length, the index still names the old checksum:
+    # without a byte check the new list would let libc6 go unasked.
+    meta = {"name": META_PACKAGE, "version": "1.0-r0", "compression": "gz"}
+    old = make_feed(tmp_path / "old", {
+        ARCH: BASE[ARCH],
+        MACHINE: [{**meta, "files": {REMOVAL_LIST: b"libc5\n"}}]})
+    new = make_feed(tmp_path / "new", {
+        ARCH: BASE[ARCH][1:],
+        MACHINE: [{**meta, "files": {REMOVAL_LIST: b"libc6\n"}}]})
+    old_meta = read_feed(old)[MACHINE][META_PACKAGE]
+    new_meta = read_feed(new)[MACHINE][META_PACKAGE]
+    assert new_meta.size == old_meta.size != 0
+    assert new_meta.sha256 != old_meta.sha256
+    _rewrite_index(new / MACHINE, new_meta.sha256, old_meta.sha256)
+    with pytest.raises(RuntimeError, match=(
+            f"^Feed {MACHINE}/{new_meta.filename}: Datei passt nicht zum "
+            f"Index$")):
+        _evaluate(new, _table(old))
+
+
+def test_each_staged_file_is_hashed_once(tmp_path, monkeypatch):
+    from tuxbox_release import feedguard
+    old = make_feed(tmp_path / "old", BASE)
+    new = make_feed(tmp_path / "new", {ARCH: BASE[ARCH] + [
+        {"name": "plugin-x", "version": "1.0-r0"}]})
+    hashed = []
+    real = feedguard._sha256
+
+    def counting(path):
+        hashed.append(path)
+        return real(path)
+    monkeypatch.setattr(feedguard, "_sha256", counting)
+    _evaluate(new, _table(old), released_dir=old)
+    staged = [path for path in hashed if path.is_relative_to(new)]
+    assert sorted(staged) == sorted(set(staged))
+    assert len(staged) == 3
 
 
 def test_the_first_release_skips_the_kernel_and_limit_rules(tmp_path):
@@ -335,14 +483,30 @@ def test_a_module_package_packed_with_zstd_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize("entry", [
-    {"version": "1.0"}, {"sha256": "x"}, "not a mapping",
-    {"version": 1, "sha256": "x"}])
+    {"version": "1.0"}, {"sha256": SHA_A}, "not a mapping",
+    {"version": 1, "sha256": SHA_A},
+    {"version": "", "sha256": SHA_A},
+    {"version": "2147483648:1.0", "sha256": SHA_A},
+    {"version": "9" * 5000 + ":1.0", "sha256": SHA_A},
+    {"version": "1.0", "sha256": "x"},
+    {"version": "1.0", "sha256": SHA_A.upper()},
+    {"version": "1.0", "sha256": SHA_A[:-1]},
+    {"version": "1.0", "sha256": SHA_A, "gone": "false"},
+    {"version": "1.0", "sha256": SHA_A, "gone": 1},
+    {"version": "1.0", "sha256": SHA_A, "gone": None}])
 def test_a_malformed_table_entry_is_refused(tmp_path, entry):
     new = make_feed(tmp_path / "new", BASE)
-    with pytest.raises(RuntimeError, match="Hochwassertabelle: libc6"):
+    message = "^Hochwassertabelle: libc6 hat keinen gueltigen Eintrag$"
+    with pytest.raises(RuntimeError, match=message):
         _evaluate(new, {"libc6": entry})
-    with pytest.raises(RuntimeError, match="Hochwassertabelle: libc6"):
+    with pytest.raises(RuntimeError, match=message):
         merge_highwater({"libc6": entry}, read_feed(new))
+
+
+@pytest.mark.parametrize("gone", [True, False])
+def test_a_real_boolean_gone_mark_is_accepted(tmp_path, gone):
+    table = {"libc6": {"version": "2.35-r0", "sha256": SHA_A, "gone": gone}}
+    assert merge_highwater(table, {})["libc6"]["version"] == "2.35-r0"
 
 
 def test_the_removal_list_is_read_from_the_meta_package(tmp_path):
@@ -384,13 +548,13 @@ def test_merging_never_lowers_a_version(tmp_path):
         ARCH: [{"name": "libc6", "version": "2.30-r0"},
                {"name": "neutrino", "version": "1:2026.12.5-r35.0"}],
         MACHINE: [{"name": "new-pkg", "version": "1.0-r0"}]})
-    table = {"libc6": {"version": "2.35-r0", "sha256": "s",
+    table = {"libc6": {"version": "2.35-r0", "sha256": SHA_A,
                        "filename": "libc6_2.35-r0_x.ipk",
                        "architecture": ARCH},
-             "neutrino": {"version": "1:2026.11.1036-r35", "sha256": "t",
+             "neutrino": {"version": "1:2026.11.1036-r35", "sha256": SHA_B,
                           "filename": "n.ipk", "architecture": ARCH},
-             "old-pkg": {"version": "1", "sha256": "u", "filename": "o.ipk",
-                         "architecture": ARCH}}
+             "old-pkg": {"version": "1", "sha256": SHA_C,
+                         "filename": "o.ipk", "architecture": ARCH}}
     before = {name: dict(entry) for name, entry in table.items()}
     merged = merge_highwater(table, feed)
     assert table == before
@@ -409,14 +573,14 @@ def test_merging_sets_and_clears_gone(tmp_path):
     feed = _feed(tmp_path / "feed", {ARCH: [
         {"name": "back", "version": "1.0-r0"},
         {"name": "same", "version": "1.0-r0"}]})
-    table = {"back": {"version": "2.0-r0", "sha256": "s", "filename": "b",
+    table = {"back": {"version": "2.0-r0", "sha256": SHA_A, "filename": "b",
                       "architecture": ARCH, "gone": True},
-             "same": {"version": "1.0-r0", "sha256": "x", "filename": "s",
+             "same": {"version": "1.0-r0", "sha256": SHA_B, "filename": "s",
                       "architecture": ARCH, "gone": True},
-             "left": {"version": "1", "sha256": "t", "filename": "l",
+             "left": {"version": "1", "sha256": SHA_C, "filename": "l",
                       "architecture": ARCH}}
     merged = merge_highwater(table, feed, gone=frozenset({"left"}))
-    assert merged["back"] == {"version": "2.0-r0", "sha256": "s",
+    assert merged["back"] == {"version": "2.0-r0", "sha256": SHA_A,
                               "filename": "b", "architecture": ARCH}
     assert merged["same"]["sha256"] == feed[ARCH]["same"].sha256
     assert "gone" not in merged["same"]

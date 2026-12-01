@@ -7,6 +7,7 @@ from __future__ import annotations
 import gzip
 import io
 import lzma
+import posixpath
 import re
 import tarfile
 import zlib
@@ -309,7 +310,13 @@ def _data_archive(path: Path) -> tuple[str, bytes]:
 
 
 def _normalise(name: str) -> str:
-    return name[2:] if name.startswith("./") else name
+    """A member name as extraction resolves it; "" for the archive root.
+
+    "./", repeated slashes, "." and ".." components and a leading "/" all
+    land on the same path when the archive is unpacked on a box.
+    """
+    path = posixpath.normpath(name).lstrip("/")
+    return "" if path == "." else path
 
 
 def _open_data(path: Path) -> tarfile.TarFile:
@@ -321,26 +328,61 @@ def _open_data(path: Path) -> tarfile.TarFile:
             from None
 
 
+def _members(path: Path, tar: tarfile.TarFile
+             ) -> list[tuple[str, tarfile.TarInfo]]:
+    """Every member but the root by normalised name; refuses a name twice.
+
+    A name given twice leaves it open which content a box ends up with,
+    and a check could read the other one.
+    """
+    try:
+        entries = tar.getmembers()
+    except _TAR_ERRORS as error:
+        raise RuntimeError(f"{path.name}: Datenarchiv unlesbar ({error})") \
+            from None
+    members: list[tuple[str, tarfile.TarInfo]] = []
+    seen: set[str] = set()
+    for entry in entries:
+        name = _normalise(entry.name)
+        if not name:
+            continue
+        if name in seen:
+            raise RuntimeError(f"{path.name}: Mitglied {name} ist doppelt")
+        seen.add(name)
+        members.append((name, entry))
+    return members
+
+
 def ipk_members(path: Path) -> list[str]:
-    """Names of the files in the data archive, without leading "./"."""
+    """Normalised names of everything but directories in the data archive."""
     with _open_data(path) as tar:
-        try:
-            return [_normalise(m.name) for m in tar
-                    if not m.isdir() and _normalise(m.name) not in ("", ".")]
-        except _TAR_ERRORS as error:
-            raise RuntimeError(
-                f"{path.name}: Datenarchiv unlesbar ({error})") from None
+        return [name for name, entry in _members(path, tar)
+                if not entry.isdir()]
+
+
+def ipk_links(path: Path) -> dict[str, str]:
+    """Links of the data archive by member name, with what they point at.
+
+    A symbolic link keeps its target as written; a hard link names the
+    member it shares its content with.
+    """
+    with _open_data(path) as tar:
+        return {name: (entry.linkname if entry.issym()
+                       else _normalise(entry.linkname))
+                for name, entry in _members(path, tar)
+                if entry.issym() or entry.islnk()}
 
 
 def ipk_read(path: Path, member: str) -> bytes | None:
-    """Content of one file of the data archive, None when it is absent."""
+    """Content of one regular file of the data archive, None when absent."""
     wanted = _normalise(member)
     with _open_data(path) as tar:
-        try:
-            for entry in tar:
-                if _normalise(entry.name) == wanted and entry.isfile():
+        for name, entry in _members(path, tar):
+            if name == wanted and entry.isfile():
+                try:
                     return tar.extractfile(entry).read()
-        except _TAR_ERRORS as error:
-            raise RuntimeError(
-                f"{path.name}: Datenarchiv unlesbar ({error})") from None
+                except _TAR_ERRORS as error:
+                    raise RuntimeError(
+                        f"{path.name}: Datenarchiv unlesbar ({error})") \
+                        from None
     return None

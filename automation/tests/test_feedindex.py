@@ -6,8 +6,9 @@ import pytest
 from feedhelpers import make_feed, make_ipk, write_indexes
 
 from tuxbox_release.feedindex import (Package, compare_versions,
-                                      epoch_in_range, flatten, ipk_members,
-                                      ipk_read, parse_index, read_feed)
+                                      epoch_in_range, flatten, ipk_links,
+                                      ipk_members, ipk_read, parse_index,
+                                      read_feed)
 
 SHA = "ab" * 32
 
@@ -251,6 +252,59 @@ def test_members_and_content_of_an_ipk(tmp_path, compression):
                                         "usr/share/x"]
     assert ipk_read(ipk, "usr/share/x") == b"payload\n"
     assert ipk_read(ipk, "usr/share/missing") is None
+
+
+def test_links_of_an_ipk_name_their_targets(tmp_path):
+    ipk = make_ipk(tmp_path, "pkg", "1.0-r0", "all",
+                   files={"boot/zImage-4.10.12": b"kernel"},
+                   links={"boot/zImage": "zImage-4.10.12",
+                          "usr/bin/x": "/bin/busybox"})
+    assert ipk_links(ipk) == {"boot/zImage": "zImage-4.10.12",
+                              "usr/bin/x": "/bin/busybox"}
+    assert sorted(ipk_members(ipk)) == ["boot/zImage", "boot/zImage-4.10.12",
+                                        "usr/bin/x"]
+    assert ipk_read(ipk, "boot/zImage") is None
+
+
+def test_a_hard_link_names_the_member_it_shares(tmp_path):
+    import io
+    import lzma
+    import tarfile
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tar:
+        info = tarfile.TarInfo("./boot/zImage-4.10.12")
+        info.size = 6
+        tar.addfile(info, io.BytesIO(b"kernel"))
+        link = tarfile.TarInfo("./boot/zImage")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "./boot/zImage-4.10.12"
+        tar.addfile(link)
+    ipk = make_ipk(tmp_path, "pkg", "1.0-r0", "all")
+    _replace_data(ipk, lzma.compress(raw.getvalue()))
+    assert ipk_links(ipk) == {"boot/zImage": "boot/zImage-4.10.12"}
+
+
+def _replace_data(ipk: Path, data: bytes) -> None:
+    """Put data in place of the data.tar.xz member of ipk."""
+    blob = ipk.read_bytes()
+    start = blob.index(b"data.tar.xz/")
+    header = (f"{'data.tar.xz/':<16}{0:<12}{0:<6}{0:<6}{'100644':<8}"
+              f"{len(data):<10}").encode() + b"`\n"
+    ipk.write_bytes(blob[:start] + header + data +
+                    (b"\n" if len(data) % 2 else b""))
+
+
+@pytest.mark.parametrize("files", [
+    [("usr/bin/x", b"one"), ("usr/bin/x", b"two")],
+    [("lib/modules/x.ko", b"a"), ("./lib/modules/x.ko", b"b")],
+])
+def test_an_ipk_with_a_member_twice_is_refused(tmp_path, files):
+    ipk = make_ipk(tmp_path, "pkg", "1.0-r0", "all", files=files)
+    name = files[0][0]
+    for read in (ipk_members, ipk_links, lambda path: ipk_read(path, name)):
+        with pytest.raises(RuntimeError,
+                           match=f"^{ipk.name}: Mitglied {name} ist doppelt$"):
+            read(ipk)
 
 
 def test_an_ipk_without_files_has_no_members(tmp_path):

@@ -23,18 +23,31 @@ def _ar_member(name: str, data: bytes) -> bytes:
     return header + data + (b"\n" if len(data) % 2 else b"")
 
 
-def _tar(entries: dict[str, bytes], compression: str) -> bytes:
+#: Files of a data archive; a list may name a path twice.
+Entries = dict[str, bytes] | list[tuple[str, bytes]]
+
+
+def _tar(entries: Entries, compression: str,
+         links: dict[str, str] | None = None) -> bytes:
+    """A tar of entries (a list may name a path twice) and symbolic links."""
     raw = io.BytesIO()
+    pairs = entries.items() if isinstance(entries, dict) else entries
     with tarfile.open(fileobj=raw, mode="w") as tar:
         root = tarfile.TarInfo("./")
         root.type = tarfile.DIRTYPE
         root.mode = 0o755
         tar.addfile(root)
-        for path, content in entries.items():
+        for path, content in pairs:
             info = tarfile.TarInfo("./" + path)
             info.size = len(content)
             info.mode = 0o644
             tar.addfile(info, io.BytesIO(content))
+        for path, target in (links or {}).items():
+            info = tarfile.TarInfo("./" + path)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            info.mode = 0o777
+            tar.addfile(info)
     payload = raw.getvalue()
     if compression == "gz":
         return gzip.compress(payload, mtime=0)
@@ -46,19 +59,22 @@ def _tar(entries: dict[str, bytes], compression: str) -> bytes:
 
 
 def make_ipk(directory: Path, name: str, version: str, arch: str,
-             files: dict[str, bytes] | None = None, depends: str = "",
-             compression: str = "xz") -> Path:
+             files: Entries | None = None, depends: str = "",
+             compression: str = "xz", pre_depends: str = "",
+             links: dict[str, str] | None = None) -> Path:
     """Write <name>_<version without epoch>_<arch>.ipk and return its path."""
     directory.mkdir(parents=True, exist_ok=True)
     control = f"Package: {name}\nVersion: {version}\nArchitecture: {arch}\n"
     if depends:
         control += f"Depends: {depends}\n"
+    if pre_depends:
+        control += f"Pre-Depends: {pre_depends}\n"
     control_tar = _tar({"control": control.encode()}, "gz")
     if compression == "zst":
         data_member, data = "data.tar.zst", b"not a real zstd stream"
     else:
         data_member = f"data.tar.{compression}"
-        data = _tar(files or {}, compression)
+        data = _tar(files or {}, compression, links)
     file_version = version.split(":", 1)[1] if ":" in version else version
     path = directory / f"{name}_{file_version}_{arch}.ipk"
     path.write_bytes(_AR_MAGIC + _ar_member("debian-binary", b"2.0\n") +
@@ -89,8 +105,9 @@ def write_indexes(arch_dir: Path) -> None:
         control = _control_of(ipk)
         fields = [("Package", control["Package"]),
                   ("Version", control["Version"])]
-        if "Depends" in control:
-            fields.append(("Depends", control["Depends"]))
+        for key in ("Depends", "Pre-Depends"):
+            if key in control:
+                fields.append((key, control[key]))
         fields += [
             ("Architecture", control["Architecture"]),
             ("SHA256sum", hashlib.sha256(ipk.read_bytes()).hexdigest()),
@@ -113,6 +130,8 @@ def make_feed(root: Path, packages: dict[str, list[dict]]) -> Path:
         for entry in entries:
             make_ipk(arch_dir, entry["name"], entry["version"], arch,
                      files=entry.get("files"), depends=entry.get("depends", ""),
-                     compression=entry.get("compression", "xz"))
+                     compression=entry.get("compression", "xz"),
+                     pre_depends=entry.get("pre_depends", ""),
+                     links=entry.get("links"))
         write_indexes(arch_dir)
     return root

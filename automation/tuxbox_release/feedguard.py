@@ -1,0 +1,258 @@
+"""Guard a new feed against changes that would strand boxes on opkg upgrade.
+
+opkg installs a package only when its version is higher than the installed
+one and trusts a file name to stand for one content. Before a new feed
+replaces the published one it is compared with the high-water table (every
+version ever published for the machine) and with the files of the last
+released state. Pure apart from reading files under the two directories.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+from .feedindex import Package, compare_versions, flatten, ipk_members, ipk_read
+
+#: Finding kinds the operator may approve for one run.
+APPROVABLE = frozenset({"vanished", "kernel-bound-changed", "too-many-changes"})
+#: Package that carries the list of packages dropped on purpose.
+META_PACKAGE = "tuxbox-image-content"
+#: Member of META_PACKAGE with one package name per line.
+REMOVAL_LIST = "usr/share/tuxbox/removed-packages"
+
+_KERNEL_IMAGE = "kernel-image"
+_MODULES = "lib/modules/"
+_KERNEL_DEPENDENCY = re.compile(r"kernel-\d")
+_CHUNK = 1 << 20
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One reason not to publish a feed.
+
+    kind is one of backwards, same-version-changed, same-file-changed,
+    vanished, kernel-bound-changed, kernel-image-changed, too-many-changes.
+    """
+    kind: str
+    package: str
+    old: str = ""
+    new: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class Change:
+    package: str
+    old: str  # "" for a package the table does not know
+    new: str
+
+
+@dataclass(frozen=True)
+class GuardResult:
+    findings: tuple[Finding, ...]
+    changes: tuple[Change, ...]
+    kernel_digest: str  # "" when the feed has no kernel-image package
+    removed: frozenset[str]  # left the feed and are on the removal list
+
+
+def _located(feed: dict[str, dict[str, Package]]
+             ) -> dict[str, tuple[str, Package]]:
+    """Packages by name with the architecture directory that holds them."""
+    flatten(feed)  # refuses a name in two architectures
+    return {name: (arch, package)
+            for arch, packages in feed.items()
+            for name, package in packages.items()}
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _mismatch(arch: str, package: Package) -> RuntimeError:
+    return RuntimeError(
+        f"Feed {arch}/{package.filename}: Datei passt nicht zum Index")
+
+
+def _staged_file(feed_dir: Path, arch: str, package: Package) -> Path:
+    """The ipk the index names; it must exist with the indexed size."""
+    name = package.filename
+    if not name or "/" in name or name in (".", ".."):
+        raise _mismatch(arch, package)
+    path = feed_dir / arch / name
+    if not path.is_file() or path.stat().st_size != package.size:
+        raise _mismatch(arch, package)
+    return path
+
+
+def kernel_image_digest(feed_dir: Path, feed) -> str:
+    """SHA-256 over the regular files of every kernel-image* package.
+
+    Hashes member names and contents, not versions, so a rebuilt package
+    with the same kernel keeps the digest. "" when no such package exists.
+    """
+    lines = []
+    found = False
+    for name, (arch, package) in sorted(_located(feed).items()):
+        if not name.startswith(_KERNEL_IMAGE):
+            continue
+        found = True
+        path = feed_dir / arch / package.filename
+        for member in ipk_members(path):
+            content = ipk_read(path, member)
+            if content is not None:
+                lines.append(f"{member} {hashlib.sha256(content).hexdigest()}\n")
+    if not found:
+        return ""
+    return hashlib.sha256("".join(sorted(lines)).encode()).hexdigest()
+
+
+def removal_list(feed_dir: Path, feed) -> frozenset[str]:
+    """Names listed in REMOVAL_LIST of META_PACKAGE; empty when absent."""
+    located = _located(feed).get(META_PACKAGE)
+    if located is None:
+        return frozenset()
+    arch, package = located
+    content = ipk_read(feed_dir / arch / package.filename, REMOVAL_LIST)
+    if content is None:
+        return frozenset()
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise RuntimeError(
+            f"{package.filename}: {REMOVAL_LIST} ist kein UTF-8") from None
+    names = (line.split("#", 1)[0].strip() for line in text.splitlines())
+    return frozenset(name for name in names if name)
+
+
+def _checked_table(highwater: dict[str, dict]) -> dict[str, dict]:
+    for name, entry in highwater.items():
+        if not (isinstance(entry, dict) and
+                isinstance(entry.get("version"), str) and
+                isinstance(entry.get("sha256"), str)):
+            raise RuntimeError(
+                f"Hochwassertabelle: {name} hat keinen gueltigen Eintrag")
+    return highwater
+
+
+def _kernel_bound(name: str, package: Package, members: list[str]) -> str:
+    """Why a package is bound to the running kernel, "" when it is not."""
+    if name == "kernel" or name.startswith("kernel-"):
+        return "Name"
+    for dependency in package.depends:
+        if _KERNEL_DEPENDENCY.match(dependency):
+            return f"Depends {dependency}"
+    for member in members:
+        if member.startswith(_MODULES):
+            return member
+    return ""
+
+
+def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
+             released_dir: Path | None, kernel_baseline: str,
+             change_limit: int) -> GuardResult:
+    """Compare a staged feed with the high-water table and the released files.
+
+    Raises RuntimeError when a file does not match its index entry or an
+    archive cannot be read; everything else is reported as a Finding.
+    """
+    table = _checked_table(highwater)
+    first_release = not table
+    located = _located(feed)
+    findings: list[Finding] = []
+    changes: list[Change] = []
+
+    for name, (arch, package) in sorted(located.items()):
+        path = _staged_file(feed_dir, arch, package)
+        entry = table.get(name)
+        old = entry["version"] if entry else ""
+        if entry:
+            order = compare_versions(package.version, old)
+            if order < 0:
+                findings.append(Finding("backwards", name, old,
+                                        package.version))
+                continue
+            if order == 0:
+                if entry["sha256"] != package.sha256:
+                    findings.append(Finding("same-version-changed", name, old,
+                                            package.version))
+                continue
+        changes.append(Change(name, old, package.version))
+        if _sha256(path) != package.sha256:
+            raise _mismatch(arch, package)
+        if released_dir is not None:
+            released = released_dir / arch / package.filename
+            if released.is_file() and _sha256(released) != package.sha256:
+                findings.append(Finding("same-file-changed", name, old,
+                                        package.version,
+                                        detail=package.filename))
+        if not first_release:
+            reason = _kernel_bound(name, package, ipk_members(path))
+            if reason:
+                findings.append(Finding("kernel-bound-changed", name, old,
+                                        package.version, detail=reason))
+
+    listed = removal_list(feed_dir, feed)
+    removed = set()
+    for name, entry in sorted(table.items()):
+        if entry.get("gone") or name in located:
+            continue
+        if name in listed:
+            removed.add(name)
+        else:
+            findings.append(Finding("vanished", name, entry["version"]))
+
+    digest = kernel_image_digest(feed_dir, feed)
+    if not first_release:
+        if kernel_baseline and digest != kernel_baseline:
+            findings.append(Finding("kernel-image-changed", _KERNEL_IMAGE,
+                                    kernel_baseline[:12], digest[:12]))
+        if change_limit > 0 and len(changes) > change_limit:
+            findings.append(Finding("too-many-changes", "*",
+                                    new=str(len(changes)),
+                                    detail=f"limit {change_limit}"))
+
+    return GuardResult(findings=tuple(findings), changes=tuple(changes),
+                       kernel_digest=digest, removed=frozenset(removed))
+
+
+def fingerprint(findings: Iterable[Finding]) -> str:
+    """Short digest that names one set of findings for an approval."""
+    lines = sorted(f"{f.kind}|{f.package}|{f.old}|{f.new}\n" for f in findings)
+    return hashlib.sha256("".join(lines).encode()).hexdigest()[:12]
+
+
+def is_approvable(findings: Iterable[Finding]) -> bool:
+    """True only if every finding is of a kind the operator may approve."""
+    return all(f.kind in APPROVABLE for f in findings)
+
+
+def merge_highwater(highwater: dict[str, dict], feed,
+                    gone: frozenset[str] = frozenset()) -> dict[str, dict]:
+    """New table holding the higher version of the table and the feed.
+
+    A package present in the feed is no longer gone; names in `gone` that
+    the table knows are marked gone. The input table is not changed.
+    """
+    merged = {name: dict(entry)
+              for name, entry in _checked_table(highwater).items()}
+    for name, (arch, package) in _located(feed).items():
+        entry = merged.get(name)
+        if entry is None or compare_versions(package.version,
+                                             entry["version"]) >= 0:
+            merged[name] = {"version": package.version,
+                            "sha256": package.sha256,
+                            "filename": package.filename,
+                            "architecture": arch}
+        else:
+            entry.pop("gone", None)
+    for name in gone:
+        if name in merged:
+            merged[name]["gone"] = True
+    return merged

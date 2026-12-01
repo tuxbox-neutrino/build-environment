@@ -3,14 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import socket
 import subprocess
+from collections import deque
 from datetime import date
+from pathlib import Path
 
 from .config import Config
 
 #: Day of month after which a missing run counts as a failure.
 GRACE_DAYS = 5
+#: An excerpt line is cut to this many characters.
+EXCERPT_WIDTH = 300
+#: A credential written as "<key>=<value>" or "<key>: <value>".
+_SECRET = re.compile(r"(?i)((?:token|secret|password|passwd|api_key)\s*[=:]\s*)\S+")
 
 
 def mail_subject(what: str) -> str:
@@ -53,6 +60,25 @@ def open_issue(cfg: Config, title: str, body: str, fingerprint: str) -> None:
         subprocess.run(["gh", "issue", "create", "--repo", cfg.repo,
                         "--title", title, "--body", full_body],
                        env=env, check=False)
+
+
+def log_excerpt(log_path: Path, limit: int = 20) -> str:
+    """The last limit "ERROR:" lines of a build log, credentials masked.
+
+    The excerpt goes into a public issue, so every value that follows a
+    credential-like key is replaced by *** and each line is cut short.
+    "" when the log has no such line or cannot be read.
+    """
+    lines: deque[str] = deque(maxlen=limit)
+    try:
+        with Path(log_path).open(encoding="utf-8", errors="replace") as log:
+            for line in log:
+                if line.startswith("ERROR:"):
+                    lines.append(line.rstrip("\n"))
+    except OSError:
+        return ""
+    return "\n".join(_SECRET.sub(r"\1***", line)[:EXCERPT_WIDTH]
+                     for line in lines)
 
 
 def deadman_message(state: dict | None, today: date) -> str | None:

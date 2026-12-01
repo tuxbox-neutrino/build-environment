@@ -202,10 +202,16 @@ def scan_build_log(cfg: Config, machine: Machine, dest: Path) -> tuple[Path | No
     return (report if report.exists() else None), count
 
 
-def archive_release(cfg: Config, build_id: str, artefact_dir: Path) -> Path:
-    """Keep a copy of what was published, outside the build volumes."""
+def archive_release(cfg: Config, build_id: str, files: list[Path]) -> Path:
+    """Keep a copy of what was published, outside the build volumes.
+
+    Only the given files: the next run diffs against the newest archived
+    package list of a machine, so an unpublished build must not be there.
+    """
     target = cfg.archive_root / build_id
     if target.exists():
         shutil.rmtree(target)
-    shutil.copytree(artefact_dir, target)
+    target.mkdir(parents=True)
+    for path in files:
+        shutil.copy2(path, target / path.name)
     return target

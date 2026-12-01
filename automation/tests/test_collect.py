@@ -3,7 +3,7 @@ import pytest
 from pathlib import Path
 from tuxbox_release.collect import (select_assets, write_sha256sums, IMAGE_SUFFIXES,
                                     EXTRA_SUFFIXES, _to_host_path,
-                                    read_package_sections)
+                                    read_package_sections, archive_release)
 from tuxbox_release.config import Config, Machine
 
 MANIFEST = {
@@ -181,3 +181,24 @@ def test_sections_are_read_from_every_feed_index(tmp_path):
 
 def test_no_feed_means_no_sections(tmp_path):
     assert read_package_sections(tmp_path / "nope") == {}
+
+
+def test_the_archive_keeps_only_the_files_it_is_given(tmp_path):
+    cfg = make_config(tmp_path)
+    artefacts = tmp_path / "artefacts"
+    artefacts.mkdir()
+    for name in ("image-hd51.zip", "packages-hd51.txt", "image-hd60.zip",
+                 "packages-hd60.txt", "SHA256SUMS"):
+        (artefacts / name).write_text(name)
+    stale = cfg.archive_root / "20261101T060000Z"
+    stale.mkdir(parents=True)
+    (stale / "leftover.txt").write_text("old")
+
+    target = archive_release(cfg, "20261101T060000Z",
+                             [artefacts / "image-hd60.zip",
+                              artefacts / "packages-hd60.txt",
+                              artefacts / "SHA256SUMS"])
+    assert target == stale
+    assert sorted(p.name for p in target.iterdir()) == [
+        "SHA256SUMS", "image-hd60.zip", "packages-hd60.txt"]
+    assert (target / "SHA256SUMS").read_text() == "SHA256SUMS"

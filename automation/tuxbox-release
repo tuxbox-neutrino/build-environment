@@ -47,7 +47,8 @@ def main() -> int:
             print(f"  {machine:<10} {info['status']}")
         return 0
 
-    message = deadman_message(last_state(cfg.state_dir), date.today())
+    message = deadman_message(last_state(cfg.state_dir, mode="image"),
+                              date.today())
     if message:
         send_mail(cfg, mail_subject("Monatsbuild fehlt"), message)
         print(message)

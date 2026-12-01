@@ -18,10 +18,16 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+#: Kinds of run: "image" releases images and feeds, "packages" only feeds.
+MODES = ("image", "packages")
+
+
 class BuildState:
     """One JSON file per run, rewritten after every transition."""
 
-    def __init__(self, state_dir: Path, build_id: str):
+    def __init__(self, state_dir: Path, build_id: str, mode: str = "image"):
+        if mode not in MODES:
+            raise ValueError(f"unknown run mode {mode!r}")
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.build_id = build_id
@@ -30,6 +36,7 @@ class BuildState:
             self._write({
                 "build_id": build_id,
                 "created": _now(),
+                "mode": mode,
                 "phases": [],
                 "machines": {},
             })
@@ -84,13 +91,25 @@ class BuildState:
         data["machines"][machine] = {"status": status, "recorded": _now(), **extra}
         self._write(data)
 
+    def update_machine(self, machine: str, **extra) -> None:
+        """Add fields to a machine's entry, keeping what it already holds."""
+        data = self._read_raw()
+        data["machines"].setdefault(machine, {}).update(extra)
+        self._write(data)
 
-def last_state(state_dir: Path) -> dict | None:
-    """Newest run, or None if nothing ran yet."""
-    runs = sorted(Path(state_dir).glob("2*.json"))
-    if not runs:
-        return None
-    return json.loads(runs[-1].read_text(encoding="utf-8"))
+
+def run_mode(state: dict) -> str:
+    """The kind of run a state describes; files without the key are image runs."""
+    return state.get("mode", "image")
+
+
+def last_state(state_dir: Path, mode: str | None = None) -> dict | None:
+    """Newest run, of the given mode when one is named; None if there is none."""
+    for path in sorted(Path(state_dir).glob("2*.json"), reverse=True):
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if mode is None or run_mode(state) == mode:
+            return state
+    return None
 
 
 @contextmanager

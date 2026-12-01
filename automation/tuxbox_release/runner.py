@@ -1,30 +1,39 @@
-"""Phase orchestration for one monthly run."""
+"""Phase orchestration for one run: an image release or packages only."""
 from __future__ import annotations
 
+import json
+import re
 import shutil
 import signal
 import subprocess
 import traceback
+from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
 from .build import (build_machine, cleanup_tmpdir, free_gb,
                     keep_mirrored_objects)
-from .collect import (archive_release, collect_machine, scan_build_log,
-                      write_sha256sums)
+from .collect import (MachineArtifacts, archive_release, collect_machine,
+                      scan_build_log, write_sha256sums)
 from .config import Config
 from .feed import (collect_feed, feed_config_problem, image_feed_url,
                    verify_image_feed)
-from .feedpublish import (switch_pointer, upload_generation,
+from .feedguard import (GuardResult, evaluate, fingerprint, is_approvable,
+                        merge_highwater)
+from .feedindex import compare_versions, read_feed
+from .feedpublish import (published_feed, published_highwater,
+                          switch_pointer, upload_generation,
                           verify_generation_online, verify_pointer_online)
+from .feedstore import Feed, FeedStore
 from .notes import (fetch_appimage, package_diff, previous_package_list,
                     previous_package_sections, read_package_list,
                     render_notes, source_url, write_package_list,
                     write_package_sections)
-from .notify import (issue_fingerprint, mail_subject, open_issue,
-                     send_mail)
+from .notify import (issue_fingerprint, log_excerpt, mail_subject,
+                     open_issue, send_mail)
+from .prdb import backup_pr_database
 from .publish import publish, release_tag
-from .state import BuildState, acquire_lock, new_build_id
+from .state import BuildState, acquire_lock, new_build_id, run_mode
 
 #: Phases in the order they run. Verification is not a phase of its own:
 #: deploy-info refuses missing images or manifests and select_assets refuses
@@ -38,6 +47,19 @@ MIN_FREE_GB = 60
 #: The idle check powers the host off once this marker exists and no build
 #: is running. Waiting out the six idle hours would just burn electricity.
 SHUTDOWN_MARKER = Path("/tmp/.shutdown")
+
+#: Feed states that let a machine's image be released.
+FEED_OK = ("released", "unchanged")
+#: Artefact directories of earlier packages-only runs that are kept.
+KEEP_PACKAGE_RUNS = 3
+#: Package changes listed per machine in the mail of a packages-only run.
+MAIL_CHANGES = 40
+#: A build id as new_build_id writes it.
+_BUILD_ID = re.compile(r"\d{8}T\d{6}Z")
+
+
+class RunAborted(RuntimeError):
+    """The run was stopped from outside; never handled per machine."""
 
 
 def commit_is_published(checkout: Path, commit: str) -> bool:
@@ -63,7 +85,7 @@ def install_signal_handlers() -> None:
     teardown run and the phase be recorded as failed.
     """
     def raise_on_signal(signum, _frame):
-        raise RuntimeError(
+        raise RunAborted(
             f"{signal.Signals(signum).name} erhalten, Lauf abgebrochen")
 
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -101,34 +123,86 @@ def preflight(cfg: Config, require_feed: bool = False) -> list[str]:
 
 
 def _update(cfg: Config, run_dir: Path) -> str:
-    """Pull the checkout and report the commit that will be built."""
-    with (run_dir / "update.log").open("w") as log:
-        subprocess.run(["git", "pull", "--rebase", "--recurse-submodules"],
-                       cwd=cfg.checkout, check=False, stdout=log,
-                       stderr=subprocess.STDOUT)
-        subprocess.run(["git", "submodule", "update", "--init", "--recursive"],
-                       cwd=cfg.checkout, check=False, stdout=log,
-                       stderr=subprocess.STDOUT)
-    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=cfg.checkout,
-                          capture_output=True, text=True,
-                          check=False).stdout.strip()
+    """Pull the checkout and report the commit that will be built.
+
+    Raises when git fails or a submodule is not at the commit the checkout
+    pins: the run would build, and publish, a state nobody committed.
+    """
+    log_path = run_dir / "update.log"
+    with log_path.open("w") as log:
+        def git(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", *args], cwd=cfg.checkout,
+                                  check=False, stdout=log,
+                                  stderr=subprocess.STDOUT)
+
+        pulled = git("pull", "--rebase", "--recurse-submodules")
+        if pulled.returncode != 0:
+            raise RuntimeError(f"git pull fehlgeschlagen ({pulled.returncode}), "
+                               f"siehe {log_path}")
+        updated = git("submodule", "update", "--init", "--recursive")
+        if updated.returncode != 0:
+            raise RuntimeError(f"Submodule passen nicht zum Stand: git "
+                               f"submodule update endete mit "
+                               f"{updated.returncode}, siehe {log_path}")
+    status = subprocess.run(["git", "submodule", "status", "--recursive"],
+                            cwd=cfg.checkout, capture_output=True, text=True,
+                            check=False)
+    off = [line for line in status.stdout.splitlines()
+           if line[:1] in ("+", "-", "U")]
+    if status.returncode != 0 or off:
+        raise RuntimeError("Submodule passen nicht zum Stand des Checkouts: "
+                           + ("; ".join(line.strip() for line in off)
+                              or f"git submodule status endete mit "
+                                 f"{status.returncode}"))
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cfg.checkout,
+                          capture_output=True, text=True, check=False)
+    if head.returncode != 0 or not head.stdout.strip():
+        raise RuntimeError("git pull fehlgeschlagen: HEAD ist nicht lesbar")
+    return head.stdout.strip()
+
+
+def _fenced(text: str) -> str:
+    """text as a Markdown code block that no backtick run inside can close."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}\n{text}\n{fence}"
+
+
+def _public(cfg: Config, text: str) -> str:
+    """text without the upload host and the host's own directories.
+
+    Feed errors go into public issues; rsync and the feed store name both.
+    """
+    host = cfg.feed_dest.split(":", 1)[0]
+    for private, name in ((cfg.feed_dest, "<feed-dest>"),
+                          (host, "<feed-dest>"),
+                          (str(cfg.work_root), "<work_root>"),
+                          (str(cfg.tmp_root), "<tmp_root>"),
+                          (str(cfg.archive_root), "<archive_root>")):
+        if private and private != ".":
+            text = text.replace(private, name)
+    return text
 
 
 def _run_phases(cfg: Config, today: date, state: BuildState,
                 run_dir: Path, build_id: str, dry_run: bool,
-                keep_draft: bool) -> int:
+                keep_draft: bool, packages_only: bool = False) -> int:
     """Every phase of one run, in order.
 
     Raises on anything unexpected; run() turns that into a recorded and
     reported failure.
     """
+    kind = "Paketlauf" if packages_only else "Monatsbuild"
     state.start("preflight")
     problems = preflight(cfg, require_feed=not dry_run)
     if problems:
         state.finish("preflight", "failed", problems=problems)
-        send_mail(cfg, mail_subject("Monatsbuild nicht gestartet"),
+        send_mail(cfg, mail_subject(f"{kind} nicht gestartet"),
                   "\n".join(problems))
         return 1
+    if packages_only:
+        # Daily runs would otherwise fill the disk with images nobody needs.
+        _prune_package_runs(cfg, build_id)
     state.finish("preflight", "ok")
 
     state.start("update")
@@ -140,7 +214,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                    f"gh release create --target wuerde ihn ablehnen. "
                    f"Erst pushen, dann den Lauf wiederholen.")
         state.finish("update", "failed", commit=commit, problem=problem)
-        send_mail(cfg, mail_subject("Monatsbuild nicht gestartet"), problem)
+        send_mail(cfg, mail_subject(f"{kind} nicht gestartet"), problem)
         return 1
     state.finish("update", "ok", commit=commit)
 
@@ -171,8 +245,11 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
             failed.append(machine)
             state.machine_result(machine.machine, "failed", returncode=code)
             reason = f"cli.py build endete mit {code}"
-            open_issue(cfg, f"[build] {machine.machine} fehlgeschlagen",
-                       f"Lauf `{build_id}`, Log `{log_path}`.\n\n{reason}",
+            body = f"Lauf `{build_id}`, Log `{log_path}`.\n\n{reason}"
+            excerpt = log_excerpt(log_path)
+            if excerpt:
+                body += f"\n\n{_fenced(excerpt)}"
+            open_issue(cfg, f"[build] {machine.machine} fehlgeschlagen", body,
                        issue_fingerprint(machine.machine, reason))
             cleanup_tmpdir(cfg, machine)
             continue
@@ -216,6 +293,10 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     # Whatever came from a mirror is only linked; copy it, so next month
     # builds just as fast with the mirror host switched off.
     kept = keep_mirrored_objects(cfg) if not dry_run else (0, 0)
+    # The PR database is the only record of the revisions handed out; it
+    # is saved once the builds that may have extended it are done.
+    if cfg.pr_authority and built:
+        backup_pr_database(cfg, build_id)
 
     # A dry run builds nothing on purpose, so an empty result is not a
     # failure - otherwise every rehearsal would look like a broken month
@@ -226,86 +307,403 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                  dry_run=dry_run,
                  kept_from_mirror=kept[0], left_linked=kept[1])
     if not built and not dry_run:
-        send_mail(cfg, mail_subject("Monatsbuild komplett fehlgeschlagen"),
+        send_mail(cfg, mail_subject(f"{kind} komplett fehlgeschlagen"),
                   f"Kein Image gebaut. Lauf {build_id}, Logs in {run_dir}.")
         return 1
 
     state.start("collect")
-    assets: list[Path] = []
-    if results:
-        assets = [a for r in results for a in r.assets]
-        assets.append(write_sha256sums(assets, artefact_dir))
     state.finish("collect", "ok", artefacts=str(artefact_dir),
-                 asset_count=len(assets))
+                 asset_count=sum(len(r.assets) for r in results))
 
     state.start("publish")
-    feed_status = _publish_feed(cfg, build_id, feed_dir,
-                                {r.machine: r.assets[0] for r in results},
-                                dry_run)
-    feed_online = bool(feed_status) and all(s == "ok" for s in feed_status.values())
-    version = results[0].image_version if results else "0.0.0.0"
-    tag = release_tag(version, today) if results else f"dry-{today:%Y.%m}"
-    notes = render_notes(results, tag, diffs,
-                         failed=[m.machine for m in failed],
+    feeds = {} if dry_run else _release_feeds(cfg, build_id, feed_dir,
+                                              results, today, state)
+    _drop_staged_feeds(feed_dir, feeds)
+    feed_status = {machine: status for machine, (status, _) in feeds.items()}
+    build_failed = [m.machine for m in failed]
+
+    if packages_only:
+        _remove_run_artefacts(cfg, build_id)
+        state.finish("publish", "ok", feed=feed_status)
+        state.start("finish")
+        if any(status != "unchanged" for status in feed_status.values()) \
+                or build_failed:
+            send_mail(cfg, mail_subject(f"Paketlauf {build_id}"),
+                      _packages_mail(build_id, feeds, build_failed, state))
+        if should_power_off(dry_run, keep_draft):
+            SHUTDOWN_MARKER.touch()
+        state.finish("finish", "ok")
+        everything_ok = not build_failed and all(
+            status in FEED_OK for status in feed_status.values())
+        return 0 if everything_ok else 2
+
+    # Only a machine whose packages are online may get an image: the image
+    # installs from that feed.
+    ok_results = [r for r in results if feed_status.get(r.machine) in FEED_OK]
+    not_released = build_failed + [r.machine for r in results
+                                   if feed_status.get(r.machine) not in FEED_OK]
+    if not ok_results and not dry_run:
+        state.finish("publish", "failed", feed=feed_status)
+        send_mail(cfg, mail_subject("Monatsbuild ohne Release"),
+                  f"Lauf {build_id}: kein Feed freigegeben, daher kein "
+                  f"Release.\n\n{_feed_summary(state)}")
+        return 1
+
+    assets: list[Path] = [a for r in ok_results for a in r.assets]
+    if assets:
+        assets.append(write_sha256sums(assets, artefact_dir))
+    version = ok_results[0].image_version if ok_results else "0.0.0.0"
+    tag = release_tag(version, today) if ok_results else f"dry-{today:%Y.%m}"
+    notes = render_notes(ok_results, tag,
+                         {r.machine: diffs[r.machine] for r in ok_results
+                          if r.machine in diffs},
+                         failed=not_released,
                          appimage=fetch_appimage(cfg.appimage_repo, cfg.token),
                          source=source_url(cfg.repo, commit) if commit else "",
                          sections=sections,
                          release_repo=cfg.publish_repo,
                          labels={m.machine: m.display_name for m in cfg.machines},
                          feed=f"{cfg.feed_base_url.rstrip('/')}/{cfg.feed_line}/"
-                         if feed_online else "")
+                         if ok_results else "")
     url = publish(cfg, tag, notes, assets, commit, dry_run=dry_run,
                   keep_draft=keep_draft)
-    if results and not dry_run:
-        archive_release(cfg, build_id, artefact_dir)
+    if ok_results and not dry_run:
+        archive_release(cfg, build_id,
+                        _published_files(artefact_dir, ok_results, assets))
     state.finish("publish", "ok", tag=tag, url=url, feed=feed_status)
 
     state.start("finish")
     summary = (f"Lauf {build_id}\nTag: {tag}\nRelease: {url}\n"
                f"Gebaut: {[m.machine for m in built]}\n"
-               f"Fehlgeschlagen: {[m.machine for m in failed]}\n")
+               f"Fehlgeschlagen: {build_failed}\n")
+    if feeds:
+        summary += f"\n{_feed_summary(state)}\n"
     send_mail(cfg, mail_subject(f"Monatsbuild {tag}"), summary)
     if should_power_off(dry_run, keep_draft):
         SHUTDOWN_MARKER.touch()
     state.finish("finish", "ok")
-    return 0 if not failed else 2
+    return 0 if not not_released else 2
 
 
-def _publish_feed(cfg: Config, build_id: str, feed_dir: Path,
-                  images: dict[str, Path], dry_run: bool) -> dict[str, str]:
-    """Publish and verify every built machine's feed before any image release."""
-    if dry_run:
-        return {}
+# --- the package feed ---------------------------------------------------------
+
+def _merge_tables(table: dict[str, dict], other: dict[str, dict]
+                  ) -> dict[str, dict]:
+    """table with every entry of other whose version is higher or unknown.
+
+    At an equal version the entry of table stays, "gone" included: after a
+    release whose pointer switch failed the line still serves packages the
+    local record already let go.
+    """
+    merged = merge_highwater(table, {})  # validated copy
+    for name, entry in merge_highwater(other, {}).items():
+        mine = merged.get(name)
+        if mine is None or compare_versions(entry["version"],
+                                            mine["version"]) > 0:
+            merged[name] = entry
+    return merged
+
+
+def _versions(feed: Feed) -> dict:
+    """Version and checksum of every package, by architecture."""
+    return {arch: {name: (package.version, package.sha256)
+                   for name, package in packages.items()}
+            for arch, packages in feed.items()}
+
+
+def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
+                 today: date) -> tuple[str, GuardResult | None]:
+    """Guard the staged feed source of machine and release it as build_id.
+
+    Returns "released", "unchanged" (the line already serves exactly this
+    feed) or "held" (the guard found something nobody approved). Any
+    RuntimeError leaves the pointer where it was.
+    """
+    feed = read_feed(source)
+    store = FeedStore(cfg.feed_state_dir / machine)
+
+    # What the line serves counts as published even when this host lost
+    # its own record of it.
+    table = store.load_highwater()
+    served_table = published_highwater(cfg, machine)
+    if served_table is not None:
+        table = _merge_tables(table, served_table)
+    served = published_feed(cfg, machine, feed.keys())
+    if served is not None:
+        table = _merge_tables(table, merge_highwater({}, served))
+    store.save_highwater(table)
+
+    released = store.released_dir if store.released_dir.is_dir() else None
+    result = evaluate(source, feed, table, released, store.kernel_baseline(),
+                      cfg.feed_change_limit)
+    approved = False
+    if result.findings:
+        if not (is_approvable(result.findings) and
+                store.approval() == fingerprint(result.findings)):
+            return "held", result
+        approved = True
+    if (not approved and not result.changes and not result.removed
+            and served is not None and _versions(served) == _versions(feed)):
+        return "unchanged", result
+
+    gone = set(result.removed)
+    if approved:
+        gone |= {f.package for f in result.findings if f.kind == "vanished"}
+    new_table = merge_highwater(table, feed, gone=frozenset(gone))
+    store.stage(source, feed, today, cfg.feed_keep_days)
+    _publish_generation(cfg, machine, build_id, source, feed, today, store,
+                        new_table, result.kernel_digest, approved)
+    return "released", result
+
+
+def _publish_generation(cfg: Config, machine: str, build_id: str,
+                        source: Path, feed: Feed, today: date,
+                        store: FeedStore, table: dict[str, dict],
+                        kernel_digest: str, approval_used: bool) -> None:
+    """Publish the staged tree source as generation build_id of machine.
+
+    Writes table to source/highwater.json, so the line serves the very
+    table the store keeps. Uploads and verifies the generation while the
+    line still serves the previous one, records it locally, and only then
+    switches the pointer: a failure up to the record leaves everything as
+    it was; one after it leaves a recorded generation that the next run
+    uploads against.
+    """
+    (source / "highwater.json").write_text(
+        json.dumps(table, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    upload_generation(cfg, machine, build_id, source,
+                      store.released_generation())
+    verify_generation_online(cfg, machine, build_id, source)
+    store.record(build_id, source, feed, today)
+    store.prune_generations()
+    store.save_highwater(table)
+    if kernel_digest and not store.kernel_baseline():
+        store.set_kernel_baseline(kernel_digest)
+    if approval_used:
+        store.clear_approval()
+    switch_pointer(cfg, machine, build_id)
+    verify_pointer_online(cfg, machine, source)
+
+
+def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
+    """Body of the issue for a held feed: findings and how to go on."""
+    lines = [f"Lauf `{build_id}`: der Paketfeed von {machine} wurde nicht "
+             f"veroeffentlicht.", "", "Befunde:", ""]
+    for f in result.findings:
+        line = f"- `{f.kind}` `{f.package}`: `{f.old or '-'}` -> `{f.new or '-'}`"
+        if f.detail:
+            line += f" ({f.detail})"
+        lines.append(line)
+    held_fp = fingerprint(result.findings)
+    lines.append("")
+    if is_approvable(result.findings):
+        lines += ["Die Befunde sind freigebbar. Wenn sie gewollt sind, auf dem "
+                  "Build-Host freigeben; der naechste Lauf mit genau diesen "
+                  "Befunden veroeffentlicht dann:", "",
+                  f"    tuxbox-release approve --machine {machine} "
+                  f"--fingerprint {held_fp}"]
+    else:
+        lines.append(f"Die Befunde sind nicht freigebbar (Fingerabdruck "
+                     f"`{held_fp}`): erst die Pakete korrigieren, dann neu "
+                     f"bauen.")
+    return "\n".join(lines)
+
+
+def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
+                   results: list[MachineArtifacts], today: date,
+                   state: BuildState
+                   ) -> dict[str, tuple[str, GuardResult | None]]:
+    """Release the staged feed of every built machine on its own.
+
+    A machine whose feed fails or is held gets an issue; the others go on.
+    Returns per machine the status (released, unchanged, held, failed) and
+    the guard result when there is one.
+    """
+    feeds: dict[str, tuple[str, GuardResult | None]] = {}
+    for artefacts in results:
+        machine = artefacts.machine
+        result: GuardResult | None = None
+        extra: dict = {}
+        try:
+            source = feed_dir / machine
+            if not source.is_dir():
+                raise RuntimeError(f"Feed-Staging fuer {machine} fehlt: {source}")
+            verify_image_feed(artefacts.assets[0], image_feed_url(cfg, machine),
+                              {p.name for p in source.iterdir() if p.is_dir()})
+            status, result = release_feed(cfg, machine, build_id, source, today)
+        except RunAborted:
+            raise
+        except RuntimeError as exc:
+            status, extra = "failed", {"error": str(exc)}
+            # One issue per machine: the message names generations and
+            # changes from run to run, the failure does not.
+            open_issue(cfg, f"[feed] {machine} fehlgeschlagen",
+                       f"Lauf `{build_id}`.\n\n{_public(cfg, str(exc))}",
+                       issue_fingerprint(machine, "feed fehlgeschlagen"))
+        if status == "held":
+            held_fp = fingerprint(result.findings)
+            extra = {"fingerprint": held_fp,
+                     "findings": [asdict(f) for f in result.findings]}
+            open_issue(cfg, f"[feed] {machine} angehalten",
+                       _held_issue(machine, build_id, result), held_fp)
+        generation = (build_id if status == "released"
+                      else _released_generation(cfg, machine))
+        state.update_machine(machine, feed=status, generation=generation,
+                             changes=len(result.changes) if result else 0,
+                             **extra)
+        feeds[machine] = (status, result)
+    return feeds
+
+
+def _released_generation(cfg: Config, machine: str) -> str:
+    """The generation the store last recorded; "" when it cannot tell."""
+    try:
+        return FeedStore(cfg.feed_state_dir / machine).released_generation()
+    except RuntimeError:
+        return ""
+
+
+def _feed_line(machine: str, entry: dict) -> str:
+    """One machine's feed status as the run state recorded it."""
+    line = f"{machine}: {entry.get('feed', '?')}"
+    if entry.get("error"):
+        line += f" - {entry['error']}"
+    if entry.get("fingerprint"):
+        line += f" (Fingerabdruck {entry['fingerprint']})"
+    return line
+
+
+def _feed_summary(state: BuildState) -> str:
+    machines = state.read()["machines"]
+    return "\n".join(_feed_line(machine, entry)
+                     for machine, entry in sorted(machines.items())
+                     if "feed" in entry)
+
+
+def _packages_mail(build_id: str,
+                   feeds: dict[str, tuple[str, GuardResult | None]],
+                   build_failed: list[str], state: BuildState) -> str:
+    """Per machine the feed status, its generation and what changed."""
+    machines = state.read()["machines"]
+    lines = [f"Paketlauf {build_id}", ""]
+    for machine in build_failed:
+        lines += [f"{machine}: Build fehlgeschlagen", ""]
+    for machine, (status, result) in sorted(feeds.items()):
+        entry = machines.get(machine, {"feed": status})
+        lines.append(f"{_feed_line(machine, entry)}, "
+                     f"Generation {entry.get('generation') or '-'}")
+        changes = list(result.changes) if result else []
+        for change in changes[:MAIL_CHANGES]:
+            lines.append(f"  {change.package} {change.old or '(neu)'} -> "
+                         f"{change.new}")
+        if len(changes) > MAIL_CHANGES:
+            lines.append(f"  ... und {len(changes) - MAIL_CHANGES} weitere")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# --- artefact directories -----------------------------------------------------
+
+def _published_files(artefact_dir: Path, ok_results: list[MachineArtifacts],
+                     assets: list[Path]) -> list[Path]:
+    """The release assets plus the records of the machines that got them.
+
+    Per released machine: its manifests, package list, sections and log
+    scan report, as far as they exist. Nothing of a machine without an
+    image in the release.
+    """
+    files = list(assets)
+    for result in ok_results:
+        if result.package_manifest:
+            files.append(result.package_manifest)
+        files += [path for name in (f"manifest-{result.machine}.json",
+                                    f"packages-{result.machine}.txt",
+                                    f"sections-{result.machine}.txt",
+                                    f"build-log-scan-{result.machine}.md",
+                                    f"build-log-scan-{result.machine}.env")
+                  if (path := artefact_dir / name).is_file()]
+    return files
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _drop_staged_feeds(feed_dir: Path,
+                       feeds: dict[str, tuple[str, GuardResult | None]]
+                       ) -> None:
+    """Remove the staged feeds that are online; held or failed ones stay."""
     if not feed_dir.is_dir():
-        raise RuntimeError(f"Feed-Staging fehlt: {feed_dir}")
-    status: dict[str, str] = {}
-    for machine, image in images.items():
-        source = feed_dir / machine
-        if not source.is_dir():
-            raise RuntimeError(f"Feed-Staging fuer {machine} fehlt: {source}")
-        verify_image_feed(image, image_feed_url(cfg, machine),
-                          {p.name for p in source.iterdir() if p.is_dir()})
-        upload_generation(cfg, machine, build_id, source, "")
-        verify_generation_online(cfg, machine, build_id, source)
-        switch_pointer(cfg, machine, build_id)
-        verify_pointer_online(cfg, machine, source)
-        status[machine] = "ok"
-    shutil.rmtree(feed_dir)
-    return status
+        return
+    for staged in feed_dir.iterdir():
+        status = feeds.get(staged.name, ("", None))[0]
+        if status in FEED_OK:
+            _remove(staged)
+    if not any(feed_dir.iterdir()):
+        feed_dir.rmdir()
+
+
+def _remove_run_artefacts(cfg: Config, build_id: str) -> None:
+    """Remove a packages-only run's artefacts except its kept staged feeds."""
+    root = cfg.artifacts_dir / build_id
+    if not root.is_dir() or root.is_symlink():
+        return
+    for path in root.iterdir():
+        if path.name != "feed":
+            _remove(path)
+    if not any(root.iterdir()):
+        root.rmdir()
+
+
+def _state_mode(cfg: Config, build_id: str) -> str | None:
+    """Mode of the run build_id from its state file; None when unknown."""
+    try:
+        data = json.loads((cfg.state_dir / f"{build_id}.json")
+                          .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return run_mode(data) if isinstance(data, dict) else None
+
+
+def _prune_package_runs(cfg: Config, build_id: str) -> None:
+    """Remove artefact directories of older packages-only runs.
+
+    Only real directories directly below artifacts_dir that are named by a
+    build id and whose state file says "packages"; the newest
+    KEEP_PACKAGE_RUNS of them stay.
+    """
+    root = cfg.artifacts_dir
+    if not root.is_dir():
+        return
+    runs = sorted(path for path in root.iterdir()
+                  if path.name != build_id and _BUILD_ID.fullmatch(path.name)
+                  and path.is_dir() and not path.is_symlink()
+                  and _state_mode(cfg, path.name) == "packages")
+    for path in runs[:max(len(runs) - KEEP_PACKAGE_RUNS, 0)]:
+        shutil.rmtree(path)
 
 
 def run(cfg: Config, today: date, dry_run: bool = False,
-        keep_draft: bool = False) -> int:
-    """One complete monthly run. Returns a process exit code."""
+        keep_draft: bool = False, packages_only: bool = False) -> int:
+    """One complete run. Returns a process exit code.
+
+    packages_only releases the machines' feeds and stops before any image
+    release.
+    """
     build_id = new_build_id()
+    kind = "Paketlauf" if packages_only else "Monatsbuild"
     with acquire_lock(cfg.state_dir):
-        state = BuildState(cfg.state_dir, build_id)
+        state = BuildState(cfg.state_dir, build_id,
+                           mode="packages" if packages_only else "image")
         run_dir = cfg.runs_dir / build_id
         run_dir.mkdir(parents=True, exist_ok=True)
 
         try:
             return _run_phases(cfg, today, state, run_dir, build_id,
-                               dry_run, keep_draft)
+                               dry_run, keep_draft, packages_only)
         except Exception as exc:
             # Without this the run just dies: the state file keeps claiming
             # "running", nobody is told, and the traceback goes wherever
@@ -313,7 +711,7 @@ def run(cfg: Config, today: date, dry_run: bool = False,
             (run_dir / "error.log").write_text(traceback.format_exc(),
                                                encoding="utf-8")
             state.fail_running(str(exc))
-            send_mail(cfg, mail_subject("Monatsbuild abgebrochen"),
+            send_mail(cfg, mail_subject(f"{kind} abgebrochen"),
                       f"Lauf {build_id} brach ab:\n\n{exc}\n\n"
                       f"Vollstaendiger Traceback: {run_dir / 'error.log'}")
             return 1

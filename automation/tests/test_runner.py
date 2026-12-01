@@ -1,3 +1,5 @@
+import json
+import shutil
 import subprocess
 import sys
 from datetime import date
@@ -5,11 +7,19 @@ from pathlib import Path
 
 import pytest
 
+from feedhelpers import make_feed
+from tuxbox_release import runner as runner_module
 from tuxbox_release.runner import (should_power_off, preflight, PHASES,
                                    MIN_FREE_GB, commit_is_published, run,
-                                   install_signal_handlers, _publish_feed)
+                                   install_signal_handlers, release_feed)
 from tuxbox_release.config import Config, Machine
-from tuxbox_release.state import last_state
+from tuxbox_release.feedguard import fingerprint
+from tuxbox_release.feedindex import read_feed
+from tuxbox_release.feedstore import FeedStore
+from tuxbox_release.state import BuildState, last_state
+
+#: The real update step; _prepared_config replaces it for most tests.
+_REAL_UPDATE = runner_module._update
 
 
 def make_config(tmp_path: Path) -> Config:
@@ -135,6 +145,8 @@ def _prepared_config(tmp_path: Path, monkeypatch) -> Config:
     monkeypatch.setattr("tuxbox_release.runner.free_gb", lambda path: 500)
     monkeypatch.setattr("tuxbox_release.runner._update",
                         lambda cfg, run_dir: "deadbeef")
+    monkeypatch.setattr("tuxbox_release.runner.backup_pr_database",
+                        lambda cfg, build_id: None)
     return cfg
 
 
@@ -252,10 +264,8 @@ def _publishing_run_with(cfg: Config, tmp_path: Path, monkeypatch) -> dict:
     image.write_bytes(b"image")
     report = out / "build-log-scan-hd51.md"
     report.write_text("# Build Log Scan\n")
-    deploy = tmp_path / "deploy" / "ipk" / "all"
-    deploy.mkdir(parents=True)
-    (deploy / "a_1_all.ipk").write_bytes(b"ipk")
-    (deploy / "Packages.gz").write_bytes(b"index")
+    deploy = make_feed(tmp_path / "deploy" / "ipk",
+                       {"all": [{"name": "a", "version": "1"}]}) / "all"
 
     monkeypatch.setattr("tuxbox_release.runner.SHUTDOWN_MARKER",
                         tmp_path / "shutdown")
@@ -272,10 +282,10 @@ def _publishing_run_with(cfg: Config, tmp_path: Path, monkeypatch) -> dict:
                                 assets=[image], manifest={"git_hash": "deadbee"},
                                 deploy_ipk=deploy.parent)
     monkeypatch.setattr("tuxbox_release.runner.collect_machine", fake_collect)
-    for name in ("upload_generation", "verify_image_feed",
-                 "verify_generation_online", "switch_pointer",
-                 "verify_pointer_online"):
-        monkeypatch.setattr(f"tuxbox_release.runner.{name}", lambda *a: None)
+    monkeypatch.setattr("tuxbox_release.runner.verify_image_feed",
+                        lambda *a: None)
+    monkeypatch.setattr("tuxbox_release.runner.release_feed",
+                        lambda *a: ("released", None))
     monkeypatch.setattr("tuxbox_release.runner.scan_build_log",
                         lambda cfg, machine, dest: (report, 0))
     monkeypatch.setattr("tuxbox_release.runner.fetch_appimage",
@@ -315,8 +325,8 @@ def test_the_notes_count_package_changes_per_section(tmp_path, monkeypatch):
     from tuxbox_release.collect import MachineArtifacts
     from tuxbox_release.notes import write_package_list, write_package_sections
     cfg = _prepared_config(tmp_path, monkeypatch)
-    monkeypatch.setattr("tuxbox_release.runner._publish_feed",
-                        lambda *a: {"hd51": "ok"})
+    monkeypatch.setattr("tuxbox_release.runner._release_feeds",
+                        lambda *a: {"hd51": ("released", None)})
     previous = cfg.archive_root / "20261022T095021Z"
     previous.mkdir(parents=True)
     write_package_list({"neutrino": "1", "gone": "1"}, previous, "hd51")
@@ -376,135 +386,621 @@ def test_a_run_keeps_what_it_took_from_the_mirror(tmp_path, monkeypatch):
 
 
 
-# --- the package feed --------------------------------------------------------
-
-def _feed_run(tmp_path, monkeypatch, upload_rc_error: bool = False,
-              verify_error: bool = False):
-    """A rehearsal with a feed configured; returns what happened in order."""
-    from tuxbox_release.collect import MachineArtifacts
-    cfg = _prepared_config(tmp_path, monkeypatch)
-    cfg = Config(**{**cfg.__dict__, "feed_base_url": "https://feed.example.org/ipk",
-                    "feed_dest": "feed-host:",
-                    "feed_line": "4.0", "pr_authority": "a1"})
-    deploy = tmp_path / "deploy" / "ipk" / "all"
-    deploy.mkdir(parents=True)
-    (deploy / "a_1_all.ipk").write_bytes(b"x")
-    (deploy / "Packages").write_text("Package: a\n")
-    image = tmp_path / "tuxbox-image-hd51_multi.zip"
-    image.write_bytes(b"image")
-    events: list = []
-
-    monkeypatch.setattr("tuxbox_release.runner.SHUTDOWN_MARKER", tmp_path / "shutdown")
-    monkeypatch.setattr("tuxbox_release.runner.commit_is_published", lambda c, h: True)
-    monkeypatch.setattr("tuxbox_release.runner.build_machine",
-                        lambda cfg, machine, log, feed_url="": events.append(("build", feed_url)) or 0)
-    import shutil as _shutil
-
-    def fake_cleanup(*a, **k):
-        # Like the real one: the feed in TMPDIR is gone afterwards.
-        events.append(("cleanup",))
-        _shutil.rmtree(deploy.parent, ignore_errors=True)
-    monkeypatch.setattr("tuxbox_release.runner.cleanup_tmpdir", fake_cleanup)
-    monkeypatch.setattr("tuxbox_release.runner.scan_build_log", lambda c, m, d: (None, 0))
-    monkeypatch.setattr("tuxbox_release.runner.fetch_appimage", lambda r, t: None)
-    monkeypatch.setattr("tuxbox_release.runner.keep_mirrored_objects", lambda cfg: (0, 0))
-    mails: list = []
-    monkeypatch.setattr("tuxbox_release.runner.send_mail",
-                        lambda c, s, b: mails.append((s, b)))
-
-    def fake_collect(cfg, machine, dest):
-        dest.mkdir(parents=True, exist_ok=True)
-        return MachineArtifacts(machine="hd51", image_version="4.0.35.501",
-                                assets=[image], manifest={"git_hash": "deadbee"},
-                                deploy_ipk=deploy.parent)
-    monkeypatch.setattr("tuxbox_release.runner.collect_machine", fake_collect)
-
-    def fake_upload(cfg, machine, build_id, source, previous):
-        events.append(("upload", machine, sorted(p.name for p in source.rglob("*"))))
-        if upload_rc_error:
-            raise RuntimeError(f"Feed-Upload {machine} fehlgeschlagen")
-    monkeypatch.setattr("tuxbox_release.runner.upload_generation", fake_upload)
-    monkeypatch.setattr("tuxbox_release.runner.verify_image_feed",
-                        lambda image, url, archs:
-                        events.append(("image-feed", url, archs)))
-    def fake_verify(cfg, machine, build_id, source):
-        events.append(("verify", machine))
-        if verify_error:
-            raise RuntimeError(f"Feed {machine}: HTTP-Index weicht ab")
-    monkeypatch.setattr("tuxbox_release.runner.verify_generation_online",
-                        fake_verify)
-    monkeypatch.setattr("tuxbox_release.runner.switch_pointer",
-                        lambda cfg, machine, build_id:
-                        events.append(("switch", machine)))
-    monkeypatch.setattr("tuxbox_release.runner.verify_pointer_online",
-                        lambda cfg, machine, source:
-                        events.append(("pointer", machine)))
-    published = {}
-
-    def fake_publish(cfg, tag, notes, assets, commit, **kw):
-        events.append(("publish",))
-        published.update(notes=notes)
-        return "https://github.invalid/release"
-    monkeypatch.setattr("tuxbox_release.runner.publish", fake_publish)
-
-    code = run(cfg, date(2026, 11, 1), keep_draft=True)
-    return code, events, mails, published, cfg
 
 
-def test_the_image_is_built_against_its_release_feed(tmp_path, monkeypatch):
-    _, events, *_ = _feed_run(tmp_path, monkeypatch)
-    assert ("build", "https://feed.example.org/ipk/4.0/hd51") in events
+
+# --- the package feed: one release per machine --------------------------------
+
+ID1, ID2, ID3 = "20261101T060000Z", "20261102T060000Z", "20261103T060000Z"
+KERNEL = "kernel-image-4.10.12"
 
 
-def test_the_feed_is_taken_before_the_tmpdir_goes(tmp_path, monkeypatch):
-    _, events, *_ = _feed_run(tmp_path, monkeypatch)
-    upload = next((e for e in events if e[0] == "upload"), None)
-    assert upload is not None, "nothing was left to upload"
-    assert upload[1] == "hd51" and "a_1_all.ipk" in upload[2]
+def _spec(a: str = "1.0-r0", b: str | None = "1.0-r0",
+          extra: list[dict] | None = None) -> dict:
+    """A small feed: two plain packages and a kernel image."""
+    plain = [{"name": "a", "version": a}]
+    if b:
+        plain.append({"name": "b", "version": b})
+    return {"all": plain + (extra or []),
+            "hd51": [{"name": KERNEL, "version": "4.10.12-r0",
+                      "files": {"boot/zImage-4.10.12": b"kernel"}}]}
 
 
-def test_the_feed_is_online_before_the_release_points_at_it(tmp_path, monkeypatch):
-    _, events, _, published, _ = _feed_run(tmp_path, monkeypatch)
-    kinds = [e[0] for e in events]
-    assert (kinds.index("upload") < kinds.index("verify") <
-            kinds.index("switch") < kinds.index("pointer") <
-            kinds.index("publish"))
-    assert "https://feed.example.org/ipk/4.0/" in published["notes"]
-
-
-def test_a_failed_feed_upload_stops_the_release(tmp_path, monkeypatch):
-    code, events, mails, published, cfg = _feed_run(tmp_path, monkeypatch, upload_rc_error=True)
-    assert code == 1 and ("publish",) not in events
-    assert mails and "Feed-Upload" in mails[-1][1]
-    assert list(cfg.artifacts_dir.glob("*/feed")), "failed feed was discarded"
-
-
-def test_a_failed_http_feed_check_stops_the_release(tmp_path, monkeypatch):
-    code, events, mails, _, cfg = _feed_run(tmp_path, monkeypatch,
-                                            verify_error=True)
-    assert code == 1 and ("publish",) not in events
-    assert mails and "HTTP-Index weicht ab" in mails[-1][1]
-    assert list(cfg.artifacts_dir.glob("*/feed")), "unverified feed was discarded"
-
-
-def test_missing_staged_feed_stops_before_image_release(tmp_path):
+def _line_config(tmp_path: Path, machines=("hd51",)) -> Config:
     cfg = make_config(tmp_path)
-    with pytest.raises(RuntimeError, match="Feed-Staging fehlt"):
-        _publish_feed(cfg, "20261101T000000Z", tmp_path / "missing",
-                      {"hd51": tmp_path / "image_multi.zip"}, False)
+    return Config(**{**cfg.__dict__,
+                     "machines": tuple(Machine(m, m) for m in machines),
+                     "feed_base_url": "https://feed.example.org/ipk",
+                     "feed_dest": "feed-host:", "feed_line": "4.0",
+                     "pr_authority": "a1"})
 
 
-def test_the_staged_feed_is_removed_once_it_is_online(tmp_path, monkeypatch):
-    *_, cfg = _feed_run(tmp_path, monkeypatch)
-    assert not list(cfg.artifacts_dir.glob("*/feed"))
+class FakeLine:
+    """The feed server: uploaded generations and one pointer per machine."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.pointer: dict[str, str] = {}
+        self.uploads: list[tuple[str, str, str]] = []
+        self.fail_upload: set[str] = set()
+        self.fail_switch: set[str] = set()
+
+    def install(self, monkeypatch) -> None:
+        for name in ("upload_generation", "verify_generation_online",
+                     "switch_pointer", "verify_pointer_online",
+                     "published_feed", "published_highwater"):
+            monkeypatch.setattr(f"tuxbox_release.runner.{name}",
+                                getattr(self, name))
+
+    def upload_generation(self, cfg, machine, build_id, source, previous):
+        self.uploads.append((machine, build_id, previous))
+        if machine in self.fail_upload:
+            raise RuntimeError(f"Feed-Upload {machine} fehlgeschlagen (23): "
+                               f"{source} -> {cfg.feed_dest}4.0/.gen/"
+                               f"{build_id}: Permission denied")
+        shutil.copytree(source, self.root / machine / build_id)
+
+    def verify_generation_online(self, cfg, machine, build_id, source):
+        served = self.root / machine / build_id
+        assert ((served / "highwater.json").read_bytes() ==
+                (source / "highwater.json").read_bytes())
+
+    def switch_pointer(self, cfg, machine, build_id):
+        if machine in self.fail_switch:
+            raise RuntimeError(f"Feed {machine}: Umschalten fehlgeschlagen")
+        self.pointer[machine] = build_id
+
+    def verify_pointer_online(self, cfg, machine, source):
+        assert self.pointer[machine]
+
+    def published_feed(self, cfg, machine, architectures):
+        if machine not in self.pointer:
+            return None
+        feed = read_feed(self.root / machine / self.pointer[machine])
+        return {arch: feed[arch] for arch in architectures}
+
+    def published_highwater(self, cfg, machine):
+        if machine not in self.pointer:
+            return None
+        served = self.root / machine / self.pointer[machine]
+        return json.loads((served / "highwater.json").read_text())
 
 
-def test_without_a_feed_a_real_run_stops_before_build(tmp_path, monkeypatch):
-    cfg = _prepared_config(tmp_path, monkeypatch)
-    cfg = Config(**{**cfg.__dict__, "feed_base_url": "", "feed_dest": ""})
-    built = []
-    monkeypatch.setattr("tuxbox_release.runner.build_machine",
-                        lambda *a, **k: built.append(a) or 0)
-    monkeypatch.setattr("tuxbox_release.runner.send_mail", lambda *a: None)
-    assert run(cfg, date(2026, 11, 1), keep_draft=True) == 1
-    assert built == []
+@pytest.fixture
+def line(tmp_path, monkeypatch) -> FakeLine:
+    fake = FakeLine(tmp_path / "server")
+    fake.install(monkeypatch)
+    return fake
+
+
+def _release(tmp_path: Path, build_id: str, spec: dict):
+    """Stage spec as a fresh tree, as a run does, and release it for hd51."""
+    source = make_feed(tmp_path / "staged" / build_id / "hd51", spec)
+    return release_feed(_line_config(tmp_path), "hd51", build_id, source,
+                        date(2026, 11, 1)), source
+
+
+def _store(tmp_path: Path) -> FeedStore:
+    return FeedStore(_line_config(tmp_path).feed_state_dir / "hd51")
+
+
+def _snapshot(store: FeedStore) -> tuple:
+    return (store.load_highwater(), store.kernel_baseline(),
+            store.released_generation(), store.approval())
+
+
+def test_a_first_release_records_table_baseline_and_generation(tmp_path, line):
+    (status, result), source = _release(tmp_path, ID1, _spec())
+    store = _store(tmp_path)
+    assert status == "released"
+    assert store.released_generation() == ID1
+    table = store.load_highwater()
+    assert set(table) == {"a", "b", KERNEL}
+    assert table["a"]["version"] == "1.0-r0"
+    assert result.kernel_digest and store.kernel_baseline() == result.kernel_digest
+    assert json.loads((source / "highwater.json").read_text()) == table
+    assert line.uploads == [("hd51", ID1, "")]
+    assert line.pointer == {"hd51": ID1}
+
+
+def test_old_index_copies_are_pruned_after_a_record(tmp_path, line,
+                                                     monkeypatch):
+    pruned = []
+    monkeypatch.setattr(FeedStore, "prune_generations",
+                        lambda self, keep=30: pruned.append(
+                            self.released_generation()))
+    _release(tmp_path, ID1, _spec())
+    assert pruned == [ID1]
+
+
+def test_the_same_feed_again_is_unchanged_and_uploads_nothing(tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    (status, result), _ = _release(tmp_path, ID2, _spec())
+    assert status == "unchanged" and result.changes == ()
+    assert len(line.uploads) == 1
+    assert _store(tmp_path).released_generation() == ID1
+
+
+def test_a_version_going_backwards_is_held(tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    before = _snapshot(_store(tmp_path))
+    (status, result), _ = _release(tmp_path, ID2, _spec(a="0.9-r0"))
+    assert status == "held"
+    assert [f.kind for f in result.findings] == ["backwards"]
+    assert len(line.uploads) == 1 and line.pointer == {"hd51": ID1}
+    assert _snapshot(_store(tmp_path)) == before
+
+
+def test_a_vanished_package_is_released_once_approved(tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    (status, result), _ = _release(tmp_path, ID2, _spec(b=None))
+    assert status == "held"
+    assert [(f.kind, f.package) for f in result.findings] == [("vanished", "b")]
+
+    store = _store(tmp_path)
+    store.set_approval(fingerprint(result.findings))
+    (status, _), _ = _release(tmp_path, ID3, _spec(b=None))
+    assert status == "released"
+    assert store.approval() == ""
+    assert store.load_highwater()["b"]["gone"] is True
+    assert line.pointer == {"hd51": ID3}
+
+
+def test_an_approval_for_other_findings_does_not_help(tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    _store(tmp_path).set_approval("0123456789ab")
+    (status, _), _ = _release(tmp_path, ID2, _spec(b=None))
+    assert status == "held"
+    assert _store(tmp_path).approval() == "0123456789ab"
+    assert len(line.uploads) == 1
+
+
+def test_an_unapprovable_finding_stays_held_with_its_approval(tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    (_, result), _ = _release(tmp_path, ID2, _spec(a="0.9-r0"))
+    _store(tmp_path).set_approval(fingerprint(result.findings))
+    (status, _), _ = _release(tmp_path, ID3, _spec(a="0.9-r0"))
+    assert status == "held"
+
+
+def test_a_failed_switch_keeps_the_record_and_the_next_run_links_to_it(
+        tmp_path, line, monkeypatch):
+    line.fail_switch.add("hd51")
+    with pytest.raises(RuntimeError, match="Umschalten"):
+        _release(tmp_path, ID1, _spec())
+    assert _store(tmp_path).released_generation() == ID1
+    assert line.pointer == {}
+
+    # The next upload goes through the real rsync command line.
+    from tuxbox_release import feedpublish
+    commands = []
+    monkeypatch.setattr(feedpublish.subprocess, "run",
+                        lambda cmd, **kw: commands.append(cmd) or
+                        subprocess.CompletedProcess(cmd, 0, "", ""))
+
+    def upload(cfg, machine, build_id, source, previous):
+        feedpublish.upload_generation(cfg, machine, build_id, source, previous)
+        line.upload_generation(cfg, machine, build_id, source, previous)
+    monkeypatch.setattr("tuxbox_release.runner.upload_generation", upload)
+    line.fail_switch.clear()
+
+    (status, _), _ = _release(tmp_path, ID2, _spec())
+    assert status == "released"
+    assert line.uploads[-1] == ("hd51", ID2, ID1)
+    assert f"--link-dest=../{ID1}/" in commands[-1]
+    assert line.pointer == {"hd51": ID2}
+
+
+def test_an_approved_release_with_a_failed_switch_needs_no_new_approval(
+        tmp_path, line):
+    # The line still serves the old generation, which holds the package the
+    # approval let go; that must not bring the package back into the table.
+    _release(tmp_path, ID1, _spec())
+    (_, result), _ = _release(tmp_path, ID2, _spec(b=None))
+    _store(tmp_path).set_approval(fingerprint(result.findings))
+    line.fail_switch.add("hd51")
+    with pytest.raises(RuntimeError, match="Umschalten"):
+        _release(tmp_path, ID3, _spec(b=None))
+    line.fail_switch.clear()
+    (status, _), _ = _release(tmp_path, "20261104T060000Z", _spec(b=None))
+    assert status == "released"
+    assert _store(tmp_path).load_highwater()["b"]["gone"] is True
+
+
+def test_a_lost_local_state_is_rebuilt_from_the_published_line(tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    shutil.rmtree(_line_config(tmp_path).feed_state_dir)
+    (status, result), _ = _release(tmp_path, ID2, _spec(a="0.9-r0"))
+    assert status == "held" and result.findings[0].kind == "backwards"
+    assert _store(tmp_path).load_highwater()["a"]["version"] == "1.0-r0"
+
+
+def test_a_published_line_that_lags_behind_is_released_again(tmp_path, line):
+    # The local table already knows these versions (a release was recorded),
+    # but the line still serves something else: not "unchanged".
+    _release(tmp_path, ID1, _spec())
+    line.pointer.clear()
+    (status, _), _ = _release(tmp_path, ID2, _spec())
+    assert status == "released" and line.pointer == {"hd51": ID2}
+
+
+# --- a whole run with the feed line ------------------------------------------
+
+class LineRun:
+    """Whole runs over several machines with build and outside world faked."""
+
+    def __init__(self, tmp_path: Path, monkeypatch, machines=("hd51", "hd60")):
+        from tuxbox_release.collect import MachineArtifacts
+        self.tmp, self.mp = tmp_path, monkeypatch
+        cfg = _prepared_config(tmp_path, monkeypatch)
+        self.cfg = Config(**{**cfg.__dict__,
+                             "machines": tuple(Machine(m, m) for m in machines)})
+        self.line = FakeLine(tmp_path / "server")
+        self.line.install(monkeypatch)
+        self.specs = {m: _spec() for m in machines}
+        self.build_rc = {m: 0 for m in machines}
+        self.mails, self.issues, self.published, self.events = [], [], [], []
+        self.deploy: dict[str, Path] = {}
+
+        def build(cfg, machine, log_path, feed_url=""):
+            self.events.append(("build", machine.machine))
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text("NOTE: start\nERROR: do_compile failed "
+                                "GH_TOKEN=abc\n")
+            return self.build_rc[machine.machine]
+
+        def collect(cfg, machine, dest):
+            dest.mkdir(parents=True, exist_ok=True)
+            image = dest / f"tuxbox-image-{machine.machine}_multi.zip"
+            image.write_bytes(b"image " + machine.machine.encode())
+            # The image's package list follows the feed it was built with.
+            package_manifest = dest / f"img-{machine.machine}.tuxbox.manifest"
+            package_manifest.write_text("".join(
+                f"{entry['name']} {arch} {entry['version']}\n"
+                for arch, entries in self.specs[machine.machine].items()
+                for entry in entries))
+            return MachineArtifacts(machine=machine.machine,
+                                    image_version="4.0.35.501", assets=[image],
+                                    manifest={"git_hash": "deadbee"},
+                                    package_manifest=package_manifest,
+                                    package_sections={"a": "libs"},
+                                    deploy_ipk=self.deploy[machine.machine])
+
+        def publish(cfg, tag, notes, assets, commit, **kw):
+            self.published.append({"notes": notes, "assets": list(assets)})
+            return "https://github.invalid/release"
+
+        patches = {
+            "SHUTDOWN_MARKER": tmp_path / "shutdown",
+            "commit_is_published": lambda c, h: True,
+            "build_machine": build,
+            "collect_machine": collect,
+            "cleanup_tmpdir": lambda *a, **k: None,
+            "scan_build_log": lambda c, m, d: (None, 0),
+            "fetch_appimage": lambda r, t: None,
+            "keep_mirrored_objects": lambda cfg: (0, 0),
+            "verify_image_feed": lambda image, url, archs:
+                self.events.append(("image-feed", url, sorted(archs))),
+            "publish": publish,
+            "send_mail": lambda c, s, b: self.mails.append((s, b)),
+            "open_issue": lambda c, t, b, f: self.issues.append((t, b, f)),
+        }
+        for name, value in patches.items():
+            monkeypatch.setattr(f"tuxbox_release.runner.{name}", value)
+
+    def run(self, build_id: str, aborts: bool = False, **kw) -> int:
+        for machine, spec in self.specs.items():
+            self.deploy[machine] = make_feed(
+                self.tmp / "deploy" / build_id / machine / "ipk", spec)
+        self.mp.setattr("tuxbox_release.runner.new_build_id", lambda: build_id)
+        code = run(self.cfg, date(2026, 11, 1), **kw)
+        errors = [e.read_text() for e in self.cfg.runs_dir.glob("*/error.log")]
+        assert bool(errors) == aborts, errors
+        return code
+
+    def machines(self, build_id: str) -> dict:
+        return json.loads((self.cfg.state_dir / f"{build_id}.json")
+                          .read_text())["machines"]
+
+    def store(self, machine: str) -> FeedStore:
+        return FeedStore(self.cfg.feed_state_dir / machine)
+
+    def hold(self, machine: str, entry: dict) -> None:
+        """Give the machine's table a package the new feed contradicts."""
+        self.store(machine).save_highwater(entry)
+
+
+def _asset_names(published: dict) -> list[str]:
+    return sorted(a.name for a in published["assets"])
+
+
+def test_a_failed_upload_spares_the_other_machine(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.line.fail_upload.add("hd51")
+    assert lr.run(ID1) == 2
+    assert lr.line.pointer == {"hd60": ID1}
+    [release] = lr.published
+    assert _asset_names(release) == ["SHA256SUMS", "tuxbox-image-hd60_multi.zip"]
+    assert "hd51" not in (release["assets"][-1].read_text())
+    [(title, body, _)] = lr.issues
+    assert title == "[feed] hd51 fehlgeschlagen"
+    assert "Feed-Upload hd51 fehlgeschlagen" in body and ID1 in body
+    assert "feed-host" not in body, "the upload host went into a public issue"
+    assert str(tmp_path) not in body
+    machines = lr.machines(ID1)
+    assert machines["hd51"]["feed"] == "failed"
+    assert machines["hd60"]["feed"] == "released"
+    assert machines["hd60"]["generation"] == ID1
+    assert machines["hd60"]["changes"] == 3
+
+
+def test_a_held_machine_gets_no_image_release(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.hold("hd51", {"a": {"version": "9.0-r0", "sha256": "0" * 64,
+                           "filename": "a_9.0-r0_all.ipk",
+                           "architecture": "all"}})
+    assert lr.run(ID1) == 2
+    [release] = lr.published
+    assert _asset_names(release) == ["SHA256SUMS", "tuxbox-image-hd60_multi.zip"]
+    assert "hd51" in release["notes"], "the held machine is not named"
+    [(title, body, issue_fp)] = lr.issues
+    assert title == "[feed] hd51 angehalten"
+    assert "backwards" in body and "9.0-r0" in body and "1.0-r0" in body
+    assert "nicht freigebbar" in body and "tuxbox-release approve" not in body
+    machines = lr.machines(ID1)
+    assert machines["hd51"]["feed"] == "held"
+    assert machines["hd51"]["fingerprint"] == issue_fp
+    assert machines["hd51"]["findings"][0]["kind"] == "backwards"
+    assert machines["hd60"]["feed"] == "released"
+    # The held feed stays for diagnosis, the released one is gone.
+    feed_dir = lr.cfg.artifacts_dir / ID1 / "feed"
+    assert sorted(p.name for p in feed_dir.iterdir()) == ["hd51"]
+    # The archive holds what was published, nothing of the held machine.
+    archived = sorted(p.name for p in (lr.cfg.archive_root / ID1).iterdir())
+    assert "packages-hd51.txt" not in archived
+    assert not [name for name in archived if "hd51" in name], archived
+    assert {"SHA256SUMS", "tuxbox-image-hd60_multi.zip", "packages-hd60.txt",
+            "sections-hd60.txt"} <= set(archived)
+    from tuxbox_release.notes import previous_package_list
+    assert previous_package_list(lr.cfg.archive_root, "hd51") == {}
+
+
+def test_the_notes_of_a_held_machine_compare_with_its_last_release(
+        tmp_path, monkeypatch):
+    from tuxbox_release.notes import previous_package_list
+    lr = LineRun(tmp_path, monkeypatch)
+    assert lr.run(ID1) == 0
+    lr.specs["hd51"] = _spec(b=None)  # b vanished without approval: held
+    lr.specs["hd60"] = _spec(a="1.1-r0")
+    assert lr.run(ID2) == 2
+    assert lr.machines(ID2)["hd51"]["feed"] == "held"
+    # What the next run diffs hd51 against is the build boxes got in ID1.
+    assert previous_package_list(lr.cfg.archive_root, "hd51") == {
+        "a": "1.0-r0", "b": "1.0-r0", KERNEL: "4.10.12-r0"}
+    assert previous_package_list(lr.cfg.archive_root, "hd60")["a"] == "1.1-r0"
+
+    lr.specs["hd51"] = _spec(a="1.1-r0")
+    assert lr.run(ID3) == 0
+    # Against ID1 one package changed; against the held ID2 b would count
+    # as added.
+    notes = lr.published[-1]["notes"]
+    assert "| hd51 | 1 | 0 | 0 |" in notes, notes
+
+
+def test_a_held_approvable_machine_names_the_approval_command(tmp_path,
+                                                             monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    lr.hold("hd51", {"c": {"version": "1.0-r0", "sha256": "0" * 64,
+                           "filename": "c_1.0-r0_all.ipk",
+                           "architecture": "all"}})
+    lr.run(ID1, packages_only=True)
+    [(_, body, issue_fp)] = lr.issues
+    assert "vanished" in body
+    assert (f"tuxbox-release approve --machine hd51 --fingerprint {issue_fp}"
+            in body)
+
+
+def test_an_image_run_without_any_released_feed_publishes_nothing(
+        tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.line.fail_upload.update({"hd51", "hd60"})
+    assert lr.run(ID1) == 1
+    assert lr.issues[0][2] != lr.issues[1][2], "one issue per machine"
+    lr.run(ID2)
+    assert lr.issues[0][2] == lr.issues[2][2], "a recurring failure got a new issue"
+    lr.issues.clear()
+    assert lr.published == []
+    assert lr.mails and "Feed-Upload hd51" in lr.mails[-1][1]
+    assert not (lr.tmp / "archive" / ID1).exists()
+
+
+def test_an_image_run_releases_feeds_before_the_image(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    assert lr.run(ID1) == 0
+    assert lr.line.pointer == {"hd51": ID1, "hd60": ID1}
+    [release] = lr.published
+    assert "https://feed.example.org/ipk/4.0/" in release["notes"]
+    assert ("image-feed", "https://feed.example.org/ipk/4.0/hd51",
+            ["all", "hd51"]) in lr.events
+    assert not (lr.cfg.artifacts_dir / ID1 / "feed").exists()
+    assert (lr.cfg.archive_root / ID1).is_dir()
+    assert last_state(lr.cfg.state_dir, mode="image")["build_id"] == ID1
+
+
+def test_a_packages_only_run_never_releases_an_image(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    assert lr.run(ID1, packages_only=True) == 0
+    assert lr.published == []
+    assert lr.line.pointer == {"hd51": ID1, "hd60": ID1}
+    [(subject, body)] = lr.mails
+    assert subject.endswith(f"Paketlauf {ID1}")
+    assert "hd51: released" in body and f"Generation {ID1}" in body
+    assert "a (neu) -> 1.0-r0" in body
+    assert last_state(lr.cfg.state_dir)["mode"] == "packages"
+    assert not (lr.cfg.archive_root / ID1).exists()
+    assert not (lr.cfg.artifacts_dir / ID1).exists()
+
+    lr.mails.clear()
+    assert lr.run(ID2, packages_only=True) == 0
+    assert lr.published == [] and lr.mails == []
+    assert {m: e["feed"] for m, e in lr.machines(ID2).items()} == {
+        "hd51": "unchanged", "hd60": "unchanged"}
+    assert len(lr.line.uploads) == 2
+
+
+def test_a_packages_only_run_lists_the_changes(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    lr.run(ID1, packages_only=True)
+    lr.mails.clear()
+    lr.specs["hd51"] = _spec(
+        a="1.1-r0", extra=[{"name": f"p{n:02d}", "version": "1"}
+                           for n in range(45)])
+    assert lr.run(ID2, packages_only=True) == 0
+    [(_, body)] = lr.mails
+    assert "a 1.0-r0 -> 1.1-r0" in body
+    assert body.count(" -> ") == 40
+
+
+def test_a_held_machine_fails_a_packages_only_run(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.hold("hd51", {"a": {"version": "9.0-r0", "sha256": "0" * 64,
+                           "filename": "a_9.0-r0_all.ipk",
+                           "architecture": "all"}})
+    assert lr.run(ID1, packages_only=True) == 2
+    assert lr.published == []
+    [(_, body)] = lr.mails
+    assert "hd51: held" in body and "hd60: released" in body
+    # Only the held machine's staged feed survives the run.
+    root = lr.cfg.artifacts_dir / ID1
+    assert [p.relative_to(root).as_posix() for p in root.iterdir()] == ["feed"]
+    assert [p.name for p in (root / "feed").iterdir()] == ["hd51"]
+
+
+def test_a_packages_only_run_keeps_three_earlier_package_runs(tmp_path,
+                                                             monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    cfg = lr.cfg
+    old = [f"202610{day:02d}T060000Z" for day in range(1, 6)]
+    for build_id in old:
+        BuildState(cfg.state_dir, build_id, mode="packages")
+        (cfg.artifacts_dir / build_id / "feed" / "hd51").mkdir(parents=True)
+    BuildState(cfg.state_dir, "20260901T060000Z")  # an image run
+    (cfg.artifacts_dir / "20260901T060000Z" / "images").mkdir(parents=True)
+    (cfg.artifacts_dir / "20260801T060000Z").mkdir()  # no state file
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (cfg.artifacts_dir / "20260701T060000Z").symlink_to(outside)
+    BuildState(cfg.state_dir, "20260701T060000Z", mode="packages")
+
+    lr.run(ID1, packages_only=True)
+    assert sorted(p.name for p in cfg.artifacts_dir.iterdir()) == [
+        "20260701T060000Z", "20260801T060000Z", "20260901T060000Z",
+        *old[2:]]
+    assert outside.is_dir()
+
+
+def test_an_image_run_does_not_prune_package_runs(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    old = [f"202610{day:02d}T060000Z" for day in range(1, 6)]
+    for build_id in old:
+        BuildState(lr.cfg.state_dir, build_id, mode="packages")
+        (lr.cfg.artifacts_dir / build_id).mkdir(parents=True)
+    lr.run(ID1)
+    assert set(old) <= {p.name for p in lr.cfg.artifacts_dir.iterdir()}
+
+
+def test_a_failed_build_issue_carries_the_log_excerpt(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.build_rc["hd51"] = 1
+    assert lr.run(ID1) == 2
+    [(title, body, _)] = lr.issues
+    assert title == "[build] hd51 fehlgeschlagen"
+    assert "```\nERROR: do_compile failed GH_TOKEN=***\n```" in body
+    assert "abc" not in body
+    assert lr.line.pointer == {"hd60": ID1}
+
+
+def test_the_pr_database_is_saved_after_the_builds(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    backups = []
+    monkeypatch.setattr("tuxbox_release.runner.backup_pr_database",
+                        lambda cfg, build_id: backups.append(
+                            (build_id, list(lr.events))))
+    lr.run(ID1, packages_only=True)
+    assert [b[0] for b in backups] == [ID1]
+    assert ("build", "hd60") in backups[0][1]
+
+
+def test_no_pr_database_backup_without_an_authority(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    backups = []
+    monkeypatch.setattr("tuxbox_release.runner.backup_pr_database",
+                        lambda cfg, build_id: backups.append(build_id))
+    monkeypatch.setattr("tuxbox_release.runner.preflight",
+                        lambda cfg, require_feed=False: [])
+    lr.cfg = Config(**{**lr.cfg.__dict__, "pr_authority": ""})
+    lr.run(ID1, packages_only=True)
+    assert backups == []
+
+
+def test_sigterm_during_a_feed_release_stops_the_run(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+
+    def interrupted(*a):
+        raise runner_module.RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr("tuxbox_release.runner.release_feed", interrupted)
+    assert lr.run(ID1, aborts=True) == 1
+    assert lr.published == [] and lr.issues == []
+    assert "SIGTERM" in lr.mails[-1][1]
+
+
+# --- the checkout must be what the run claims to build -------------------------
+
+def _git_answers(monkeypatch, failing: str = "", submodules: str = ""):
+    calls = []
+
+    def fake(cmd, **kw):
+        calls.append(cmd)
+        joined = " ".join(cmd)
+        rc = 1 if failing and joined.startswith(failing) else 0
+        out = submodules if joined.startswith("git submodule status") else ""
+        if joined == "git rev-parse HEAD":
+            out = "deadbeef\n"
+        return subprocess.CompletedProcess(cmd, rc, out, "")
+    monkeypatch.setattr("tuxbox_release.runner.subprocess.run", fake)
+    return calls
+
+
+def test_a_failed_git_pull_stops_the_run_before_any_build(tmp_path,
+                                                          monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    monkeypatch.setattr("tuxbox_release.runner._update", _REAL_UPDATE)
+    _git_answers(monkeypatch, failing="git pull")
+    assert lr.run(ID1, aborts=True) == 1
+    assert not [e for e in lr.events if e[0] == "build"]
+    assert "git pull fehlgeschlagen" in lr.mails[-1][1]
+
+
+@pytest.mark.parametrize("line_start", ["+", "-", "U"])
+def test_submodules_off_their_pin_stop_the_run(tmp_path, monkeypatch,
+                                               line_start):
+    lr = LineRun(tmp_path, monkeypatch)
+    monkeypatch.setattr("tuxbox_release.runner._update", _REAL_UPDATE)
+    _git_answers(monkeypatch, submodules=(
+        " 1111111 poky (heads/kirkstone)\n"
+        f"{line_start}2222222 meta-tuxbox (heads/master)\n"))
+    assert lr.run(ID1, aborts=True) == 1
+    assert not [e for e in lr.events if e[0] == "build"]
+    assert "Submodule passen nicht zum Stand" in lr.mails[-1][1]
+
+
+def test_a_clean_checkout_reports_its_commit(tmp_path, monkeypatch):
+    calls = _git_answers(monkeypatch,
+                         submodules=" 1111111 poky (heads/kirkstone)\n")
+    cfg = make_config(tmp_path)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    assert _REAL_UPDATE(cfg, run_dir) == "deadbeef"
+    assert [c[:3] for c in calls] == [
+        ["git", "pull", "--rebase"], ["git", "submodule", "update"],
+        ["git", "submodule", "status"], ["git", "rev-parse", "HEAD"]]

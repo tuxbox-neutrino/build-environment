@@ -50,3 +50,45 @@ def test_the_mail_subject_names_the_host_at_runtime(monkeypatch):
     monkeypatch.setattr("tuxbox_release.notify.socket.gethostname",
                         lambda: "somehost")
     assert mail_subject("Monatsbuild fehlt") == "somehost: Monatsbuild fehlt"
+
+
+def test_the_log_excerpt_keeps_only_error_lines(tmp_path):
+    from tuxbox_release.notify import log_excerpt
+    log = tmp_path / "hd51.log"
+    log.write_text("NOTE: Running task 1 of 9\n"
+                   "ERROR: linux-tuxbox-4.10.12-r0 do_compile: oe_runmake failed\n"
+                   "WARNING: something minor\n"
+                   "  ERROR: indented, not a bitbake error line\n"
+                   "ERROR: Task (linux-tuxbox.bb:do_compile) failed\n")
+    assert log_excerpt(log) == (
+        "ERROR: linux-tuxbox-4.10.12-r0 do_compile: oe_runmake failed\n"
+        "ERROR: Task (linux-tuxbox.bb:do_compile) failed")
+
+
+def test_the_log_excerpt_masks_secrets(tmp_path):
+    from tuxbox_release.notify import log_excerpt
+    log = tmp_path / "hd51.log"
+    log.write_text("ERROR: env GH_TOKEN=abc failed\n"
+                   "ERROR: Password: hunter2 rejected\n"
+                   "ERROR: api_key=k1 secret:s2 passwd = p3\n")
+    excerpt = log_excerpt(log)
+    for secret in ("abc", "hunter2", "k1", "s2", "p3"):
+        assert secret not in excerpt
+    assert "GH_TOKEN=***" in excerpt and "Password: ***" in excerpt
+
+
+def test_the_log_excerpt_is_short(tmp_path):
+    from tuxbox_release.notify import log_excerpt
+    log = tmp_path / "hd51.log"
+    log.write_text("".join(f"ERROR: line {n} {'x' * 400}\n" for n in range(30)))
+    lines = log_excerpt(log, limit=5).splitlines()
+    assert [line.split()[2] for line in lines] == ["25", "26", "27", "28", "29"]
+    assert all(len(line) == 300 for line in lines)
+
+
+def test_the_log_excerpt_of_a_missing_or_clean_log_is_empty(tmp_path):
+    from tuxbox_release.notify import log_excerpt
+    assert log_excerpt(tmp_path / "missing.log") == ""
+    clean = tmp_path / "clean.log"
+    clean.write_text("NOTE: Tasks Summary: all succeeded\n")
+    assert log_excerpt(clean) == ""

@@ -423,6 +423,16 @@ def test_a_pointer_to_another_generation_with_the_same_indexes_is_refused(
         verify_pointer_online(cfg, "hd51", BUILD_ID, source)
 
 
+def test_a_pointer_that_serves_an_older_table_is_refused(tmp_path, server):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_pointer(line, source)
+    (served / "highwater.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError,
+                       match="^Feed hd51/highwater.json: Inhalt weicht ab$"):
+        verify_pointer_online(cfg, "hd51", BUILD_ID, source)
+
+
 def test_a_pointer_without_line_json_is_refused(tmp_path, server):
     cfg, line, _ = server
     source = _source(tmp_path)
@@ -481,27 +491,39 @@ def test_a_generation_the_server_does_not_have_may_be_uploaded(tmp_path,
                                                                server):
     cfg, line, _ = server
     _serve_pointer(line, _source(tmp_path))  # BUILD_ID exists, this does not
-    require_new_generation(cfg, "hd51", "20270103T030000Z")
+    require_new_generation(cfg, "hd51", "20270103T030000Z", ARCHS)
 
 
-@pytest.mark.parametrize("keep", ["line.json", "highwater.json"])
+def test_a_generation_with_only_package_files_may_be_uploaded_again(
+        tmp_path, server):
+    # An upload that stopped before any index left nothing a box can read.
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    partial = line / ".gen" / "hd51" / BUILD_ID / "all"
+    partial.mkdir(parents=True)
+    shutil.copy(source / "all" / "pkg-all_1.0_all.ipk", partial)
+    require_new_generation(cfg, "hd51", BUILD_ID, ARCHS)
+
+
+@pytest.mark.parametrize("keep", ["line.json", "highwater.json",
+                                  "hd51/Packages.gz"])
 def test_a_generation_the_server_has_is_never_uploaded_again(tmp_path, server,
                                                              keep):
     cfg, line, _ = server
-    served = _serve_generation(line, _source(tmp_path))
-    for name in ("line.json", "highwater.json"):
-        if name != keep:
-            (served / name).unlink()
+    source = _source(tmp_path)
+    generation = line / ".gen" / "hd51" / BUILD_ID
+    (generation / keep).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(source / keep, generation / keep)
     with pytest.raises(RuntimeError, match=(
             f"^Generation {BUILD_ID} gibt es auf dem Server schon$")):
-        require_new_generation(cfg, "hd51", BUILD_ID)
+        require_new_generation(cfg, "hd51", BUILD_ID, ARCHS)
 
 
 def test_a_server_error_does_not_count_as_a_new_generation(tmp_path, server):
     cfg, _, handler = server
     handler.status_for = {"/highwater.json": 503}
     with pytest.raises(RuntimeError, match="503"):
-        require_new_generation(cfg, "hd51", BUILD_ID)
+        require_new_generation(cfg, "hd51", BUILD_ID, ARCHS)
 
 
 def test_every_package_of_the_line_is_reachable(tmp_path, server):

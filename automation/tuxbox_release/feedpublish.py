@@ -377,8 +377,9 @@ def verify_pointer_online(cfg: Config, machine: str, build_id: str,
                           source: Path) -> None:
     """Prove the line's pointer now serves generation build_id.
 
-    The indexes must be those of source and line.json must name build_id:
-    another generation can carry the very same indexes.
+    The indexes and highwater.json must be those of source and line.json
+    must name build_id: another generation can carry the very same
+    indexes.
     """
     base = image_feed_url(cfg, machine)
     server = _Server(base, machine)
@@ -387,6 +388,10 @@ def verify_pointer_online(cfg: Config, machine: str, build_id: str,
             index = arch_dir / "Packages.gz"
             _same_content(server, _path(base, arch_dir.name, index.name),
                           index, f"{machine}/{arch_dir.name}/{index.name}")
+        table = source / "highwater.json"
+        if table.is_file():
+            _same_content(server, _path(base, table.name), table,
+                          f"{machine}/{table.name}")
         where = f"{machine}/line.json"
         _, body = _fetch(server, "GET", _path(base, "line.json"), where)
         serving = _checked_line(body, where)["generation"]
@@ -474,21 +479,27 @@ def published_highwater(cfg: Config, machine: str) -> dict[str, dict] | None:
     return None if found is None else _checked_table(found[1], where)
 
 
-def require_new_generation(cfg: Config, machine: str, build_id: str) -> None:
+def require_new_generation(cfg: Config, machine: str, build_id: str,
+                           architectures: Iterable[str]) -> None:
     """Refuse a generation id the server already has.
 
     A generation is written once: uploading into an existing one could
     change, file by file, what the pointer may already serve. Its
-    line.json and highwater.json must both be missing (404).
+    line.json, its highwater.json and the Packages.gz of every one of
+    architectures must all be missing (404). Package files alone are what
+    an upload leaves that stopped before any index; a box reads nothing
+    there.
     """
     if not _GENERATION.fullmatch(build_id):
         raise RuntimeError(f"Generation {build_id!r}: ungueltige Kennung")
+    names = [("line.json",), ("highwater.json",),
+             *((arch, "Packages.gz") for arch in sorted(set(architectures)))]
     base = generation_url(cfg, machine, build_id)
     server = _Server(base, machine)
     try:
-        for name in ("line.json", "highwater.json"):
-            if _fetch(server, "GET", _path(base, name),
-                      f"{machine}/{build_id}/{name}",
+        for parts in names:
+            if _fetch(server, "GET", _path(base, *parts),
+                      f"{machine}/{build_id}/{'/'.join(parts)}",
                       missing_ok=True) is not None:
                 raise RuntimeError(
                     f"Generation {build_id} gibt es auf dem Server schon")

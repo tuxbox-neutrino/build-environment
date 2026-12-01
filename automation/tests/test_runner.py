@@ -145,6 +145,9 @@ def _prepared_config(tmp_path: Path, monkeypatch) -> Config:
     cfg.tmp_root.mkdir(parents=True)
     cfg.archive_root.mkdir(parents=True)
     monkeypatch.setattr("tuxbox_release.runner.free_gb", lambda path: 500)
+    # No docker in tests: there is never a leftover container.
+    monkeypatch.setattr("tuxbox_release.runner.remove_container",
+                        lambda machine: True)
     monkeypatch.setattr("tuxbox_release.runner._update",
                         lambda cfg, run_dir: "deadbeef")
     monkeypatch.setattr("tuxbox_release.runner.backup_pr_database",
@@ -687,11 +690,23 @@ def test_a_build_id_older_than_the_served_generation_is_refused(tmp_path,
 def test_a_generation_the_server_already_has_is_never_uploaded(tmp_path,
                                                                line):
     _release(tmp_path, ID1, _spec())
-    (line.root / "hd51" / ID2).mkdir()  # left there by an earlier attempt
+    left = line.root / "hd51" / ID2 / "all"  # an earlier attempt's index
+    left.mkdir(parents=True)
+    (left / "Packages.gz").write_bytes(b"index")
     with pytest.raises(RuntimeError, match=(
             f"^Generation {ID2} gibt es auf dem Server schon$")):
         _release(tmp_path, ID2, _spec(a="1.1-r0"))
     assert len(line.uploads) == 1 and line.pointer == {"hd51": ID1}
+
+
+def test_a_generation_with_only_package_files_is_uploaded_again(tmp_path,
+                                                                line):
+    _release(tmp_path, ID1, _spec())
+    left = line.root / "hd51" / ID2 / "all"
+    left.mkdir(parents=True)
+    (left / "a_1.1-r0_all.ipk").write_bytes(b"part of a stopped upload")
+    assert _release(tmp_path, ID2, _spec(a="1.1-r0"))[0][0] == "released"
+    assert line.pointer == {"hd51": ID2}
 
 
 def test_a_switch_that_happened_despite_its_error_is_released(tmp_path, line):
@@ -1417,6 +1432,109 @@ def test_a_feed_failed_after_its_record_names_the_recorded_generation(
     assert "generation" not in entry
     [(_, body)] = lr.mails
     assert f"aufgezeichnete Generation {ID1}" in body
+
+
+@pytest.mark.parametrize("failure", ["build", "feed", "held"])
+def test_a_failing_issue_does_not_stop_the_other_machines(tmp_path,
+                                                          monkeypatch, capsys,
+                                                          failure):
+    lr = LineRun(tmp_path, monkeypatch)
+    if failure == "build":
+        lr.build_rc["hd51"] = 1
+    elif failure == "feed":
+        lr.line.fail_upload.add("hd51")
+    else:
+        lr.hold("hd51", {"a": {"version": "9.0-r0", "sha256": "0" * 64,
+                               "filename": "a_9.0-r0_all.ipk",
+                               "architecture": "all"}})
+
+    def broken(cfg, title, body, key):
+        if "hd51" in title:
+            raise OSError(2, "No such file or directory", "gh")
+        lr.issues.append((title, body, key))
+    monkeypatch.setattr("tuxbox_release.runner.open_issue", broken)
+    assert lr.run(ID1) == 2
+    assert lr.line.pointer == {"hd60": ID1}
+    [release] = lr.published
+    assert _asset_names(release) == ["SHA256SUMS", "tuxbox-image-hd60_multi.zip"]
+    [error] = lr.machines(ID1)["hd51"]["notification_errors"]
+    assert "hd51" in error and "No such file or directory" in error
+    assert error in lr.mails[-1][1]
+    assert error in capsys.readouterr().err
+
+
+def test_a_failing_log_issue_stays_with_its_released_machine(tmp_path,
+                                                             monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    monkeypatch.setattr("tuxbox_release.runner.scan_build_log",
+                        lambda cfg, machine, dest: (None, 2))
+
+    def broken(cfg, title, body, key):
+        raise OSError(2, "No such file or directory", "gh")
+    monkeypatch.setattr("tuxbox_release.runner.open_issue", broken)
+    assert lr.run(ID1) == 0
+    entry = lr.machines(ID1)["hd51"]
+    assert entry["status"] == "ok" and entry["feed"] == "released"
+    [error] = entry["notification_errors"]
+    assert "[build-log-critical] hd51" in error
+    assert error in lr.mails[-1][1]
+
+
+def test_a_mail_that_cannot_be_sent_is_kept_in_the_run_state(tmp_path,
+                                                             monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+
+    def broken(cfg, subject, body):
+        raise OSError(2, "No such file or directory", "msmtp")
+    monkeypatch.setattr("tuxbox_release.runner.send_mail", broken)
+    assert lr.run(ID1, packages_only=True) == 0
+    state = last_state(lr.cfg.state_dir)
+    assert "msmtp" in state["mail_errors"][0]
+    assert lr.line.pointer == {"hd51": ID1}
+
+
+def test_sigterm_while_reporting_still_ends_the_run(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.build_rc["hd51"] = 1
+
+    def interrupted(cfg, title, body, key):
+        raise runner_module.RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr("tuxbox_release.runner.open_issue", interrupted)
+    assert lr.run(ID1, aborts=True) == 1
+    assert lr.line.pointer == {}
+
+
+def test_a_leftover_container_goes_before_the_space_check(tmp_path,
+                                                          monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    events = []
+    monkeypatch.setattr("tuxbox_release.runner.remove_container",
+                        lambda machine: events.append(
+                            ("remove", machine.machine)) or True)
+    monkeypatch.setattr("tuxbox_release.runner.free_gb",
+                        lambda path: events.append(("space", path)) or 500)
+    assert lr.run(ID1) == 0
+    tmp = lr.cfg.tmp_root
+    assert events[-4:] == [("remove", "hd51"), ("space", tmp),
+                           ("remove", "hd60"), ("space", tmp)]
+
+
+def test_a_container_that_stays_fails_its_machine_and_keeps_its_tmpdir(
+        tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    cleaned = []
+    monkeypatch.setattr("tuxbox_release.runner.remove_container",
+                        lambda machine: machine.machine != "hd51")
+    monkeypatch.setattr("tuxbox_release.runner.cleanup_tmpdir",
+                        lambda cfg, machine: cleaned.append(machine.machine))
+    assert lr.run(ID1) == 2
+    entry = lr.machines(ID1)["hd51"]
+    assert entry["status"] == "failed"
+    assert entry["reason"] == ("Container tuxbox-build-hd51 laeuft noch und "
+                               "liess sich nicht entfernen")
+    assert cleaned == ["hd60"]
+    assert ("build", "hd51") not in lr.events
+    assert lr.line.pointer == {"hd60": ID1}
 
 
 # --- published releases stay whole ---------------------------------------------

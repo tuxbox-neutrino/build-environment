@@ -363,27 +363,33 @@ def test_failed_switch_removes_the_new_index_copy(tmp_path, monkeypatch):
 
 def test_an_exception_right_after_the_switch_keeps_the_new_state(
         tmp_path, monkeypatch):
-    # A signal can arrive between the switch of current and the end of
-    # record; the cleanup must not take the state current now selects.
+    # A signal can arrive the moment current is renamed into place; the
+    # cleanup must not take the state current now selects.
     store = FeedStore(tmp_path / "store")
     _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
     staged_b, feed_b = _staged(tmp_path, "B", {ARCH: _pkgs(("foo", "2.0"))})
-    states = store.root / "released.d"
-    real = feedstore._sync_dir
+    real = os.replace
 
-    def interrupted(path):
-        if Path(path) == states:  # the sync that follows the switch
+    def interrupted(src, dst):
+        real(src, dst)
+        if Path(dst).name == "current":
             raise RuntimeError("SIGTERM erhalten, Lauf abgebrochen")
-        real(path)
-    monkeypatch.setattr(feedstore, "_sync_dir", interrupted)
+    monkeypatch.setattr(feedstore.os, "replace", interrupted)
     with pytest.raises(RuntimeError, match="SIGTERM"):
         store.record("B", staged_b, feed_b, DAY0)
+    monkeypatch.setattr(feedstore.os, "replace", real)
 
-    monkeypatch.setattr(feedstore, "_sync_dir", real)
     again = FeedStore(store.root)
     assert again.released_generation() == "B"
     assert _tree(again.released_dir) == _tree(staged_b)
-    assert again.generation_indexes("B") is not None
+    # The index copy gets its name only after the switch: B was not given
+    # one, so a rollback to exactly B is refused as unknown.
+    assert again.generation_indexes("B") is None
+    assert not [p for p in (store.root / "generations").iterdir()
+                if p.name.startswith(".")]
+    staged_c, feed_c = _staged(tmp_path, "C", {ARCH: _pkgs(("foo", "3.0"))})
+    again.record("C", staged_c, feed_c, DAY0)
+    assert again.released_generation() == "C"
 
 
 def test_record_flushes_before_it_switches(tmp_path, monkeypatch):

@@ -1,10 +1,12 @@
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from tuxbox_release.build import (container_command, cleanup_tmpdir,
                                   build_machine, mirror_is_usable,
                                   mounted_types, mounted_type,
-                                  keep_mirrored_objects)
+                                  keep_mirrored_objects, remove_container)
 from tuxbox_release.config import Config, Machine
 
 
@@ -203,23 +205,49 @@ def test_an_aborted_build_takes_its_container_with_it(tmp_path, monkeypatch):
         f"the container was left running: {calls}"
 
 
-def test_a_build_removes_a_leftover_container_before_it_starts(tmp_path,
-                                                               monkeypatch):
-    # A killed runner leaves its container running; starting beside it
-    # fails on the name, and the failure branch would then delete the
-    # TMPDIR that container still uses.
-    cfg = _local_config(tmp_path)
+def _docker(monkeypatch, left: str, ps_rc: int = 0) -> list:
+    """docker as remove_container sees it; left is what ps still lists."""
     calls: list = []
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0)
-
+        out = left if cmd[:2] == ["docker", "ps"] else ""
+        rc = ps_rc if cmd[:2] == ["docker", "ps"] else 0
+        return subprocess.CompletedProcess(cmd, rc, out, "")
     monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
-    build_machine(cfg, Machine("hd51", "mutant51"), tmp_path / "hd51.log")
-    assert [cmd[:3] for cmd in calls] == [["docker", "rm", "-f"],
-                                          ["docker", "run", "--rm"]]
-    assert calls[0][3] == "tuxbox-build-hd51"
+    return calls
+
+
+def test_a_container_that_is_gone_after_removal_counts_as_removed(
+        monkeypatch):
+    calls = _docker(monkeypatch, left="")
+    assert remove_container(Machine("hd51", "mutant51")) is True
+    assert calls == [["docker", "rm", "-f", "tuxbox-build-hd51"],
+                     ["docker", "ps", "-aq", "--filter",
+                      "name=^/tuxbox-build-hd51$"]]
+
+
+@pytest.mark.parametrize("left, ps_rc", [("3f2a1b\n", 0), ("", 1)])
+def test_a_container_still_there_or_unknown_is_not_removed(monkeypatch, left,
+                                                           ps_rc):
+    _docker(monkeypatch, left=left, ps_rc=ps_rc)
+    assert remove_container(Machine("hd51", "mutant51")) is False
+
+
+def test_a_missing_docker_cannot_say_and_is_not_removed(monkeypatch):
+    def no_docker(cmd, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "docker")
+    monkeypatch.setattr("tuxbox_release.build.subprocess.run", no_docker)
+    assert remove_container(Machine("hd51", "mutant51")) is False
+
+
+def test_a_build_starts_its_container_without_removing_first(tmp_path,
+                                                            monkeypatch):
+    # The runner removes a leftover before the machine's space check.
+    calls = _docker(monkeypatch, left="")
+    build_machine(_local_config(tmp_path), Machine("hd51", "mutant51"),
+                  tmp_path / "hd51.log")
+    assert [cmd[:2] for cmd in calls] == [["docker", "run"]]
 
 
 def test_an_idle_trigger_is_woken_before_giving_up(tmp_path, monkeypatch):

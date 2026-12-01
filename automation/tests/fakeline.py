@@ -35,8 +35,13 @@ class FakeLine:
             monkeypatch.setattr(f"tuxbox_release.runner.{name}",
                                 getattr(self, name))
 
-    def require_new_generation(self, cfg, machine, build_id):
-        if (self.root / machine / build_id).exists():
+    def require_new_generation(self, cfg, machine, build_id, architectures):
+        # As the production probe: the records and every architecture's
+        # index must be missing; package files alone do not count.
+        generation = self.root / machine / build_id
+        names = ["line.json", "highwater.json",
+                 *(f"{arch}/Packages.gz" for arch in architectures)]
+        if any((generation / name).exists() for name in names):
             raise RuntimeError(
                 f"Generation {build_id} gibt es auf dem Server schon")
 
@@ -52,7 +57,9 @@ class FakeLine:
             raise RuntimeError(f"Feed-Upload {machine} fehlgeschlagen (23): "
                                f"{source} -> {cfg.feed_dest}4.0/.gen/"
                                f"{build_id}: Permission denied")
-        shutil.copytree(source, self.root / machine / build_id)
+        # rsync writes into what a stopped upload left.
+        shutil.copytree(source, self.root / machine / build_id,
+                        dirs_exist_ok=True)
 
     def verify_generation_online(self, cfg, machine, build_id, source):
         served = self.root / machine / build_id
@@ -73,6 +80,11 @@ class FakeLine:
         if line is None or line["generation"] != build_id:
             raise RuntimeError(f"Feed {machine}: der Zeiger bedient nicht "
                                f"{build_id}")
+        table = source / "highwater.json"
+        if table.is_file() and (self.served(machine) / table.name
+                                ).read_bytes() != table.read_bytes():
+            raise RuntimeError(f"Feed {machine}/highwater.json: Inhalt "
+                               f"weicht ab")
 
     def verify_line_online(self, cfg, machine, feed):
         served = self.served(machine)

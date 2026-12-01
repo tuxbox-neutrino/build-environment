@@ -97,6 +97,13 @@ class BuildState:
         data["machines"].setdefault(machine, {}).update(extra)
         self._write(data)
 
+    def append(self, key: str, text: str, machine: str = "") -> None:
+        """Add text to the list key of the run, or of machine's entry."""
+        data = self._read_raw()
+        entry = data["machines"].setdefault(machine, {}) if machine else data
+        entry.setdefault(key, []).append(text)
+        self._write(data)
+
 
 def run_mode(state: dict) -> str:
     """The kind of run a state describes; files without the key are image runs."""

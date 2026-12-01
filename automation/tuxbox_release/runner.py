@@ -6,13 +6,14 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import traceback
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
-from .build import (build_machine, cleanup_tmpdir, free_gb,
-                    keep_mirrored_objects)
+from .build import (build_machine, cleanup_tmpdir, container_name, free_gb,
+                    keep_mirrored_objects, remove_container)
 from .collect import (MachineArtifacts, archive_release, collect_machine,
                       scan_build_log, write_sha256sums)
 from .config import Config
@@ -207,6 +208,39 @@ def _public(cfg: Config, text: str) -> str:
     return text
 
 
+def _report_issue(cfg: Config, state: BuildState, unreported: list[str],
+                  machine: str, title: str, body: str, key: str) -> None:
+    """Open or update an issue; an error of its own does not stop the run.
+
+    The error is printed, recorded with the machine in the run state and
+    added to unreported for the run's mail. RunAborted still ends the run.
+    """
+    try:
+        open_issue(cfg, title, body, key)
+    except RunAborted:
+        raise
+    except Exception as exc:
+        text = mask_credentials(f'Issue "{title}" liess sich nicht anlegen: '
+                                f'{exc}')
+        print(text, file=sys.stderr)
+        state.append("notification_errors", text, machine=machine)
+        unreported.append(text)
+
+
+def _report_mail(cfg: Config, state: BuildState, subject: str,
+                 body: str) -> None:
+    """Send a mail; an error of its own is printed and kept in the state."""
+    try:
+        send_mail(cfg, subject, body)
+    except RunAborted:
+        raise
+    except Exception as exc:
+        text = mask_credentials(f'Mail "{subject}" liess sich nicht senden: '
+                                f'{exc}')
+        print(text, file=sys.stderr)
+        state.append("mail_errors", text)
+
+
 def _run_phases(cfg: Config, today: date, state: BuildState,
                 run_dir: Path, build_id: str, dry_run: bool,
                 keep_draft: bool, packages_only: bool = False) -> int:
@@ -217,8 +251,10 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     """
     kind = "Paketlauf" if packages_only else "Monatsbuild"
     state.start("preflight")
-    # What could not be removed; reported, never a reason to stop.
+    # What could not be removed and which reports failed; both go into
+    # the run's mail, neither is a reason to stop.
     cleanup: list[str] = []
+    unreported: list[str] = []
     if packages_only:
         # Daily runs would otherwise fill the disk with images nobody
         # needs. Before the space check: their leftovers may be what
@@ -229,8 +265,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         _note_cleanup(run_dir, cleanup)
         state.finish("preflight", "failed", problems=problems,
                      **_cleanup_state(cleanup))
-        send_mail(cfg, mail_subject(f"{kind} nicht gestartet"),
-                  "\n".join(problems + _cleanup_lines(cleanup)))
+        _report_mail(cfg, state, mail_subject(f"{kind} nicht gestartet"),
+                     "\n".join(problems + _cleanup_lines(cleanup)))
         return 1
     state.finish("preflight", "ok")
 
@@ -243,7 +279,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                    f"gh release create --target wuerde ihn ablehnen. "
                    f"Erst pushen, dann den Lauf wiederholen.")
         state.finish("update", "failed", commit=commit, problem=problem)
-        send_mail(cfg, mail_subject(f"{kind} nicht gestartet"), problem)
+        _report_mail(cfg, state, mail_subject(f"{kind} nicht gestartet"),
+                     problem)
         return 1
     state.finish("update", "ok", commit=commit)
 
@@ -263,6 +300,19 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         if dry_run:
             state.machine_result(machine.machine, "skipped (dry-run)")
             continue
+        # A runner that was killed leaves its container building. It goes
+        # before the space check, since its TMPDIR may be what fills the
+        # disk; one that stays keeps its TMPDIR.
+        if not remove_container(machine):
+            failed.append(machine)
+            reason = (f"Container {container_name(machine)} laeuft noch und "
+                      f"liess sich nicht entfernen")
+            state.machine_result(machine.machine, "failed", reason=reason)
+            _report_issue(cfg, state, unreported, machine.machine,
+                          f"[build] {machine.machine} fehlgeschlagen",
+                          f"Lauf `{build_id}`: {reason}.",
+                          issue_fingerprint(machine.machine, reason))
+            continue
         if free_gb(cfg.tmp_root) < MIN_FREE_GB:
             failed.append(machine)
             state.machine_result(machine.machine, "skipped",
@@ -280,9 +330,10 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
             excerpt = log_excerpt(log_path)
             if excerpt:
                 body += f"\n\n{_fenced(excerpt)}"
-            open_issue(cfg, f"[build] {machine.machine} fehlgeschlagen",
-                       _public(cfg, body),
-                       issue_fingerprint(machine.machine, reason))
+            _report_issue(cfg, state, unreported, machine.machine,
+                          f"[build] {machine.machine} fehlgeschlagen",
+                          _public(cfg, body),
+                          issue_fingerprint(machine.machine, reason))
             cleanup_tmpdir(cfg, machine)
             continue
 
@@ -301,18 +352,6 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         # with a released image, but not into the release: nobody flashes
         # a log scan.
         report, criticals = scan_build_log(cfg, machine, artefact_dir)
-        if criticals:
-            reason = f"{criticals} kritische Logfunde"
-            where = (f"Der Bericht liegt auf dem Build-Host unter `{report}`"
-                     if report else "Einen Bericht hat der Scanner nicht "
-                                    "geschrieben")
-            open_issue(cfg, f"[build-log-critical] {machine.machine}",
-                       _public(cfg, f"Lauf `{build_id}`: {reason}. {where}. "
-                                    f"Ins Archiv kommt er nur, wenn das Image "
-                                    f"von {machine.machine} veroeffentlicht "
-                                    f"wird; ein Paketlauf loescht ihn an "
-                                    f"seinem Ende."),
-                       issue_fingerprint(machine.machine, reason))
 
         packages = read_package_list(result.package_manifest) \
             if result.package_manifest else {}
@@ -334,6 +373,19 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         state.machine_result(machine.machine, "ok",
                              image_version=result.image_version,
                              criticals=criticals)
+        if criticals:
+            reason = f"{criticals} kritische Logfunde"
+            where = (f"Der Bericht liegt auf dem Build-Host unter `{report}`"
+                     if report else "Einen Bericht hat der Scanner nicht "
+                                    "geschrieben")
+            _report_issue(cfg, state, unreported, machine.machine,
+                          f"[build-log-critical] {machine.machine}",
+                          _public(cfg, f"Lauf `{build_id}`: {reason}. "
+                                       f"{where}. Ins Archiv kommt er nur, "
+                                       f"wenn das Image von {machine.machine} "
+                                       f"veroeffentlicht wird; ein Paketlauf "
+                                       f"loescht ihn an seinem Ende."),
+                          issue_fingerprint(machine.machine, reason))
         cleanup_tmpdir(cfg, machine)
 
     # Whatever came from a mirror is only linked; copy it, so next month
@@ -353,8 +405,11 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                  dry_run=dry_run,
                  kept_from_mirror=kept[0], left_linked=kept[1])
     if not built and not dry_run:
-        send_mail(cfg, mail_subject(f"{kind} komplett fehlgeschlagen"),
-                  f"Kein Image gebaut. Lauf {build_id}, Logs in {run_dir}.")
+        _report_mail(cfg, state,
+                     mail_subject(f"{kind} komplett fehlgeschlagen"),
+                     "\n".join([f"Kein Image gebaut. Lauf {build_id}, Logs "
+                                f"in {run_dir}.",
+                                *_unreported_lines(unreported)]))
         return 1
 
     state.start("collect")
@@ -363,7 +418,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
 
     state.start("publish")
     feeds = {} if dry_run else _release_feeds(cfg, build_id, feed_dir,
-                                              results, today, state, staging)
+                                              results, today, state, staging,
+                                              unreported)
     cleanup += _drop_staged_feeds(feed_dir, feeds)
     feed_status = {machine: status for machine, (status, _) in feeds.items()}
     build_failed = [m.machine for m in failed]
@@ -375,10 +431,10 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                      **_cleanup_state(cleanup))
         state.start("finish")
         if (any(status != "unchanged" for status in feed_status.values())
-                or build_failed or cleanup):
-            send_mail(cfg, mail_subject(f"Paketlauf {build_id}"),
-                      _packages_mail(build_id, feeds, build_failed, state,
-                                     cleanup))
+                or build_failed or cleanup or unreported):
+            _report_mail(cfg, state, mail_subject(f"Paketlauf {build_id}"),
+                         _packages_mail(build_id, feeds, build_failed, state,
+                                        cleanup, unreported))
         if should_power_off(dry_run, keep_draft):
             SHUTDOWN_MARKER.touch()
         state.finish("finish", "ok")
@@ -397,10 +453,11 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         _note_cleanup(run_dir, cleanup)
         state.finish("publish", "failed", feed=feed_status,
                      **_cleanup_state(cleanup))
-        send_mail(cfg, mail_subject("Monatsbuild ohne Release"),
-                  "\n".join([f"Lauf {build_id}: kein Feed freigegeben, daher "
-                             f"kein Release.", "", _feed_summary(state),
-                             *_cleanup_lines(cleanup)]))
+        _report_mail(cfg, state, mail_subject("Monatsbuild ohne Release"),
+                     "\n".join([f"Lauf {build_id}: kein Feed freigegeben, "
+                                f"daher kein Release.", "",
+                                _feed_summary(state), *_cleanup_lines(cleanup),
+                                *_unreported_lines(unreported)]))
         return 1
 
     assets: list[Path] = [a for r in ok_results for a in r.assets]
@@ -417,8 +474,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     if release is not None and release.state == "unknown":
         return _leave_release(
             cfg, state, run_dir, build_id, tag, feed_status, cleanup,
-            keep_draft, f"das Release {tag} liess sich nicht abfragen "
-                        f"({release.error})",
+            unreported, keep_draft,
+            f"das Release {tag} liess sich nicht abfragen ({release.error})",
             release_lookup_failed=release.error)
     kept_for = (foreign_machines(cfg, release,
                                  [r.machine for r in ok_results])
@@ -426,9 +483,9 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     if kept_for:
         return _leave_release(
             cfg, state, run_dir, build_id, tag, feed_status, cleanup,
-            keep_draft, f"das veroeffentlichte Release {tag} enthaelt Images "
-                        f"von {', '.join(kept_for)}, die dieser Lauf nicht "
-                        f"veroeffentlicht",
+            unreported, keep_draft,
+            f"das veroeffentlichte Release {tag} enthaelt Images von "
+            f"{', '.join(kept_for)}, die dieser Lauf nicht veroeffentlicht",
             release_kept_for=kept_for)
     notes = render_notes(ok_results, tag,
                          {r.machine: diffs[r.machine] for r in ok_results
@@ -457,9 +514,10 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                f"Fehlgeschlagen: {build_failed}\n")
     if feeds:
         summary += f"\n{_feed_summary(state)}\n"
-    if cleanup:
-        summary += "\n".join(_cleanup_lines(cleanup)) + "\n"
-    send_mail(cfg, mail_subject(f"Monatsbuild {tag}"), summary)
+    extra_lines = _cleanup_lines(cleanup) + _unreported_lines(unreported)
+    if extra_lines:
+        summary += "\n".join(extra_lines) + "\n"
+    _report_mail(cfg, state, mail_subject(f"Monatsbuild {tag}"), summary)
     if should_power_off(dry_run, keep_draft):
         SHUTDOWN_MARKER.touch()
     state.finish("finish", "ok")
@@ -468,17 +526,19 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
 
 def _leave_release(cfg: Config, state: BuildState, run_dir: Path,
                    build_id: str, tag: str, feed_status: dict,
-                   cleanup: list[str], keep_draft: bool, why: str,
-                   **kept) -> int:
+                   cleanup: list[str], unreported: list[str],
+                   keep_draft: bool, why: str, **kept) -> int:
     """End a run that leaves the release of tag as it is, and say why."""
     _note_cleanup(run_dir, cleanup)
     state.finish("publish", "kept", tag=tag, feed=feed_status, **kept,
                  **_cleanup_state(cleanup))
     state.start("finish")
-    send_mail(cfg, mail_subject(f"Monatsbuild {tag} nicht aktualisiert"),
-              "\n".join([f"Lauf {build_id}: {why}. Es bleibt unveraendert; "
-                         f"die Paketfeeds sind veroeffentlicht.", "",
-                         _feed_summary(state), *_cleanup_lines(cleanup)]))
+    _report_mail(cfg, state,
+                 mail_subject(f"Monatsbuild {tag} nicht aktualisiert"),
+                 "\n".join([f"Lauf {build_id}: {why}. Es bleibt unveraendert; "
+                            f"die Paketfeeds sind veroeffentlicht.", "",
+                            _feed_summary(state), *_cleanup_lines(cleanup),
+                            *_unreported_lines(unreported)]))
     if should_power_off(False, keep_draft):
         SHUTDOWN_MARKER.touch()
     state.finish("finish", "ok")
@@ -714,7 +774,7 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     if build_id <= newest:
         raise RuntimeError(f"Generation {build_id} ist nicht neuer als "
                            f"{newest} (Uhr des Hosts pruefen)")
-    require_new_generation(cfg, machine, build_id)
+    require_new_generation(cfg, machine, build_id, feed.keys())
     _write_public_json(source / "highwater.json", table)
     _write_public_json(source / "line.json", {
         "generation": build_id,
@@ -837,7 +897,8 @@ def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
 
 def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
                    results: list[MachineArtifacts], today: date,
-                   state: BuildState, staging: dict[str, str] | None = None
+                   state: BuildState, staging: dict[str, str] | None = None,
+                   unreported: list[str] | None = None
                    ) -> dict[str, tuple[str, GuardResult | None]]:
     """Release the staged feed of every built machine on its own.
 
@@ -845,11 +906,12 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
     machine: a RuntimeError, OSError or ValueError (decoding errors
     included) fails that machine with an issue and the others go on; only
     RunAborted stops the run. staging names the machines whose feed could
-    not be copied out of the build. Returns per machine the status
-    (released, unchanged, held, failed) and the guard result when there
-    is one.
+    not be copied out of the build. An issue that cannot be opened is
+    added to unreported. Returns per machine the status (released,
+    unchanged, held, failed) and the guard result when there is one.
     """
     staging = staging or {}
+    unreported = [] if unreported is None else unreported
     feeds: dict[str, tuple[str, GuardResult | None]] = {}
     for artefacts in results:
         machine = artefacts.machine
@@ -874,18 +936,9 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
             # with credentials included.
             error = mask_credentials(str(exc))
             status, extra = "failed", {"error": error}
-            # One issue per machine: the message names generations and
-            # changes from run to run, the failure does not.
-            open_issue(cfg, f"[feed] {machine} fehlgeschlagen",
-                       f"Lauf `{build_id}`.\n\n{_public(cfg, error)}",
-                       issue_fingerprint(issue_key, "feed fehlgeschlagen"))
         if status == "held":
-            held_fp = result.fingerprint
-            extra = {"fingerprint": held_fp,
+            extra = {"fingerprint": result.fingerprint,
                      "findings": [asdict(f) for f in result.findings]}
-            open_issue(cfg, f"[feed] {machine} angehalten",
-                       _held_issue(machine, build_id, result),
-                       issue_fingerprint(issue_key, f"angehalten {held_fp}"))
         if result is not None and result.outdated:
             extra["notice"] = _outdated(result.outdated)
         recorded = (build_id if status == "released"
@@ -896,6 +949,19 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
                              changes=len(result.changes) if result else 0,
                              **extra)
         feeds[machine] = (status, result)
+        if status == "failed":
+            # One issue per machine: the message names generations and
+            # changes from run to run, the failure does not.
+            body = f"Lauf `{build_id}`.\n\n{_public(cfg, extra['error'])}"
+            _report_issue(cfg, state, unreported, machine,
+                          f"[feed] {machine} fehlgeschlagen", body,
+                          issue_fingerprint(issue_key, "feed fehlgeschlagen"))
+        elif status == "held":
+            held_fp = result.fingerprint
+            _report_issue(cfg, state, unreported, machine,
+                          f"[feed] {machine} angehalten",
+                          _held_issue(machine, build_id, result),
+                          issue_fingerprint(issue_key, f"angehalten {held_fp}"))
     return feeds
 
 
@@ -933,6 +999,14 @@ def _cleanup_lines(cleanup: list[str]) -> list[str]:
                 "sie sind):", *(f"  {error}" for error in cleanup)]
 
 
+def _unreported_lines(unreported: list[str]) -> list[str]:
+    """Mail lines for issues that could not be opened; none when all were."""
+    if not unreported:
+        return []
+    return ["", "Benachrichtigungen fehlgeschlagen:",
+            *(f"  {error}" for error in unreported)]
+
+
 def _cleanup_state(cleanup: list[str]) -> dict:
     return {"cleanup_errors": cleanup} if cleanup else {}
 
@@ -958,7 +1032,8 @@ def _feed_summary(state: BuildState) -> str:
 def _packages_mail(build_id: str,
                    feeds: dict[str, tuple[str, GuardResult | None]],
                    build_failed: list[str], state: BuildState,
-                   cleanup: list[str] | None = None) -> str:
+                   cleanup: list[str] | None = None,
+                   unreported: list[str] | None = None) -> str:
     """Per machine the feed status, its generation and what changed."""
     machines = state.read()["machines"]
     lines = [f"Paketlauf {build_id}", ""]
@@ -975,6 +1050,7 @@ def _packages_mail(build_id: str,
             lines.append(f"  ... und {len(changes) - MAIL_CHANGES} weitere")
         lines.append("")
     lines += _cleanup_lines(cleanup or [])
+    lines += _unreported_lines(unreported or [])
     return "\n".join(lines)
 
 
@@ -1124,7 +1200,7 @@ def run(cfg: Config, today: date, dry_run: bool = False,
                                                encoding="utf-8")
             error = mask_credentials(str(exc))
             state.fail_running(error)
-            send_mail(cfg, mail_subject(f"{kind} abgebrochen"),
-                      f"Lauf {build_id} brach ab:\n\n{error}\n\n"
-                      f"Vollstaendiger Traceback: {run_dir / 'error.log'}")
+            _report_mail(cfg, state, mail_subject(f"{kind} abgebrochen"),
+                         f"Lauf {build_id} brach ab:\n\n{error}\n\n"
+                         f"Vollstaendiger Traceback: {run_dir / 'error.log'}")
             return 1

@@ -139,10 +139,6 @@ def build_machine(cfg: Config, machine: Machine, log_path: Path,
         # Same reason: docker would create a missing source as root.
         cfg.persist_dir.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    # A runner that was killed leaves its container running. Starting
-    # beside it fails on the name, and the failure branch would then
-    # delete the TMPDIR that container still builds in.
-    remove_container(machine)
     try:
         with log_path.open("wb") as log:
             process = subprocess.run(
@@ -158,10 +154,23 @@ def build_machine(cfg: Config, machine: Machine, log_path: Path,
     return process.returncode
 
 
-def remove_container(machine: Machine) -> None:
-    """Force-remove this machine's container; quiet if there is none."""
-    subprocess.run(["docker", "rm", "-f", container_name(machine)],
-                   capture_output=True, check=False)
+def remove_container(machine: Machine) -> bool:
+    """Force-remove this machine's container; True once none is left.
+
+    "There was none" and "removed" both give True. False when a container
+    of that name is still listed afterwards, or when docker cannot say:
+    then it may still be building in the machine's TMPDIR.
+    """
+    name = container_name(machine)
+    try:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True,
+                       check=False)
+        left = subprocess.run(["docker", "ps", "-aq", "--filter",
+                               f"name=^/{name}$"],
+                              capture_output=True, text=True, check=False)
+    except OSError:
+        return False
+    return left.returncode == 0 and not (left.stdout or "").strip()
 
 
 def cleanup_tmpdir(cfg: Config, machine: Machine) -> None:

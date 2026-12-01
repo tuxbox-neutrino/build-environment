@@ -58,12 +58,24 @@ def mail_subject(what: str) -> str:
     return f"{socket.gethostname()}: {what}"
 
 
+def _delivered(result: subprocess.CompletedProcess, what: str) -> None:
+    """Raise RuntimeError when the command that delivers a notice failed."""
+    if result.returncode != 0:
+        raise RuntimeError(f"{what} endete mit {result.returncode}: "
+                           f"{(result.stderr or '').strip()[-300:]}")
+
+
 def send_mail(cfg: Config, subject: str, body: str) -> None:
-    """Plain mail through the host's msmtp setup."""
+    """Plain mail through the host's msmtp setup.
+
+    Raises RuntimeError when msmtp does not take the mail.
+    """
     if not cfg.mail_to:
         return
     message = f"To: {cfg.mail_to}\nSubject: {subject}\n\n{body}\n"
-    subprocess.run(["msmtp", cfg.mail_to], input=message, text=True, check=False)
+    _delivered(subprocess.run(["msmtp", cfg.mail_to], input=message,
+                              text=True, capture_output=True, check=False),
+               "msmtp")
 
 
 def issue_fingerprint(machine: str, reason: str) -> str:
@@ -73,21 +85,27 @@ def issue_fingerprint(machine: str, reason: str) -> str:
 
 
 def open_issue(cfg: Config, title: str, body: str, fingerprint: str) -> None:
-    """Open an issue, or comment on the existing one for this fingerprint."""
+    """Open an issue, or comment on the existing one for this fingerprint.
+
+    A search that fails finds nothing and opens a new issue. Raises
+    RuntimeError when gh does not take the issue or the comment.
+    """
     env = dict(os.environ, GH_TOKEN=cfg.token)
     search = subprocess.run(
         ["gh", "issue", "list", "--repo", cfg.repo, "--state", "open",
          "--search", fingerprint, "--json", "number", "--jq", ".[0].number"],
         capture_output=True, text=True, env=env, check=False)
-    existing = search.stdout.strip()
+    existing = search.stdout.strip() if search.returncode == 0 else ""
     full_body = f"{body}\n\n<!-- fingerprint: {fingerprint} -->"
     if existing:
-        subprocess.run(["gh", "issue", "comment", existing, "--repo", cfg.repo,
-                        "--body", full_body], env=env, check=False)
+        command = ["gh", "issue", "comment", existing, "--repo", cfg.repo,
+                   "--body", full_body]
     else:
-        subprocess.run(["gh", "issue", "create", "--repo", cfg.repo,
-                        "--title", title, "--body", full_body],
-                       env=env, check=False)
+        command = ["gh", "issue", "create", "--repo", cfg.repo,
+                   "--title", title, "--body", full_body]
+    _delivered(subprocess.run(command, capture_output=True, text=True,
+                              env=env, check=False),
+               " ".join(command[:3]))
 
 
 def log_excerpt(log_path: Path, limit: int = 20) -> str:

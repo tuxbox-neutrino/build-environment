@@ -85,10 +85,15 @@ def lookup_release(cfg: Config, tag: str) -> Release:
     try:
         listing = json.loads(result.stdout)
         draft = listing["isDraft"]
-        names = tuple(asset["name"] for asset in listing["assets"])
-        if not isinstance(draft, bool) or not all(isinstance(name, str)
-                                                  for name in names):
+        assets = listing["assets"]
+        # Only a list of objects with a name is a listing; anything else,
+        # an empty object or string included, says nothing.
+        if (not isinstance(draft, bool) or not isinstance(assets, list) or
+                not all(isinstance(asset, dict) and
+                        isinstance(asset.get("name"), str)
+                        for asset in assets)):
             raise TypeError("unexpected value")
+        names = tuple(asset["name"] for asset in assets)
     except (ValueError, KeyError, TypeError) as exc:
         return Release("unknown", error=f"Liste der Assets unlesbar ({exc})")
     return Release("found", draft=draft, assets=names)

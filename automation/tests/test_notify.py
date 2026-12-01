@@ -1,8 +1,12 @@
 from datetime import date
 
+import subprocess
+
 import pytest
+from tuxbox_release import notify
+from tuxbox_release.config import Config, Machine
 from tuxbox_release.notify import (deadman_message, issue_fingerprint,
-                                   mail_subject)
+                                   mail_subject, open_issue, send_mail)
 
 
 def state(build_id, status="ok"):
@@ -143,3 +147,57 @@ def test_the_log_excerpt_of_a_missing_or_clean_log_is_empty(tmp_path):
     clean = tmp_path / "clean.log"
     clean.write_text("NOTE: Tasks Summary: all succeeded\n")
     assert log_excerpt(clean) == ""
+
+
+# --- a notice that was not delivered raises -----------------------------------
+
+def _cfg(tmp_path) -> Config:
+    return Config(work_root=tmp_path, tmp_root=tmp_path, archive_root=tmp_path,
+                  image="tuxbox-build:ci", machines=(Machine("hd51", "m51"),),
+                  repo="tuxbox-neutrino/build-environment", channel="release",
+                  mail_to="ops@example.org", token="secret")
+
+
+def _commands(monkeypatch, answers: dict) -> list:
+    """subprocess.run in notify: the first word pair decides the answer."""
+    seen = []
+
+    def fake(cmd, **kw):
+        seen.append(cmd)
+        returncode, out, err = answers.get(" ".join(cmd[:3]), (0, "", ""))
+        return subprocess.CompletedProcess(cmd, returncode, out, err)
+    monkeypatch.setattr(notify.subprocess, "run", fake)
+    return seen
+
+
+def test_a_mail_that_msmtp_refuses_raises(tmp_path, monkeypatch):
+    _commands(monkeypatch, {"msmtp ops@example.org": (
+        78, "", "msmtp: account default not found")})
+    with pytest.raises(RuntimeError, match=(
+            "^msmtp endete mit 78: msmtp: account default not found$")):
+        send_mail(_cfg(tmp_path), "subject", "body")
+
+
+def test_a_mail_msmtp_takes_returns(tmp_path, monkeypatch):
+    seen = _commands(monkeypatch, {})
+    send_mail(_cfg(tmp_path), "subject", "body")
+    assert seen == [["msmtp", "ops@example.org"]]
+
+
+@pytest.mark.parametrize("existing, failing", [
+    ("", "gh issue create"), ("17\n", "gh issue comment")])
+def test_an_issue_that_gh_refuses_raises(tmp_path, monkeypatch, existing,
+                                         failing):
+    _commands(monkeypatch, {"gh issue list": (0, existing, ""),
+                            failing: (1, "", "HTTP 403: Forbidden")})
+    with pytest.raises(RuntimeError, match=(
+            f"^{failing} endete mit 1: HTTP 403: Forbidden$")):
+        open_issue(_cfg(tmp_path), "[feed] hd51 angehalten", "body",
+                   "0123456789ab")
+
+
+def test_an_issue_gh_takes_returns(tmp_path, monkeypatch):
+    seen = _commands(monkeypatch, {"gh issue list": (0, "17\n", "")})
+    open_issue(_cfg(tmp_path), "title", "body", "0123456789ab")
+    assert [cmd[:3] for cmd in seen] == [["gh", "issue", "list"],
+                                         ["gh", "issue", "comment"]]

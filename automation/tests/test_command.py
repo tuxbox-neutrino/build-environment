@@ -225,6 +225,22 @@ def test_the_existing_call_forms_reach_their_command(
     assert reached == [("config", env, secrets), expected]
 
 
+def test_deadman_names_a_mail_it_could_not_send(tmp_path, cli, monkeypatch,
+                                                capsys):
+    env = _env(tmp_path)
+
+    def refused(cfg, subject, body):
+        raise RuntimeError("msmtp endete mit 75: cannot connect")
+    monkeypatch.setattr(cli, "send_mail", refused)
+    monkeypatch.setattr(cli, "deadman_message",
+                        lambda state, today: "Monatsbuild fehlt")
+    assert cli.main(["deadman", "--env", str(env)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "Monatsbuild fehlt\n"
+    assert captured.err == ("Mail liess sich nicht senden: msmtp endete mit "
+                            "75: cannot connect\n")
+
+
 # --- approve -------------------------------------------------------------------
 
 def test_approve_help_names_its_options():

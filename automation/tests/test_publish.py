@@ -317,7 +317,16 @@ def test_only_an_explicit_not_found_means_no_release(tmp_path, monkeypatch):
     ("", 4, "authentication required"),
     ("not json", 0, ""), ("[]", 0, ""), ('{"isDraft": false}', 0, ""),
     ('{"isDraft": false, "assets": [1]}', 0, ""),
-    ('{"isDraft": "no", "assets": []}', 0, "")])
+    ('{"isDraft": "no", "assets": []}', 0, ""),
+    # Anything but a list of objects with a name is not an empty release.
+    ('{"isDraft": false, "assets": {}}', 0, ""),
+    ('{"isDraft": false, "assets": ""}', 0, ""),
+    ('{"isDraft": false, "assets": "SHA256SUMS"}', 0, ""),
+    ('{"isDraft": false, "assets": null}', 0, ""),
+    ('{"isDraft": false, "assets": [{}]}', 0, ""),
+    ('{"isDraft": false, "assets": [{"name": 1}]}', 0, ""),
+    ('{"isDraft": false, "assets": ["SHA256SUMS"]}', 0, ""),
+    ('"assets"', 0, "")])
 def test_a_lookup_that_fails_says_nothing_about_the_release(
         tmp_path, monkeypatch, answer, returncode, stderr):
     cfg = _machines_config(tmp_path, "hd51")

@@ -441,7 +441,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         state.finish("finish", "ok")
         everything_ok = not build_failed and all(
             status in FEED_OK for status in feed_status.values())
-        return 0 if everything_ok else 2
+        clean = everything_ok and not _notices_failed(state, unreported)
+        return 0 if clean else 2
 
     # Only a machine whose packages are online may get an image: the image
     # installs from that feed.
@@ -477,7 +478,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
             cfg, state, run_dir, build_id, tag, feed_status, cleanup,
             unreported, keep_draft,
             f"das Release {tag} liess sich nicht abfragen ({release.error})",
-            release_lookup_failed=release.error)
+            release_open=True, release_lookup_failed=release.error)
     kept_for = (foreign_machines(cfg, release,
                                  [r.machine for r in ok_results])
                 if release is not None else [])
@@ -522,27 +523,43 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     if should_power_off(dry_run, keep_draft):
         SHUTDOWN_MARKER.touch()
     state.finish("finish", "ok")
-    return 0 if not not_released else 2
+    clean = not not_released and not _notices_failed(state, unreported)
+    return 0 if clean else 2
+
+
+def _notices_failed(state: BuildState, unreported: list[str]) -> bool:
+    """True when an issue or a mail of this run could not be delivered."""
+    return bool(unreported) or bool(state.read().get("mail_errors"))
 
 
 def _leave_release(cfg: Config, state: BuildState, run_dir: Path,
                    build_id: str, tag: str, feed_status: dict,
                    cleanup: list[str], unreported: list[str],
-                   keep_draft: bool, why: str, **kept) -> int:
-    """End a run that leaves the release of tag as it is, and say why."""
+                   keep_draft: bool, why: str, release_open: bool = False,
+                   **kept) -> int:
+    """End a run that leaves the release of tag as it is, and say why.
+
+    release_open says that nobody knows whether the month has its image
+    release: the finish phase then records "release-open", which the
+    dead man's switch does not count as a finished month.
+    """
     _note_cleanup(run_dir, cleanup)
     state.finish("publish", "kept", tag=tag, feed=feed_status, **kept,
                  **_cleanup_state(cleanup))
     state.start("finish")
+    lines = [f"Lauf {build_id}: {why}. Es bleibt unveraendert; die "
+             f"Paketfeeds sind veroeffentlicht."]
+    if release_open:
+        lines.append("Das Image-Release des Monats ist damit noch offen; den "
+                     "Lauf wiederholen, sobald GitHub antwortet.")
     _report_mail(cfg, state,
                  mail_subject(f"Monatsbuild {tag} nicht aktualisiert"),
-                 "\n".join([f"Lauf {build_id}: {why}. Es bleibt unveraendert; "
-                            f"die Paketfeeds sind veroeffentlicht.", "",
-                            _feed_summary(state), *_cleanup_lines(cleanup),
+                 "\n".join([*lines, "", _feed_summary(state),
+                            *_cleanup_lines(cleanup),
                             *_unreported_lines(unreported)]))
     if should_power_off(False, keep_draft):
         SHUTDOWN_MARKER.touch()
-    state.finish("finish", "ok")
+    state.finish("finish", "release-open" if release_open else "ok")
     return 2
 
 

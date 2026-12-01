@@ -16,7 +16,7 @@ from tuxbox_release.runner import (should_power_off, preflight, PHASES,
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.feedguard import fingerprint
 from tuxbox_release.feedstore import FeedStore
-from tuxbox_release.notify import issue_fingerprint
+from tuxbox_release.notify import deadman_message, issue_fingerprint
 from tuxbox_release.publish import Release
 from tuxbox_release.state import BuildState, last_state
 
@@ -1411,7 +1411,9 @@ def test_a_failing_log_issue_stays_with_its_released_machine(tmp_path,
     def broken(cfg, title, body, key):
         raise OSError(2, "No such file or directory", "gh")
     monkeypatch.setattr("tuxbox_release.runner.open_issue", broken)
-    assert lr.run(ID1) == 0
+    # Published, but a notice is missing: not a clean run.
+    assert lr.run(ID1) == 2
+    assert len(lr.published) == 1
     entry = lr.machines(ID1)["hd51"]
     assert entry["status"] == "ok" and entry["feed"] == "released"
     [error] = entry["notification_errors"]
@@ -1426,10 +1428,50 @@ def test_a_mail_that_cannot_be_sent_is_kept_in_the_run_state(tmp_path,
     def broken(cfg, subject, body):
         raise OSError(2, "No such file or directory", "msmtp")
     monkeypatch.setattr("tuxbox_release.runner.send_mail", broken)
-    assert lr.run(ID1, packages_only=True) == 0
+    assert lr.run(ID1, packages_only=True) == 2
     state = last_state(lr.cfg.state_dir)
     assert "msmtp" in state["mail_errors"][0]
     assert lr.line.pointer == {"hd51": ID1}
+
+
+def _notify_answers(monkeypatch, answers: dict) -> None:
+    """gh and msmtp as notify runs them; the first words pick the answer."""
+    from tuxbox_release import notify
+    real = subprocess.run
+
+    def fake(cmd, **kw):
+        if cmd[0] not in ("gh", "msmtp"):
+            return real(cmd, **kw)
+        returncode, out, err = answers.get(" ".join(cmd[:3]), (0, "", ""))
+        return subprocess.CompletedProcess(cmd, returncode, out, err)
+    monkeypatch.setattr(notify.subprocess, "run", fake)
+    monkeypatch.setattr("tuxbox_release.runner.send_mail", notify.send_mail)
+    monkeypatch.setattr("tuxbox_release.runner.open_issue", notify.open_issue)
+
+
+@pytest.mark.parametrize("packages_only", [True, False])
+def test_a_mail_msmtp_refuses_makes_a_good_run_exit_2(tmp_path, monkeypatch,
+                                                      packages_only):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    _notify_answers(monkeypatch, {"msmtp ops@example.org": (
+        75, "", "msmtp: cannot connect to mail host")})
+    assert lr.run(ID1, packages_only=packages_only) == 2
+    assert lr.line.pointer == {"hd51": ID1}
+    assert len(lr.published) == (0 if packages_only else 1)
+    [error] = last_state(lr.cfg.state_dir)["mail_errors"]
+    assert "msmtp endete mit 75: msmtp: cannot connect to mail host" in error
+
+
+def test_an_issue_gh_refuses_makes_a_good_run_exit_2(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    monkeypatch.setattr("tuxbox_release.runner.scan_build_log",
+                        lambda cfg, machine, dest: (None, 2))
+    _notify_answers(monkeypatch, {"gh issue create": (
+        1, "", "HTTP 401: Bad credentials")})
+    assert lr.run(ID1) == 2
+    assert len(lr.published) == 1
+    [error] = lr.machines(ID1)["hd51"]["notification_errors"]
+    assert "gh issue create endete mit 1: HTTP 401: Bad credentials" in error
 
 
 def test_sigterm_while_reporting_still_ends_the_run(tmp_path, monkeypatch):
@@ -1512,9 +1554,13 @@ def test_a_partial_rerun_leaves_a_complete_published_release_untouched(
     assert phases["publish"]["status"] == "kept"
     assert phases["publish"]["release_kept_for"] == ["hd60"]
     assert phases["finish"]["status"] == "ok"
+    # The month has its release; the dead man's switch stays quiet.
+    assert deadman_message(last_state(lr.cfg.state_dir, mode="image"),
+                           date(2026, 11, 20)) is None
     subject, body = lr.mails[-1]
     assert "v4.0.35.501-2026.11" in subject
     assert "hd60" in body and "unveraendert" in body
+    assert "noch offen" not in body
 
 
 def test_a_failed_release_lookup_leaves_the_release_alone(tmp_path,
@@ -1532,9 +1578,16 @@ def test_a_failed_release_lookup_leaves_the_release_alone(tmp_path,
     phases = {p["phase"]: p for p in last_state(lr.cfg.state_dir)["phases"]}
     assert phases["publish"]["status"] == "kept"
     assert "HTTP 502" in phases["publish"]["release_lookup_failed"]
+    # Whether the month has its image release is unknown: not a finished
+    # month for the dead man's switch.
+    assert phases["finish"]["status"] == "release-open"
+    assert deadman_message(last_state(lr.cfg.state_dir, mode="image"),
+                           date(2026, 11, 20)) is not None
     subject, body = lr.mails[-1]
     assert "nicht aktualisiert" in subject
     assert "liess sich nicht abfragen" in body and "unveraendert" in body
+    assert ("Das Image-Release des Monats ist damit noch offen; den Lauf "
+            "wiederholen, sobald GitHub antwortet.") in body
 
 
 def test_a_release_not_found_is_created_as_before(tmp_path, monkeypatch):

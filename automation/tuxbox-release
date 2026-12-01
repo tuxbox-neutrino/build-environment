@@ -210,8 +210,11 @@ def _deadman(cfg: Config) -> int:
     message = deadman_message(last_state(cfg.state_dir, mode="image"),
                               date.today())
     if message:
-        send_mail(cfg, mail_subject("Monatsbuild fehlt"), message)
         print(message)
+        try:
+            send_mail(cfg, mail_subject("Monatsbuild fehlt"), message)
+        except (RuntimeError, OSError) as exc:
+            print(f"Mail liess sich nicht senden: {exc}", file=sys.stderr)
         return 1
     print("Monatsbuild ist aktuell")
     return 0

@@ -1,9 +1,12 @@
+import gzip
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
+import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -195,9 +198,13 @@ def test_a_failed_switch_is_reported_and_leaves_nothing_behind(tmp_path, monkeyp
 # --- HTTP ----------------------------------------------------------------
 
 class FeedHandler(SimpleHTTPRequestHandler):
-    """Serves a directory; a test can make it redirect, fail or hang up."""
+    """Serves a directory; a test can make it redirect, fail or hang up.
+
+    trickle_suffix makes it send matching files one byte at a time.
+    """
     protocol_version = "HTTP/1.1"
     redirect_suffix = ""
+    trickle_suffix = ""
     status_for: dict[str, int] = {}
     drop_requests = 0
     connections = 0
@@ -209,11 +216,28 @@ class FeedHandler(SimpleHTTPRequestHandler):
         type(self).connections += 1
         super().setup()
 
+    def _trickle(self) -> None:
+        body = Path(self.translate_path(self.path)).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            for byte in body:
+                self.wfile.write(bytes([byte]))
+                self.wfile.flush()
+                time.sleep(0.05)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        self.close_connection = True
+
     def _special(self) -> bool:
         cls = type(self)
         if cls.drop_requests:
             cls.drop_requests -= 1
             self.close_connection = True
+            return True
+        if cls.trickle_suffix and self.path.endswith(cls.trickle_suffix):
+            self._trickle()
             return True
         if cls.redirect_suffix and self.path.endswith(cls.redirect_suffix):
             self.send_response(302)
@@ -552,6 +576,135 @@ def test_a_server_error_is_not_a_missing_highwater_table(tmp_path, server):
     handler.status_for = {"/highwater.json": 503}
     with pytest.raises(RuntimeError, match="503"):
         published_highwater(cfg, "hd51")
+
+
+def test_a_check_that_takes_too_long_in_all_is_abandoned(tmp_path, server,
+                                                         monkeypatch):
+    # Each byte arrives well within the per-request timeout; only the
+    # deadline of the whole check ends it.
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+    handler.trickle_suffix = "/Packages.gz"
+    monkeypatch.setattr(feedpublish, "VERIFY_DEADLINE", 1)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51: Online-Pruefung nach 1 s abgebrochen$")):
+        verify_pointer_online(cfg, "hd51", BUILD_ID, source)
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("call, where", [
+    (lambda cfg: published_feed(cfg, "hd51", ARCHS), "hd51/all/Packages.gz"),
+    (lambda cfg: published_line(cfg, "hd51"), "hd51/line.json"),
+    (lambda cfg: published_highwater(cfg, "hd51"), "hd51/highwater.json")])
+def test_an_answer_too_large_as_received_is_refused(tmp_path, server,
+                                                    monkeypatch, call, where):
+    cfg, line, _ = server
+    _serve_pointer(line, _source(tmp_path))
+    monkeypatch.setattr(feedpublish, "MAX_RESPONSE", 20)
+    with pytest.raises(RuntimeError,
+                       match=f"^Feed {where}: Antwort zu gross$"):
+        call(cfg)
+
+
+def test_an_index_too_large_when_unpacked_is_refused(tmp_path, server,
+                                                     monkeypatch):
+    cfg, line, _ = server
+    source = _source(tmp_path)
+    served = _serve_pointer(line, source)
+    unpacked = {arch: len((source / arch / "Packages").read_bytes())
+                for arch in ARCHS}
+    monkeypatch.setattr(feedpublish, "MAX_INDEX", unpacked["all"] - 1)
+    with pytest.raises(RuntimeError,
+                       match="^Feed hd51/all/Packages.gz: Antwort zu gross$"):
+        published_feed(cfg, "hd51", ARCHS)
+    monkeypatch.setattr(feedpublish, "MAX_INDEX", max(unpacked.values()))
+    assert published_feed(cfg, "hd51", ARCHS) == read_feed(source)
+    # Two members are read like gzip does; trailing garbage is refused.
+    gz = served / "all" / "Packages.gz"
+    plain = (source / "all" / "Packages").read_bytes()
+    half = len(plain) // 2
+    gz.write_bytes(gzip.compress(plain[:half]) + gzip.compress(plain[half:]))
+    assert published_feed(cfg, "hd51", ARCHS)["all"] == read_feed(source)["all"]
+    gz.write_bytes(gzip.compress(plain) + b"garbage")
+    with pytest.raises(RuntimeError, match="hd51/all/Packages.gz: Index "
+                                           "unlesbar"):
+        published_feed(cfg, "hd51", ARCHS)
+
+
+# --- HTTPS -----------------------------------------------------------------
+
+def _openssl(directory: Path, *args: str) -> None:
+    subprocess.run(["openssl", *args], cwd=directory, check=True,
+                   capture_output=True)
+
+
+def _test_ca(directory: Path) -> tuple[Path, Path, Path]:
+    """A CA made for this test and a certificate for 127.0.0.1 it signed."""
+    curve = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+             "-nodes"]
+    _openssl(directory, "req", "-x509", *curve, "-keyout", "ca.key",
+             "-out", "ca.pem", "-days", "2", "-subj", "/CN=Feed Test CA",
+             "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    _openssl(directory, "req", *curve, "-keyout", "server.key",
+             "-out", "server.csr", "-subj", "/CN=127.0.0.1")
+    (directory / "server.ext").write_text(
+        "subjectAltName=IP:127.0.0.1\n"
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid,issuer\n")
+    _openssl(directory, "x509", "-req", "-in", "server.csr", "-CA", "ca.pem",
+             "-CAkey", "ca.key", "-CAcreateserial", "-out", "server.pem",
+             "-days", "2", "-extfile", "server.ext")
+    return directory / "ca.pem", directory / "server.pem", \
+        directory / "server.key"
+
+
+@pytest.fixture
+def tls_server(tmp_path):
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl is not installed")
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    ca, certificate, key = _test_ca(keys)
+    www = tmp_path / "www"
+    www.mkdir()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0),
+                                partial(FeedHandler, directory=str(www)))
+    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.serve_forever,
+                              kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        cfg = Config(**{**make_config(tmp_path).__dict__,
+                        "feed_base_url":
+                        f"https://127.0.0.1:{httpd.server_port}/ipk/"})
+        yield cfg, www / "ipk" / "4.0", ca
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def test_https_trusts_only_what_the_trust_store_holds(tmp_path, tls_server,
+                                                      monkeypatch):
+    cfg, line, ca = tls_server
+    source = _source(tmp_path)
+    _serve_generation(line, source)
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51/all/Packages.gz: HTTP-Pruefung fehlgeschlagen: "
+            ".*CERTIFICATE_VERIFY_FAILED")):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+    trusted = ssl.create_default_context(cafile=ca)
+    monkeypatch.setattr(feedpublish.ssl, "create_default_context",
+                        lambda: trusted)
+    verify_generation_online(cfg, "hd51", BUILD_ID, source)
 
 
 def test_requests_ask_past_caches(tmp_path, server):

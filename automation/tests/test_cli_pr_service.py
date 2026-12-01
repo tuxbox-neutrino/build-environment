@@ -92,3 +92,17 @@ def test_persist_dir_must_be_absolute(builder, conf_dir, monkeypatch, persist):
     with pytest.raises(SystemExit) as stop:
         builder.ensure_pr_service_config(conf_dir)
     assert stop.value.code == 1
+
+
+@pytest.mark.parametrize("persist", ['/work/per"sist', "/work/per'sist",
+                                     "/work/per\\sist", "/work/per\nsist",
+                                     "/work/per\rsist"])
+def test_a_persist_dir_that_would_break_the_fragment_is_refused(
+        builder, conf_dir, monkeypatch, persist):
+    # The value goes into a quoted BitBake assignment.
+    monkeypatch.setenv("TUXBOX_PR_AUTHORITY", "a1")
+    monkeypatch.setenv("TUXBOX_PERSIST_DIR", persist)
+    with pytest.raises(SystemExit) as stop:
+        builder.ensure_pr_service_config(conf_dir)
+    assert stop.value.code == 1
+    assert not (conf_dir / "pr-service.inc").exists()

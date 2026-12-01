@@ -37,6 +37,30 @@ def test_machinebuild_defaults_to_machine(tmp_path):
     assert cfg.machines == (Machine("hd51", "hd51"),)
 
 
+def test_machine_names_with_hyphens_dots_and_underscores_are_read(tmp_path):
+    cfg = load_config(write_env(
+        tmp_path, TUXBOX_MACHINES="osmio4k-plus:Edision_OS.mio-4k:Box"))
+    assert cfg.machines == (Machine("osmio4k-plus", "Edision_OS.mio-4k",
+                                    "Box"),)
+
+
+@pytest.mark.parametrize("entry", [
+    "..", "../hd51", "hd51/x", "HD51", "hd_51", "-hd51", "hd 51", "hd51.x",
+    "hd51:../x", "hd51:.mutant", "hd51:mut ant", "hd51:mut;ant",
+    "hd51:-mutant"])
+def test_an_unsafe_machine_entry_is_refused(tmp_path, entry):
+    # Names become directories, container names and shell words.
+    with pytest.raises(ValueError, match="TUXBOX_MACHINES") as error:
+        load_config(write_env(tmp_path, TUXBOX_MACHINES=f"hd60,{entry}"))
+    assert repr(entry) in str(error.value)
+
+
+def test_a_machine_named_twice_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="'hd51:other'"):
+        load_config(write_env(tmp_path,
+                              TUXBOX_MACHINES="hd51:mutant51,hd51:other"))
+
+
 def test_rejects_world_readable_env(tmp_path):
     path = write_env(tmp_path)
     path.chmod(0o644)

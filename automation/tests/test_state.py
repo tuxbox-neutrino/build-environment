@@ -6,7 +6,8 @@ import sys
 from pathlib import Path
 
 import pytest
-from tuxbox_release.state import BuildState, new_build_id, acquire_lock, last_state
+from tuxbox_release.state import (LOCK_ATTEMPTS, BuildState, acquire_lock,
+                                  last_state, new_build_id)
 
 
 def test_build_id_is_sortable_utc():
@@ -218,4 +219,4 @@ def test_a_lock_file_that_keeps_being_replaced_is_given_up(tmp_path,
     with pytest.raises(RuntimeError, match="Sperre"):
         with acquire_lock(tmp_path):
             pass
-    assert 1 < len(replaced) < 100
+    assert len(replaced) == LOCK_ATTEMPTS == 5

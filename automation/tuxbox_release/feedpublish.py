@@ -8,7 +8,6 @@ on the server is an rsync transfer; there is no remote shell.
 """
 from __future__ import annotations
 
-import gzip
 import hashlib
 import http.client
 import json
@@ -17,6 +16,7 @@ import re
 import ssl
 import subprocess
 import tempfile
+import time
 import zlib
 from collections.abc import Iterable
 from pathlib import Path
@@ -32,6 +32,14 @@ IO_TIMEOUT = 120
 UPLOAD_TIMEOUT = 3600
 #: Seconds to wait for the feed server on one HTTP request.
 VERIFY_TIMEOUT = 15
+#: Seconds one online check of one machine may take in all, however
+#: slowly the server keeps answering.
+VERIFY_DEADLINE = 1800
+#: Bytes a downloaded index, table or line.json may have as received, and
+#: an index once unpacked.
+MAX_RESPONSE = 64 << 20
+MAX_INDEX = 256 << 20
+_READ_CHUNK = 1 << 16
 #: A generation id names one directory below .gen/<machine>/.
 _GENERATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 #: What line.json names as the generation: a build id.
@@ -114,27 +122,43 @@ def switch_pointer(cfg: Config, machine: str, build_id: str) -> None:
 
 
 class _Server:
-    """One persistent HTTP(S) connection to the feed server.
+    """One persistent HTTP(S) connection to the feed server for one check.
 
     Requests are never redirected; the caller sees every status itself.
+    Each socket operation waits at most VERIFY_TIMEOUT seconds and the
+    whole check of machine at most VERIFY_DEADLINE seconds; a body is
+    read in pieces and refused beyond MAX_RESPONSE bytes.
     """
 
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, machine: str):
         url = urlsplit(base_url)
         if url.scheme not in ("http", "https") or not url.hostname:
             raise RuntimeError(f"Feed-URL nicht nutzbar: {base_url}")
         self._scheme = url.scheme
         self._host = url.hostname
         self._port = url.port
+        self._machine = machine
+        self._deadline = time.monotonic() + VERIFY_DEADLINE
         self._connection: http.client.HTTPConnection | None = None
+
+    def _abandoned(self) -> RuntimeError:
+        return RuntimeError(f"Feed {self._machine}: Online-Pruefung nach "
+                            f"{VERIFY_DEADLINE} s abgebrochen")
+
+    def _timeout(self) -> float:
+        """What one socket operation may wait; raises past the deadline."""
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise self._abandoned()
+        return min(VERIFY_TIMEOUT, left)
 
     def _connect(self) -> http.client.HTTPConnection:
         if self._scheme == "https":
             return http.client.HTTPSConnection(
-                self._host, self._port, timeout=VERIFY_TIMEOUT,
+                self._host, self._port, timeout=self._timeout(),
                 context=ssl.create_default_context())
         return http.client.HTTPConnection(self._host, self._port,
-                                          timeout=VERIFY_TIMEOUT)
+                                          timeout=self._timeout())
 
     def request(self, method: str, path: str
                 ) -> tuple[int, http.client.HTTPMessage, bytes]:
@@ -144,24 +168,76 @@ class _Server:
         except _DROPPED:
             return self._exchange(method, path)
 
+    def _settle(self) -> None:
+        """Give the next socket operation what is left of the deadline."""
+        timeout = self._timeout()
+        if self._connection is not None and self._connection.sock is not None:
+            self._connection.sock.settimeout(timeout)
+
     def _exchange(self, method: str, path: str
                   ) -> tuple[int, http.client.HTTPMessage, bytes]:
+        self._settle()
         if self._connection is None:
             self._connection = self._connect()
         try:
             self._connection.request(method, path,
                                      headers={"Cache-Control": "no-cache"})
+            self._settle()
             response = self._connection.getresponse()
-            return response.status, response.headers, response.read()
+            return response.status, response.headers, self._body(response)
+        except TimeoutError:
+            self.close()
+            if time.monotonic() >= self._deadline:
+                raise self._abandoned() from None
+            raise
         except BaseException:
             # A half-read response leaves the connection unusable.
             self.close()
             raise
 
+    def _body(self, response: http.client.HTTPResponse) -> bytes:
+        """The body in pieces, so the deadline and the limit hold for it."""
+        pieces, size = [], 0
+        while True:
+            self._settle()
+            piece = response.read1(_READ_CHUNK)
+            if not piece:
+                # read() finishes the response, a HEAD answer included, so
+                # the connection takes the next request.
+                piece = response.read()
+                if not piece:
+                    return b"".join(pieces)
+            size += len(piece)
+            if size > MAX_RESPONSE:
+                raise _TooLarge()
+            pieces.append(piece)
+
     def close(self) -> None:
         if self._connection is not None:
             self._connection.close()
             self._connection = None
+
+
+class _TooLarge(Exception):
+    """A response beyond what is read of it."""
+
+
+def _gunzip(data: bytes, where: str) -> bytes:
+    """data unpacked like gzip does, member after member, up to MAX_INDEX.
+
+    Raises RuntimeError beyond MAX_INDEX bytes and zlib.error for data
+    that is not gzip, a truncated member included.
+    """
+    unpacked = bytearray()
+    while data:
+        member = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        unpacked += member.decompress(data, MAX_INDEX + 1 - len(unpacked))
+        if len(unpacked) > MAX_INDEX or member.unconsumed_tail:
+            raise RuntimeError(f"Feed {where}: Antwort zu gross")
+        if not member.eof:
+            raise zlib.error("gzip-Daten enden mittendrin")
+        data = member.unused_data
+    return bytes(unpacked)
 
 
 def _path(base_url: str, *parts: str) -> str:
@@ -174,6 +250,8 @@ def _fetch(server: _Server, method: str, path: str, where: str,
     """A 200 response, or None for 404 when missing_ok; raises otherwise."""
     try:
         status, headers, body = server.request(method, path)
+    except _TooLarge:
+        raise RuntimeError(f"Feed {where}: Antwort zu gross") from None
     except (OSError, http.client.HTTPException) as exc:
         raise RuntimeError(
             f"Feed {where}: HTTP-Pruefung fehlgeschlagen: {exc}") from exc
@@ -236,7 +314,7 @@ def verify_generation_online(cfg: Config, machine: str, build_id: str,
     when present, must match as well.
     """
     base = generation_url(cfg, machine, build_id)
-    server = _Server(base)
+    server = _Server(base, machine)
     try:
         for arch_dir in _architectures(machine, source):
             arch = arch_dir.name
@@ -268,7 +346,7 @@ def verify_pointer_online(cfg: Config, machine: str, build_id: str,
     another generation can carry the very same indexes.
     """
     base = image_feed_url(cfg, machine)
-    server = _Server(base)
+    server = _Server(base, machine)
     try:
         for arch_dir in _architectures(machine, source):
             index = arch_dir / "Packages.gz"
@@ -292,7 +370,7 @@ def verify_line_online(cfg: Config, machine: str,
     would download it. A failure names the rollback that repairs the line.
     """
     base = image_feed_url(cfg, machine)
-    server = _Server(base)
+    server = _Server(base, machine)
     try:
         for arch, packages in sorted(feed.items()):
             for package in sorted(packages.values(),
@@ -317,7 +395,7 @@ def published_feed(cfg: Config, machine: str, architectures: Iterable[str]
     if not archs:
         raise RuntimeError(f"Feed {machine}: keine Architekturen angegeben")
     base = image_feed_url(cfg, machine)
-    server = _Server(base)
+    server = _Server(base, machine)
     feed: dict[str, dict[str, Package]] = {}
     missing: list[str] = []
     try:
@@ -330,8 +408,8 @@ def published_feed(cfg: Config, machine: str, architectures: Iterable[str]
                 continue
             try:
                 feed[arch] = parse_index(
-                    gzip.decompress(found[1]).decode("utf-8"))
-            except (OSError, EOFError, zlib.error, ValueError) as exc:
+                    _gunzip(found[1], where).decode("utf-8"))
+            except (zlib.error, ValueError) as exc:
                 raise RuntimeError(
                     f"Feed {where}: Index unlesbar: {exc}") from exc
     finally:
@@ -349,7 +427,7 @@ def published_highwater(cfg: Config, machine: str) -> dict[str, dict] | None:
     """The high-water table the line currently serves, None if it has none."""
     base = image_feed_url(cfg, machine)
     where = f"{machine}/highwater.json"
-    server = _Server(base)
+    server = _Server(base, machine)
     try:
         found = _fetch(server, "GET", _path(base, "highwater.json"), where,
                        missing_ok=True)
@@ -377,7 +455,7 @@ def require_new_generation(cfg: Config, machine: str, build_id: str) -> None:
     if not _GENERATION.fullmatch(build_id):
         raise RuntimeError(f"Generation {build_id!r}: ungueltige Kennung")
     base = generation_url(cfg, machine, build_id)
-    server = _Server(base)
+    server = _Server(base, machine)
     try:
         for name in ("line.json", "highwater.json"):
             if _fetch(server, "GET", _path(base, name),
@@ -399,7 +477,7 @@ def published_line(cfg: Config, machine: str) -> dict[str, str] | None:
     """
     base = image_feed_url(cfg, machine)
     where = f"{machine}/line.json"
-    server = _Server(base)
+    server = _Server(base, machine)
     try:
         found = _fetch(server, "GET", _path(base, "line.json"), where,
                        missing_ok=True)

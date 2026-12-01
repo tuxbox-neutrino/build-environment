@@ -1,6 +1,7 @@
 """Configuration for the monthly image build."""
 from __future__ import annotations
 
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,17 +88,33 @@ class Config:
         return self.work_root / "artifacts"
 
 
+#: A machine names directories, a container and feed paths; a machine
+#: build goes into the build command. Neither may leave its directory or
+#: carry anything a shell would read.
+_MACHINE = re.compile(r"[a-z0-9][a-z0-9-]*")
+_MACHINEBUILD = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
 def _parse_machines(raw: str) -> tuple[Machine, ...]:
     """machine[:machinebuild[:label]] entries, comma separated.
 
     The label is what the release notes show; adding a box is a line in the
-    environment file, not a code change.
+    environment file, not a code change. A machine must match
+    [a-z0-9][a-z0-9-]*, a machine build [A-Za-z0-9][A-Za-z0-9._-]*, and no
+    machine may be named twice.
     """
     machines = []
     for entry in (e.strip() for e in raw.split(",") if e.strip()):
         machine, _, rest = entry.partition(":")
         machinebuild, _, label = rest.partition(":")
-        machines.append(Machine(machine, machinebuild or machine, label.strip()))
+        machinebuild = machinebuild or machine
+        if not (_MACHINE.fullmatch(machine) and
+                _MACHINEBUILD.fullmatch(machinebuild)):
+            raise ValueError(f"TUXBOX_MACHINES: invalid entry {entry!r}")
+        if any(known.machine == machine for known in machines):
+            raise ValueError(f"TUXBOX_MACHINES: machine named twice in "
+                             f"{entry!r}")
+        machines.append(Machine(machine, machinebuild, label.strip()))
     if not machines:
         raise ValueError("TUXBOX_MACHINES is empty")
     return tuple(machines)

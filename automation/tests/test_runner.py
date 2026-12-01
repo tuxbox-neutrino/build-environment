@@ -1520,6 +1520,25 @@ def test_public_issues_carry_no_private_names_or_secrets(tmp_path,
     assert "<feed-dest>" in bodies
 
 
+def test_a_feed_failure_is_masked_before_issue_and_mail(tmp_path,
+                                                        monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+
+    def upload(cfg, machine, build_id, source, previous):
+        raise RuntimeError(
+            f"Feed-Upload {machine} fehlgeschlagen (10): rsync: failed to "
+            f"connect to https://user:s3cr3t@feed.example.org/4.0/ "
+            f"(password=\"a b\")")
+    monkeypatch.setattr("tuxbox_release.runner.upload_generation", upload)
+    assert lr.run(ID1, packages_only=True) == 2
+    [(_, body, _)] = lr.issues
+    [(_, mail)] = lr.mails
+    error = lr.machines(ID1)["hd51"]["error"]
+    for text in (body, mail, error):
+        assert "s3cr3t" not in text and "a b" not in text
+        assert "https://***@feed.example.org" in text
+
+
 def test_two_machines_held_alike_get_an_issue_each(tmp_path, monkeypatch):
     lr = LineRun(tmp_path, monkeypatch)
     entry = {"a": {"version": "9.0-r0", "sha256": "0" * 64,

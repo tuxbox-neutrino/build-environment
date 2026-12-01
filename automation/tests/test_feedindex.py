@@ -7,8 +7,8 @@ from feedhelpers import make_feed, make_ipk, write_indexes
 
 from tuxbox_release.feedindex import (Package, compare_versions,
                                       epoch_in_range, flatten, ipk_links,
-                                      ipk_members, ipk_read, parse_index,
-                                      read_feed)
+                                      ipk_manifest, ipk_members, ipk_read,
+                                      parse_index, read_feed)
 
 SHA = "ab" * 32
 
@@ -259,8 +259,8 @@ def test_links_of_an_ipk_name_their_targets(tmp_path):
                    files={"boot/zImage-4.10.12": b"kernel"},
                    links={"boot/zImage": "zImage-4.10.12",
                           "usr/bin/x": "/bin/busybox"})
-    assert ipk_links(ipk) == {"boot/zImage": "zImage-4.10.12",
-                              "usr/bin/x": "/bin/busybox"}
+    assert ipk_links(ipk) == {"boot/zImage": ("symbolic", "zImage-4.10.12"),
+                              "usr/bin/x": ("symbolic", "/bin/busybox")}
     assert sorted(ipk_members(ipk)) == ["boot/zImage", "boot/zImage-4.10.12",
                                         "usr/bin/x"]
     assert ipk_read(ipk, "boot/zImage") is None
@@ -281,7 +281,35 @@ def test_a_hard_link_names_the_member_it_shares(tmp_path):
         tar.addfile(link)
     ipk = make_ipk(tmp_path, "pkg", "1.0-r0", "all")
     _replace_data(ipk, lzma.compress(raw.getvalue()))
-    assert ipk_links(ipk) == {"boot/zImage": "boot/zImage-4.10.12"}
+    assert ipk_links(ipk) == {"boot/zImage": ("hard", "boot/zImage-4.10.12")}
+
+
+def test_control_and_members_come_from_one_read(tmp_path, monkeypatch):
+    ipk = make_ipk(tmp_path, "pkg", "1:1.0-r0", "all", depends="libc6",
+                   files={"usr/bin/pkg": b"x", "lib/modules/x.ko": b"k"})
+    opened = []
+    real = Path.open
+
+    def counting(self, *args, **kwargs):
+        if self == ipk:
+            opened.append(self)
+        return real(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", counting)
+    control, members = ipk_manifest(ipk)
+    assert len(opened) == 1
+    assert (control["Package"], control["Version"],
+            control["Architecture"]) == ("pkg", "1:1.0-r0", "all")
+    assert sorted(members) == ["lib/modules/x.ko", "usr/bin/pkg"]
+    assert ipk_manifest(ipk, with_members=False) == (control, [])
+
+
+def test_an_ipk_without_control_data_is_refused(tmp_path):
+    ipk = make_ipk(tmp_path, "pkg", "1.0-r0", "all")
+    blob = ipk.read_bytes().replace(b"control.tar.gz/", b"contrxl.tar.gz/")
+    ipk.write_bytes(blob)
+    with pytest.raises(RuntimeError, match=f"^{ipk.name}: Steuerdaten "
+                                           f"fehlen$"):
+        ipk_manifest(ipk)
 
 
 def _replace_data(ipk: Path, data: bytes) -> None:

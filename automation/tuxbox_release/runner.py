@@ -33,7 +33,7 @@ from .notes import (fetch_appimage, package_diff, previous_package_list,
                     render_notes, source_url, write_package_list,
                     write_package_sections)
 from .notify import (issue_fingerprint, log_excerpt, mail_subject,
-                     open_issue, send_mail)
+                     mask_credentials, open_issue, send_mail)
 from .prdb import backup_pr_database
 from .publish import foreign_machines, lookup_release, publish, release_tag
 from .state import BuildState, acquire_lock, new_build_id, run_mode
@@ -870,11 +870,14 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
         except RunAborted:
             raise
         except (RuntimeError, OSError, ValueError) as exc:
-            status, extra = "failed", {"error": str(exc)}
+            # rsync and the HTTP checks quote what they were given, URLs
+            # with credentials included.
+            error = mask_credentials(str(exc))
+            status, extra = "failed", {"error": error}
             # One issue per machine: the message names generations and
             # changes from run to run, the failure does not.
             open_issue(cfg, f"[feed] {machine} fehlgeschlagen",
-                       f"Lauf `{build_id}`.\n\n{_public(cfg, str(exc))}",
+                       f"Lauf `{build_id}`.\n\n{_public(cfg, error)}",
                        issue_fingerprint(issue_key, "feed fehlgeschlagen"))
         if status == "held":
             held_fp = result.fingerprint
@@ -1119,8 +1122,9 @@ def run(cfg: Config, today: date, dry_run: bool = False,
             # stdout happened to point, which was a tmpfs here.
             (run_dir / "error.log").write_text(traceback.format_exc(),
                                                encoding="utf-8")
-            state.fail_running(str(exc))
+            error = mask_credentials(str(exc))
+            state.fail_running(error)
             send_mail(cfg, mail_subject(f"{kind} abgebrochen"),
-                      f"Lauf {build_id} brach ab:\n\n{exc}\n\n"
+                      f"Lauf {build_id} brach ab:\n\n{error}\n\n"
                       f"Vollstaendiger Traceback: {run_dir / 'error.log'}")
             return 1

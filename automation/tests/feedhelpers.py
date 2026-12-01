@@ -28,8 +28,9 @@ Entries = dict[str, bytes] | list[tuple[str, bytes]]
 
 
 def _tar(entries: Entries, compression: str,
-         links: dict[str, str] | None = None) -> bytes:
-    """A tar of entries (a list may name a path twice) and symbolic links."""
+         links: dict[str, str] | None = None,
+         hardlinks: dict[str, str] | None = None) -> bytes:
+    """A tar of entries (a list may name a path twice) and links."""
     raw = io.BytesIO()
     pairs = entries.items() if isinstance(entries, dict) else entries
     with tarfile.open(fileobj=raw, mode="w") as tar:
@@ -48,6 +49,12 @@ def _tar(entries: Entries, compression: str,
             info.linkname = target
             info.mode = 0o777
             tar.addfile(info)
+        for path, target in (hardlinks or {}).items():
+            info = tarfile.TarInfo("./" + path)
+            info.type = tarfile.LNKTYPE
+            info.linkname = "./" + target
+            info.mode = 0o644
+            tar.addfile(info)
     payload = raw.getvalue()
     if compression == "gz":
         return gzip.compress(payload, mtime=0)
@@ -61,7 +68,8 @@ def _tar(entries: Entries, compression: str,
 def make_ipk(directory: Path, name: str, version: str, arch: str,
              files: Entries | None = None, depends: str = "",
              compression: str = "xz", pre_depends: str = "",
-             links: dict[str, str] | None = None) -> Path:
+             links: dict[str, str] | None = None,
+             hardlinks: dict[str, str] | None = None) -> Path:
     """Write <name>_<version without epoch>_<arch>.ipk and return its path."""
     directory.mkdir(parents=True, exist_ok=True)
     control = f"Package: {name}\nVersion: {version}\nArchitecture: {arch}\n"
@@ -74,7 +82,7 @@ def make_ipk(directory: Path, name: str, version: str, arch: str,
         data_member, data = "data.tar.zst", b"not a real zstd stream"
     else:
         data_member = f"data.tar.{compression}"
-        data = _tar(files or {}, compression, links)
+        data = _tar(files or {}, compression, links, hardlinks)
     file_version = version.split(":", 1)[1] if ":" in version else version
     path = directory / f"{name}_{file_version}_{arch}.ipk"
     path.write_bytes(_AR_MAGIC + _ar_member("debian-binary", b"2.0\n") +
@@ -132,6 +140,7 @@ def make_feed(root: Path, packages: dict[str, list[dict]]) -> Path:
                      files=entry.get("files"), depends=entry.get("depends", ""),
                      compression=entry.get("compression", "xz"),
                      pre_depends=entry.get("pre_depends", ""),
-                     links=entry.get("links"))
+                     links=entry.get("links"),
+                     hardlinks=entry.get("hardlinks"))
         write_indexes(arch_dir)
     return root

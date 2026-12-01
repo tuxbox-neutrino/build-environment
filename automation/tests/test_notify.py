@@ -95,6 +95,8 @@ def test_the_log_excerpt_masks_secrets(tmp_path):
      "s3cr3t", "https://***@git.example.org/repo failed"),
     ("ERROR: fetch https://ghp_tokenonly@github.example.org/x failed",
      "ghp_tokenonly", "https://***@github.example.org/x failed"),
+    ('ERROR: export password="a\\"b c" failed', 'b c', "password=*** failed"),
+    ("ERROR: secret='it\\'s mine' failed", "s mine", "secret=*** failed"),
 ])
 def test_the_log_excerpt_masks_every_form_of_credential(tmp_path, line,
                                                         secret, kept):
@@ -104,6 +106,17 @@ def test_the_log_excerpt_masks_every_form_of_credential(tmp_path, line,
     excerpt = log_excerpt(log)
     assert secret not in excerpt
     assert excerpt.endswith(kept), excerpt
+
+
+def test_any_text_can_be_masked_like_the_excerpt():
+    from tuxbox_release.notify import mask_credentials
+    text = ("rsync: failed to connect to https://user:secret@feed.example.org/"
+            "4.0/ (password=\"x \\\"y\" --token t0k3n)\nnext line")
+    masked = mask_credentials(text)
+    for secret in ("secret", "x \\\"y", "t0k3n"):
+        assert secret not in masked, secret
+    assert masked.endswith("\nnext line")
+    assert "https://***@feed.example.org/4.0/" in masked
 
 
 def test_the_log_excerpt_leaves_ordinary_words_alone(tmp_path):

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .feedindex import (Package, compare_versions, epoch_in_range, flatten,
-                        ipk_links, ipk_members, ipk_read)
+                        ipk_links, ipk_manifest, ipk_members, ipk_read)
 
 #: Finding kinds the operator may approve for one run.
 APPROVABLE = frozenset({"vanished", "kernel-bound-changed", "too-many-changes",
@@ -108,9 +108,10 @@ def kernel_image_digest(feed_dir: Path, feed) -> str:
     """SHA-256 over the files and links of every kernel-image* package.
 
     Hashes member names with the contents of regular files and the
-    targets of links ("<member> -> <target>"), not versions, so a rebuilt
-    package with the same kernel keeps the digest. "" when no such
-    package exists.
+    targets of links, not versions, so a rebuilt package with the same
+    kernel keeps the digest. A symbolic link is "<member> -> <target>" and
+    a hard link "<member> => <target>": the same target string names
+    another file for each. "" when no such package exists.
     """
     lines = []
     found = False
@@ -122,7 +123,9 @@ def kernel_image_digest(feed_dir: Path, feed) -> str:
         links = ipk_links(path)
         for member in ipk_members(path):
             if member in links:
-                lines.append(f"{member} -> {links[member]}\n")
+                kind, target = links[member]
+                arrow = "->" if kind == "symbolic" else "=>"
+                lines.append(f"{member} {arrow} {target}\n")
                 continue
             content = ipk_read(path, member)
             if content is not None:
@@ -204,8 +207,10 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
     """Compare a staged feed with the high-water table and the released files.
 
     Raises RuntimeError when a file does not match its index entry in
-    size or SHA-256, an ipk is not in the index or an archive cannot be
-    read; everything else is reported as a Finding.
+    size or SHA-256, a changed package's control data names another
+    package, version or architecture than its stanza, an ipk is not in
+    the index or an archive cannot be read; everything else is reported
+    as a Finding.
     """
     table = _checked_table(highwater)
     first_release = not table
@@ -240,6 +245,14 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
                                             package.version))
                 continue
         changes.append(Change(name, old, package.version))
+        # What the guard judges is the stanza; the ipk must be that
+        # package. Its member list comes with the same read.
+        control, members = ipk_manifest(path, with_members=not first_release)
+        if (control.get("Package"), control.get("Version"),
+                control.get("Architecture")) != (
+                    name, package.version, package.architecture):
+            raise RuntimeError(f"Feed {arch}/{package.filename}: Paketdaten "
+                               f"passen nicht zum Index")
         if released_dir is not None:
             released = released_dir / arch / package.filename
             if released.is_file() and digest(released) != package.sha256:
@@ -247,7 +260,7 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
                                         package.version,
                                         detail=package.filename))
         if not first_release:
-            reason = _kernel_bound(name, package, ipk_members(path))
+            reason = _kernel_bound(name, package, members)
             if reason:
                 findings.append(Finding("kernel-bound-changed", name, old,
                                         package.version, detail=reason))

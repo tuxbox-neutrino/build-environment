@@ -278,18 +278,23 @@ def compare_versions(a: str, b: str) -> int:
     return (result > 0) - (result < 0)
 
 
-def _data_archive(path: Path) -> tuple[str, bytes]:
-    """Suffix and bytes of the data.tar.* member of an ipk."""
+def _ar_parts(path: Path) -> dict[str, tuple[str, bytes]]:
+    """The control and data archives of an ipk, read in one pass.
+
+    Returns "control" and "data" (when present) mapped to the compression
+    and the bytes of control.tar.* and data.tar.*; an ipk needs data.
+    """
     def broken() -> RuntimeError:
         return RuntimeError(f"{path.name}: kein ipk")
 
+    parts: dict[str, tuple[str, bytes]] = {}
     with path.open("rb") as handle:
         if handle.read(len(_AR_MAGIC)) != _AR_MAGIC:
             raise broken()
         while True:
             header = handle.read(_AR_HEADER)
             if not header:
-                raise broken()
+                break
             if len(header) != _AR_HEADER or header[58:60] != _AR_END:
                 raise broken()
             name = header[:16].decode("ascii", "replace").strip().rstrip("/")
@@ -297,16 +302,25 @@ def _data_archive(path: Path) -> tuple[str, bytes]:
             if not field.isdigit():
                 raise broken()
             size = int(field)
-            if name.startswith("data.tar."):
-                suffix = name[len("data.tar."):]
-                if suffix not in _COMPRESSIONS:
-                    raise RuntimeError(
-                        f"{path.name}: unbekannte Kompression {suffix}")
-                data = handle.read(size)
-                if len(data) != size:
-                    raise broken()
-                return suffix, data
-            handle.seek(size + size % 2, io.SEEK_CUR)
+            part = next((part for part in ("control", "data")
+                         if name.startswith(f"{part}.tar.")), None)
+            if part is None:
+                handle.seek(size + size % 2, io.SEEK_CUR)
+                continue
+            suffix = name[len(part) + len(".tar."):]
+            if suffix not in _COMPRESSIONS:
+                raise RuntimeError(
+                    f"{path.name}: unbekannte Kompression {suffix}")
+            if part in parts:
+                raise RuntimeError(f"{path.name}: Mitglied {name} ist doppelt")
+            data = handle.read(size)
+            if len(data) != size:
+                raise broken()
+            parts[part] = (suffix, data)
+            handle.seek(size % 2, io.SEEK_CUR)
+    if "data" not in parts:
+        raise broken()
+    return parts
 
 
 def _normalise(name: str) -> str:
@@ -319,13 +333,17 @@ def _normalise(name: str) -> str:
     return "" if path == "." else path
 
 
-def _open_data(path: Path) -> tarfile.TarFile:
-    suffix, data = _data_archive(path)
+def _open_tar(path: Path, part: tuple[str, bytes]) -> tarfile.TarFile:
+    suffix, data = part
     try:
         return tarfile.open(fileobj=io.BytesIO(data), mode=f"r:{suffix}")
     except _TAR_ERRORS as error:
         raise RuntimeError(f"{path.name}: Datenarchiv unlesbar ({error})") \
             from None
+
+
+def _open_data(path: Path) -> tarfile.TarFile:
+    return _open_tar(path, _ar_parts(path)["data"])
 
 
 def _members(path: Path, tar: tarfile.TarFile
@@ -360,17 +378,56 @@ def ipk_members(path: Path) -> list[str]:
                 if not entry.isdir()]
 
 
-def ipk_links(path: Path) -> dict[str, str]:
-    """Links of the data archive by member name, with what they point at.
+def ipk_links(path: Path) -> dict[str, tuple[str, str]]:
+    """Links of the data archive by member name: (kind, target).
 
-    A symbolic link keeps its target as written; a hard link names the
-    member it shares its content with.
+    kind is "symbolic", with the target as written, which resolves beside
+    the link, or "hard", with the member it shares its content with.
     """
     with _open_data(path) as tar:
-        return {name: (entry.linkname if entry.issym()
-                       else _normalise(entry.linkname))
+        return {name: (("symbolic", entry.linkname) if entry.issym()
+                       else ("hard", _normalise(entry.linkname)))
                 for name, entry in _members(path, tar)
                 if entry.issym() or entry.islnk()}
+
+
+def _control_fields(path: Path, part: tuple[str, bytes]) -> dict[str, str]:
+    """The fields of the control file in an ipk's control archive."""
+    with _open_tar(path, part) as tar:
+        try:
+            for name, entry in _members(path, tar):
+                if name == "control" and entry.isfile():
+                    text = tar.extractfile(entry).read().decode("utf-8")
+                    break
+            else:
+                raise RuntimeError(f"{path.name}: Steuerdaten fehlen")
+        except (*_TAR_ERRORS, UnicodeDecodeError) as error:
+            raise RuntimeError(
+                f"{path.name}: Steuerdaten unlesbar ({error})") from None
+    fields: dict[str, str] = {}
+    for line in text.split("\n"):
+        key, sep, value = line.partition(":")
+        if sep and key and line[0] not in " \t":
+            fields[key] = value.strip()
+    return fields
+
+
+def ipk_manifest(path: Path, with_members: bool = True
+                 ) -> tuple[dict[str, str], list[str]]:
+    """The control fields of an ipk and, with_members, its member names.
+
+    Both come from one read of the archive; members are the normalised
+    names of everything but directories in the data archive.
+    """
+    parts = _ar_parts(path)
+    if "control" not in parts:
+        raise RuntimeError(f"{path.name}: Steuerdaten fehlen")
+    control = _control_fields(path, parts["control"])
+    if not with_members:
+        return control, []
+    with _open_tar(path, parts["data"]) as tar:
+        return control, [name for name, entry in _members(path, tar)
+                         if not entry.isdir()]
 
 
 def ipk_read(path: Path, member: str) -> bytes | None:

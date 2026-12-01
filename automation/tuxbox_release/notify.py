@@ -20,9 +20,9 @@ EXCERPT_WIDTH = 300
 #: such as GH_TOKEN.
 _KEY = (r"[a-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|"
         r"credentials?)")
-#: A value: quoted up to its closing quote (or the end of the line), else
-#: one word.
-_VALUE = r"(?:\"[^\"]*\"?|'[^']*'?|\S+)"
+#: A value: quoted up to its closing quote, past escaped quotes (or to
+#: the end of the line), else one word.
+_VALUE = r"""(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|\S+)"""
 #: "<key>=<value>" and "<key>: <value>".
 _KEY_VALUE = re.compile(rf"(?i)(\b{_KEY}\s*[=:]\s*){_VALUE}")
 #: "--<key> <value>" and "--<key>=<value>".
@@ -36,6 +36,16 @@ def _masked(line: str) -> str:
     line = _URL_USER.sub(r"\1***@", line)
     line = _OPTION_VALUE.sub(r"\1***", line)
     return _KEY_VALUE.sub(r"\1***", line)
+
+
+def mask_credentials(text: str) -> str:
+    """text with every credential replaced by ***, line by line.
+
+    The same masking as for a build log excerpt, for any text that can
+    reach an issue or a mail, such as an exception message or rsync's
+    output.
+    """
+    return "\n".join(_masked(line) for line in text.split("\n"))
 
 
 def mail_subject(what: str) -> str:

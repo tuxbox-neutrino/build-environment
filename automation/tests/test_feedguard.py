@@ -290,6 +290,25 @@ def test_a_changed_link_target_changes_the_kernel_digest(tmp_path):
     assert digest == hashlib.sha256(lines.encode()).hexdigest()
 
 
+def test_a_link_that_changes_its_kind_changes_the_kernel_digest(tmp_path):
+    # A symbolic link resolves its target beside itself, a hard link names
+    # a member of the archive: the same target string, other payloads.
+    files = {"boot/kernel": b"zimage", "kernel": b"other"}
+    symbolic = make_feed(tmp_path / "symbolic", {MACHINE: [
+        {"name": ZIMAGE, "version": "4.10.12-3r0", "files": files,
+         "links": {"boot/zImage": "kernel"}}]})
+    hard = make_feed(tmp_path / "hard", {MACHINE: [
+        {"name": ZIMAGE, "version": "4.10.12-3r0", "files": files,
+         "hardlinks": {"boot/zImage": "kernel"}}]})
+    assert (kernel_image_digest(symbolic, read_feed(symbolic)) !=
+            kernel_image_digest(hard, read_feed(hard)))
+    lines = (f"boot/kernel {hashlib.sha256(b'zimage').hexdigest()}\n"
+             f"boot/zImage => kernel\n"
+             f"kernel {hashlib.sha256(b'other').hexdigest()}\n")
+    assert kernel_image_digest(hard, read_feed(hard)) == hashlib.sha256(
+        lines.encode()).hexdigest()
+
+
 def test_a_baseline_with_no_kernel_image_left_is_a_kernel_change(tmp_path):
     old = make_feed(tmp_path / "old", {**KERNEL_OLD, **BASE})
     baseline = kernel_image_digest(old, read_feed(old))
@@ -377,6 +396,51 @@ def test_a_meta_package_with_a_new_removal_list_at_its_version_is_refused(
             f"^Feed {MACHINE}/{new_meta.filename}: Datei passt nicht zum "
             f"Index$")):
         _evaluate(new, _table(old))
+
+
+@pytest.mark.parametrize("field, value", [("Version", "2.1-r0"),
+                                          ("Package", "plugin-y"),
+                                          ("Architecture", MACHINE)])
+def test_a_package_that_is_not_what_its_stanza_says_is_refused(
+        tmp_path, field, value):
+    # The file and its checksum are right; the stanza names another
+    # package, version or architecture than the ipk's control data.
+    old = make_feed(tmp_path / "old", BASE)
+    new = make_feed(tmp_path / "new", {ARCH: BASE[ARCH] + [
+        {"name": "plugin-x", "version": "2.0-r0"}]})
+    stanza = {"Package": "plugin-x", "Version": "2.0-r0",
+              "Architecture": ARCH}[field]
+    _rewrite_index(new / ARCH, f"{field}: {stanza}\n", f"{field}: {value}\n")
+    with pytest.raises(RuntimeError, match=(
+            f"^Feed {ARCH}/plugin-x_2.0-r0_{ARCH}.ipk: Paketdaten passen "
+            f"nicht zum Index$")):
+        _evaluate(new, _table(old))
+
+
+def test_the_first_release_checks_every_package_against_its_stanza(tmp_path):
+    new = make_feed(tmp_path / "new", BASE)
+    _rewrite_index(new / ARCH, "Version: 2.35-r0\n", "Version: 2.36-r0\n")
+    with pytest.raises(RuntimeError, match="Paketdaten passen nicht"):
+        _evaluate(new, {})
+
+
+def test_only_changed_packages_are_opened_for_their_control_data(
+        tmp_path, monkeypatch):
+    from tuxbox_release import feedguard
+    old = make_feed(tmp_path / "old", BASE)
+    new = make_feed(tmp_path / "new", {ARCH: [
+        {"name": "libc6", "version": "2.35-r0"},
+        {"name": "neutrino", "version": "1:2026.12.5-r35.0",
+         "files": {"usr/bin/neutrino": b"new"}}]})
+    opened = []
+    real = feedguard.ipk_manifest
+
+    def counting(path, *args, **kwargs):
+        opened.append(path.name)
+        return real(path, *args, **kwargs)
+    monkeypatch.setattr(feedguard, "ipk_manifest", counting)
+    _evaluate(new, _table(old))
+    assert opened == [f"neutrino_2026.12.5-r35.0_{ARCH}.ipk"]
 
 
 def test_each_staged_file_is_hashed_once(tmp_path, monkeypatch):

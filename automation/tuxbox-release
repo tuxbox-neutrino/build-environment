@@ -171,7 +171,9 @@ def _feed_rollback(cfg: Config, machine: str, generation: str) -> int:
     install_signal_handlers()
     try:
         with acquire_lock(cfg.state_dir):
-            build_id = rollback_feed(cfg, machine, generation, date.today())
+            build_id = rollback_feed(
+                cfg, machine, generation, date.today(),
+                warn=lambda text: print(text, file=sys.stderr))
     except (RuntimeError, OSError) as exc:
         print(exc, file=sys.stderr)
         return 1

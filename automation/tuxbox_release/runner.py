@@ -7,7 +7,7 @@ import shutil
 import signal
 import subprocess
 import traceback
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
@@ -21,8 +21,9 @@ from .feed import (collect_feed, feed_config_problem, feed_dest_path,
 from .feedguard import (Finding, GuardResult, evaluate, fingerprint,
                         is_approvable, merge_highwater)
 from .feedindex import compare_versions, read_feed
-from .feedpublish import (published_feed, published_highwater,
-                          published_line, require_new_generation,
+from .feedpublish import (RecordUnreadable, published_feed,
+                          published_highwater, published_line,
+                          require_new_generation,
                           switch_pointer, upload_generation,
                           verify_generation_online, verify_line_online,
                           verify_pointer_online)
@@ -34,7 +35,7 @@ from .notes import (fetch_appimage, package_diff, previous_package_list,
 from .notify import (issue_fingerprint, log_excerpt, mail_subject,
                      open_issue, send_mail)
 from .prdb import backup_pr_database
-from .publish import foreign_machines, publish, release_tag
+from .publish import foreign_machines, lookup_release, publish, release_tag
 from .state import BuildState, acquire_lock, new_build_id, run_mode
 
 #: Phases in the order they run. Verification is not a phase of its own:
@@ -408,28 +409,27 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     version = ok_results[0].image_version if ok_results else "0.0.0.0"
     tag = release_tag(version, today) if ok_results else f"dry-{today:%Y.%m}"
 
-    # A published release is never shrunk: when it holds images of a
-    # machine this run does not release, it stays as it is. The feeds of
+    # One lookup decides whether the release exists and what it holds. A
+    # lookup that failed, or a published release with images of a machine
+    # this run does not release, leaves the release as it is; the feeds of
     # this run are online already.
-    kept_for = ([] if dry_run else
-                foreign_machines(cfg, tag, [r.machine for r in ok_results]))
+    release = None if dry_run else lookup_release(cfg, tag)
+    if release is not None and release.state == "unknown":
+        return _leave_release(
+            cfg, state, run_dir, build_id, tag, feed_status, cleanup,
+            keep_draft, f"das Release {tag} liess sich nicht abfragen "
+                        f"({release.error})",
+            release_lookup_failed=release.error)
+    kept_for = (foreign_machines(cfg, release,
+                                 [r.machine for r in ok_results])
+                if release is not None else [])
     if kept_for:
-        _note_cleanup(run_dir, cleanup)
-        state.finish("publish", "kept", tag=tag, feed=feed_status,
-                     release_kept_for=kept_for, **_cleanup_state(cleanup))
-        state.start("finish")
-        send_mail(cfg, mail_subject(f"Monatsbuild {tag} nicht aktualisiert"),
-                  "\n".join([f"Lauf {build_id}: das veroeffentlichte Release "
-                             f"{tag} enthaelt Images von "
-                             f"{', '.join(kept_for)}, die dieser Lauf nicht "
-                             f"veroeffentlicht. Es bleibt unveraendert; die "
-                             f"Paketfeeds sind veroeffentlicht.", "",
-                             _feed_summary(state),
-                             *_cleanup_lines(cleanup)]))
-        if should_power_off(dry_run, keep_draft):
-            SHUTDOWN_MARKER.touch()
-        state.finish("finish", "ok")
-        return 2
+        return _leave_release(
+            cfg, state, run_dir, build_id, tag, feed_status, cleanup,
+            keep_draft, f"das veroeffentlichte Release {tag} enthaelt Images "
+                        f"von {', '.join(kept_for)}, die dieser Lauf nicht "
+                        f"veroeffentlicht",
+            release_kept_for=kept_for)
     notes = render_notes(ok_results, tag,
                          {r.machine: diffs[r.machine] for r in ok_results
                           if r.machine in diffs},
@@ -443,7 +443,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                          feed=f"{cfg.feed_base_url.rstrip('/')}/{cfg.feed_line}/"
                          if ok_results else "")
     url = publish(cfg, tag, notes, assets, commit, dry_run=dry_run,
-                  keep_draft=keep_draft)
+                  keep_draft=keep_draft, release=release)
     if ok_results and not dry_run:
         archive_release(cfg, build_id,
                         _published_files(artefact_dir, ok_results, assets))
@@ -464,6 +464,25 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         SHUTDOWN_MARKER.touch()
     state.finish("finish", "ok")
     return 0 if not not_released else 2
+
+
+def _leave_release(cfg: Config, state: BuildState, run_dir: Path,
+                   build_id: str, tag: str, feed_status: dict,
+                   cleanup: list[str], keep_draft: bool, why: str,
+                   **kept) -> int:
+    """End a run that leaves the release of tag as it is, and say why."""
+    _note_cleanup(run_dir, cleanup)
+    state.finish("publish", "kept", tag=tag, feed=feed_status, **kept,
+                 **_cleanup_state(cleanup))
+    state.start("finish")
+    send_mail(cfg, mail_subject(f"Monatsbuild {tag} nicht aktualisiert"),
+              "\n".join([f"Lauf {build_id}: {why}. Es bleibt unveraendert; "
+                         f"die Paketfeeds sind veroeffentlicht.", "",
+                         _feed_summary(state), *_cleanup_lines(cleanup)]))
+    if should_power_off(False, keep_draft):
+        SHUTDOWN_MARKER.touch()
+    state.finish("finish", "ok")
+    return 2
 
 
 # --- the package feed ---------------------------------------------------------
@@ -490,8 +509,29 @@ def _merged(machine: str, first: dict[str, dict], second: dict[str, dict],
     return merged
 
 
+@dataclass
+class LineView:
+    """What _reconcile learned of the line besides table and indexes."""
+    #: The generation the line serves; "" when it names none.
+    generation: str = ""
+    #: The line serves a generation newer than the store recorded.
+    ahead: bool = False
+    #: Records a rollback went without, e.g. "line.json fehlt".
+    missing: list[str] = field(default_factory=list)
+
+
+def _record(read, cfg: Config, machine: str):
+    """A record of the line and what is wrong with it: "", fehlt, unlesbar."""
+    try:
+        record = read(cfg, machine)
+    except RecordUnreadable:
+        return None, "unlesbar"
+    return record, ("" if record is not None else "fehlt")
+
+
 def _reconcile(cfg: Config, machine: str, store: FeedStore,
-               architectures=None) -> tuple[dict[str, dict], Feed | None]:
+               architectures=None, view: LineView | None = None
+               ) -> tuple[dict[str, dict], Feed | None]:
     """The table to guard against and the indexes the line serves.
 
     What the line serves counts as published even when this host lost
@@ -501,22 +541,41 @@ def _reconcile(cfg: Config, machine: str, store: FeedStore,
     checksums must agree, and the entry (gone mark included) comes from
     the line when it is ahead, i.e. serves a generation newer than the
     store's recorded one, and from the store otherwise: after a failed
-    switch the line still serves what the store has already let go. A
-    line without line.json is never ahead. The store takes the line's
-    kernel baseline when it has none; two different ones are an error.
-    Saves the merged table. Without architectures no index is read, so a
-    rollback works on a line whose indexes are broken.
+    switch the line still serves what the store has already let go. The
+    store takes the line's kernel baseline when it has none; two
+    different ones are an error. Saves the merged table.
+
+    A line that serves indexes serves line.json and highwater.json too;
+    for a release a missing or unreadable one is an error, since the line
+    can then not be compared. Without architectures no index is read and
+    missing records are only noted in view, so a rollback repairs a line
+    whose indexes or records are broken.
     """
     recorded = store.released_generation()
-    line = published_line(cfg, machine)
-    served_table = published_highwater(cfg, machine) or {}
+    line, line_problem = _record(published_line, cfg, machine)
+    served_table, table_problem = _record(published_highwater, cfg, machine)
+    problems = [f"{name} {problem}" for name, problem in
+                (("line.json", line_problem),
+                 ("highwater.json", table_problem)) if problem]
     served = (published_feed(cfg, machine, architectures)
               if architectures is not None else None)
-    remote = _merged(machine, served_table,
+    if architectures is not None:
+        if problems and (served is not None or "unlesbar" in
+                         (line_problem, table_problem)):
+            raise RuntimeError(
+                f"Feed {machine}: die Linie ist unvollstaendig "
+                f"({', '.join(problems)}); mit \"tuxbox-release "
+                f"feed-rollback\" wiederherstellen")
+    elif view is not None:
+        view.missing = problems
+    remote = _merged(machine, served_table or {},
                      merge_highwater({}, served) if served else {},
                      "steht auf dem Server mit zwei Pruefsummen")
     ahead = line is not None and (not recorded or
                                   line["generation"] > recorded)
+    if view is not None:
+        view.generation = line["generation"] if line else ""
+        view.ahead = ahead
     local = store.load_highwater()
     conflict = "hat lokal und auf dem Server verschiedene Pruefsummen"
     table = (_merged(machine, remote, local, conflict) if ahead
@@ -650,12 +709,31 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     if kernel_digest and not store.kernel_baseline():
         store.set_kernel_baseline(kernel_digest)
     store.prune_generations()
-    switch_pointer(cfg, machine, build_id)
+    try:
+        switch_pointer(cfg, machine, build_id)
+    except RunAborted:
+        raise
+    except RuntimeError:
+        # The switch can take effect on the server and still report a
+        # failure: the line itself says which generation it serves.
+        if not _line_serves(cfg, machine, build_id):
+            raise
     verify_pointer_online(cfg, machine, build_id, source)
 
 
+def _line_serves(cfg: Config, machine: str, build_id: str) -> bool:
+    """True when the line's line.json names build_id; False if unsure."""
+    try:
+        line = published_line(cfg, machine)
+    except RunAborted:
+        raise
+    except RuntimeError:
+        return False
+    return line is not None and line["generation"] == build_id
+
+
 def rollback_feed(cfg: Config, machine: str, generation: str,
-                  today: date) -> str:
+                  today: date, warn=None) -> str:
     """Publish the recorded generation of machine again as a new generation.
 
     The tree is rebuilt from the store under <artifacts_dir>/<new build
@@ -670,12 +748,19 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     and still report a failure, so the hold stays whatever happens after
     it. The tree is removed once the pointer is switched and kept for
     diagnosis after a failure, marked by ROLLBACK_STAGE so housekeeping
-    finds it.
+    finds it. A rollback is the repair of a broken line: records the line
+    lacks are passed to warn as one line of text, and it goes on with
+    what the store holds.
     """
     store = FeedStore(cfg.feed_state_dir / machine)
     if store.generation_indexes(generation) is None:
         raise RuntimeError(f"Generation {generation} ist unbekannt")
-    table, _ = _reconcile(cfg, machine, store)
+    view = LineView()
+    table, _ = _reconcile(cfg, machine, store, view=view)
+    if view.missing and warn is not None:
+        warn(f"Warnung: der Linie von {machine} fehlen Angaben "
+             f"({', '.join(view.missing)}); die Rueckdrehung nimmt, was der "
+             f"Feed-Zustand hat")
     build_id = new_build_id()
     root = cfg.artifacts_dir / build_id
     source = root / "feed" / machine

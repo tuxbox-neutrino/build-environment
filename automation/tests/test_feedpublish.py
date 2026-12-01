@@ -200,11 +200,13 @@ def test_a_failed_switch_is_reported_and_leaves_nothing_behind(tmp_path, monkeyp
 class FeedHandler(SimpleHTTPRequestHandler):
     """Serves a directory; a test can make it redirect, fail or hang up.
 
-    trickle_suffix makes it send matching files one byte at a time.
+    trickle_suffix makes it send matching files one byte at a time;
+    short_suffix makes it declare more bytes than it sends, then hang up.
     """
     protocol_version = "HTTP/1.1"
     redirect_suffix = ""
     trickle_suffix = ""
+    short_suffix = ""
     status_for: dict[str, int] = {}
     drop_requests = 0
     connections = 0
@@ -238,6 +240,14 @@ class FeedHandler(SimpleHTTPRequestHandler):
             return True
         if cls.trickle_suffix and self.path.endswith(cls.trickle_suffix):
             self._trickle()
+            return True
+        if cls.short_suffix and self.path.endswith(cls.short_suffix):
+            body = Path(self.translate_path(self.path)).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body) + 10))
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True
             return True
         if cls.redirect_suffix and self.path.endswith(cls.redirect_suffix):
             self.send_response(302)
@@ -631,6 +641,21 @@ def test_an_index_too_large_when_unpacked_is_refused(tmp_path, server,
     with pytest.raises(RuntimeError, match="hd51/all/Packages.gz: Index "
                                            "unlesbar"):
         published_feed(cfg, "hd51", ARCHS)
+
+
+@pytest.mark.parametrize("call", [
+    lambda cfg, source: published_feed(cfg, "hd51", ARCHS),
+    lambda cfg, source: verify_pointer_online(cfg, "hd51", BUILD_ID, source)])
+def test_an_answer_shorter_than_it_declares_is_refused(tmp_path, server,
+                                                       call):
+    # Every byte of the real index arrives; the declared length does not.
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+    handler.short_suffix = "all/Packages.gz"
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51/all/Packages.gz: Antwort unvollstaendig$")):
+        call(cfg, source)
 
 
 # --- HTTPS -----------------------------------------------------------------

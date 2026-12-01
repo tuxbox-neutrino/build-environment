@@ -184,7 +184,14 @@ class _Server:
                                      headers={"Cache-Control": "no-cache"})
             self._settle()
             response = self._connection.getresponse()
-            return response.status, response.headers, self._body(response)
+            body = self._body(response)
+            # A body that ends before its declared length is not the file:
+            # a downloader that checks the length refuses it as well.
+            declared = response.headers.get("Content-Length")
+            if (method != "HEAD" and declared is not None and
+                    declared.isdigit() and int(declared) != len(body)):
+                raise _Incomplete()
+            return response.status, response.headers, body
         except TimeoutError:
             self.close()
             if time.monotonic() >= self._deadline:
@@ -222,6 +229,14 @@ class _TooLarge(Exception):
     """A response beyond what is read of it."""
 
 
+class _Incomplete(Exception):
+    """A response that ended before the length it declared."""
+
+
+class RecordUnreadable(RuntimeError):
+    """line.json or highwater.json of the line that cannot be read."""
+
+
 def _gunzip(data: bytes, where: str) -> bytes:
     """data unpacked like gzip does, member after member, up to MAX_INDEX.
 
@@ -252,6 +267,8 @@ def _fetch(server: _Server, method: str, path: str, where: str,
         status, headers, body = server.request(method, path)
     except _TooLarge:
         raise RuntimeError(f"Feed {where}: Antwort zu gross") from None
+    except _Incomplete:
+        raise RuntimeError(f"Feed {where}: Antwort unvollstaendig") from None
     except (OSError, http.client.HTTPException) as exc:
         raise RuntimeError(
             f"Feed {where}: HTTP-Pruefung fehlgeschlagen: {exc}") from exc
@@ -286,15 +303,27 @@ def _checked_line(body: bytes, where: str) -> dict[str, str]:
     try:
         line = json.loads(body.decode("utf-8"))
     except ValueError as exc:  # includes UnicodeDecodeError
-        raise RuntimeError(f"Feed {where}: unlesbar: {exc}") from exc
+        raise RecordUnreadable(f"Feed {where}: unlesbar: {exc}") from exc
     if (not isinstance(line, dict) or
             set(line) != {"generation", "kernel_baseline"} or
             not all(isinstance(value, str) for value in line.values()) or
             not _BUILD_ID.fullmatch(line["generation"]) or
             not (line["kernel_baseline"] == "" or
                  _SHA256.fullmatch(line["kernel_baseline"]))):
-        raise RuntimeError(f"Feed {where}: keine gueltige Linienangabe")
+        raise RecordUnreadable(f"Feed {where}: keine gueltige Linienangabe")
     return line
+
+
+def _checked_table(body: bytes, where: str) -> dict[str, dict]:
+    """highwater.json as written by the release: a table of entries."""
+    try:
+        table = json.loads(body.decode("utf-8"))
+    except ValueError as exc:  # includes UnicodeDecodeError
+        raise RecordUnreadable(f"Feed {where}: unlesbar: {exc}") from exc
+    if not isinstance(table, dict) or not all(
+            isinstance(entry, dict) for entry in table.values()):
+        raise RecordUnreadable(f"Feed {where}: keine Tabelle")
+    return table
 
 
 def _architectures(machine: str, source: Path) -> list[Path]:
@@ -424,7 +453,10 @@ def published_feed(cfg: Config, machine: str, architectures: Iterable[str]
 
 
 def published_highwater(cfg: Config, machine: str) -> dict[str, dict] | None:
-    """The high-water table the line currently serves, None if it has none."""
+    """The high-water table the line currently serves, None if it has none.
+
+    A table that cannot be read raises RecordUnreadable.
+    """
     base = image_feed_url(cfg, machine)
     where = f"{machine}/highwater.json"
     server = _Server(base, machine)
@@ -433,16 +465,7 @@ def published_highwater(cfg: Config, machine: str) -> dict[str, dict] | None:
                        missing_ok=True)
     finally:
         server.close()
-    if found is None:
-        return None
-    try:
-        table = json.loads(found[1].decode("utf-8"))
-    except ValueError as exc:  # includes UnicodeDecodeError
-        raise RuntimeError(f"Feed {where}: unlesbar: {exc}") from exc
-    if not isinstance(table, dict) or not all(
-            isinstance(entry, dict) for entry in table.values()):
-        raise RuntimeError(f"Feed {where}: keine Tabelle")
-    return table
+    return None if found is None else _checked_table(found[1], where)
 
 
 def require_new_generation(cfg: Config, machine: str, build_id: str) -> None:
@@ -471,9 +494,8 @@ def published_line(cfg: Config, machine: str) -> dict[str, str] | None:
     """The line.json the line's pointer serves for machine.
 
     It names the generation the pointer serves and the line's kernel
-    baseline. None when there is none (nothing published, or published
-    before generations named themselves); anything but its two string
-    fields with a build id as generation raises.
+    baseline. None when the server answers 404; anything but its two
+    string fields with a build id as generation raises RecordUnreadable.
     """
     base = image_feed_url(cfg, machine)
     where = f"{machine}/line.json"

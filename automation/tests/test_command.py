@@ -323,10 +323,12 @@ def test_a_rollback_whose_switch_fails_keeps_its_tree_and_its_hold(
 
 def test_a_switch_that_takes_effect_but_reports_failure_leaves_the_hold(
         tmp_path, cli, line):
+    # The line names the new generation, so the switch happened and the
+    # rollback completes; the hold set before it stays.
     env = _env(tmp_path)
     _two_generations(tmp_path, env)
     line.lost_switch_reply.add("hd51")
-    assert _rollback(cli, env) == 1
+    assert _rollback(cli, env) == 0
     assert line.pointer == {"hd51": ROLLBACK_ID}
     assert _store(env).rollback() == ID1
 
@@ -335,6 +337,23 @@ def test_a_switch_that_takes_effect_but_reports_failure_leaves_the_hold(
     assert status == "held"
     assert [f.kind for f in result.findings] == ["rolled-back"]
     assert line.pointer == {"hd51": ROLLBACK_ID}
+
+
+def test_a_rollback_repairs_a_line_without_its_records_and_warns(
+        tmp_path, cli, line, capsys):
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    served = line.root / "hd51" / ID2
+    (served / "line.json").unlink()
+    (served / "highwater.json").unlink()
+    capsys.readouterr()
+    assert _rollback(cli, env) == 0
+    captured = capsys.readouterr()
+    assert captured.err.startswith("Warnung: ")
+    assert "line.json fehlt" in captured.err
+    assert "highwater.json fehlt" in captured.err
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+    assert "zurueckgedreht" in captured.out
 
 
 def test_a_rollback_removes_a_stored_approval(tmp_path, cli, line):

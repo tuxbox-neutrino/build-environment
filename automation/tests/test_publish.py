@@ -7,9 +7,13 @@ import pytest
 
 from tuxbox_release import publish as publish_mod
 from tuxbox_release.config import Config, Machine
-from tuxbox_release.publish import (release_tag, gh_create_draft_command,
-                                    gh_upload_command, foreign_machines,
-                                    publish)
+from tuxbox_release.publish import (Release, release_tag,
+                                    gh_create_draft_command, gh_upload_command,
+                                    foreign_machines, lookup_release, publish)
+
+#: What one release lookup can find.
+MISSING = Release("missing")
+FOUND = Release("found", assets=("image-20260923.zip",))
 
 
 def test_tag_combines_image_version_and_month():
@@ -72,7 +76,7 @@ def test_keep_draft_stops_before_publishing(tmp_path, monkeypatch):
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: False)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: MISSING)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8", keep_draft=True)
@@ -88,7 +92,7 @@ def test_keep_draft_still_uploads_and_verifies(tmp_path, monkeypatch):
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: False)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: MISSING)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8", keep_draft=True)
@@ -104,7 +108,7 @@ def test_a_normal_run_still_publishes(tmp_path, monkeypatch):
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: False)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: MISSING)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8")
@@ -123,7 +127,7 @@ def test_a_rerun_does_not_trip_over_its_own_release(tmp_path, monkeypatch):
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: True)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: FOUND)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8", keep_draft=True)
@@ -142,7 +146,7 @@ def test_a_rerun_refreshes_the_notes(tmp_path, monkeypatch):
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: True)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: FOUND)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8", keep_draft=True)
@@ -156,7 +160,7 @@ def test_a_first_run_still_creates_the_release(tmp_path, monkeypatch):
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: False)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: MISSING)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8", keep_draft=True)
@@ -189,7 +193,7 @@ def test_a_rerun_removes_the_previous_attempts_assets(tmp_path, monkeypatch):
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run",
                         _rerun_run(calls, ["image-20260923.zip", asset.name], asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: True)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: FOUND)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8", keep_draft=True)
@@ -205,7 +209,7 @@ def test_a_rerun_keeps_what_it_uploads_itself(tmp_path, monkeypatch):
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run",
                         _rerun_run(calls, ["image-20260923.zip", asset.name], asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: True)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: FOUND)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8", keep_draft=True)
@@ -238,7 +242,7 @@ def test_a_rerun_removes_old_assets_only_after_the_new_ones_are_verified(
     monkeypatch.setattr(publish_mod, "_run",
                         _rerun_run(calls, ["image-20260923.zip", asset.name],
                                    asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: True)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: FOUND)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8")
@@ -260,7 +264,7 @@ def test_a_failed_upload_into_a_rerun_removes_nothing(tmp_path, monkeypatch):
             raise RuntimeError("gh release upload failed: timeout")
         return rerun(cmd, cfg)
     monkeypatch.setattr(publish_mod, "_run", failing)
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: True)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: FOUND)
     with pytest.raises(RuntimeError, match="upload"):
         publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
                 [asset], "277d6b8")
@@ -277,72 +281,117 @@ def _machines_config(tmp_path: Path, *machines: str) -> Config:
                      "machines": tuple(Machine(m, m) for m in machines)})
 
 
-def _release_view(monkeypatch, answer, returncode: int = 0) -> list:
+def _release_view(monkeypatch, answer, returncode: int = 0,
+                  stderr: str = "") -> list:
     seen = []
 
     def fake_run(cmd, **kw):
         seen.append(cmd)
         out = answer if isinstance(answer, str) else json.dumps(answer)
-        return subprocess.CompletedProcess(cmd, returncode, out, "")
+        return subprocess.CompletedProcess(cmd, returncode, out, stderr)
     monkeypatch.setattr(publish_mod.subprocess, "run", fake_run)
     return seen
 
 
-def _assets(*names: str) -> dict:
-    return {"isDraft": False, "assets": [{"name": name} for name in names]}
+def _found(*names: str, draft: bool = False) -> Release:
+    return Release("found", draft=draft, assets=names)
 
 
-def test_images_of_a_machine_this_run_does_not_release_are_found(
-        tmp_path, monkeypatch):
-    cfg = _machines_config(tmp_path, "hd51", "hd60", "h7")
-    seen = _release_view(monkeypatch, _assets(
-        "tuxbox-image-hd51-4.0.35.501-20261001_multi.zip",
-        "tuxbox-image-hd60-4.0.35.501-20261001_multi.zip",
-        "tuxbox-image-hd60-4.0.35.501-20261001_recovery_emmc.zip",
-        "SHA256SUMS"))
-    assert foreign_machines(cfg, TAG, ["hd51"]) == ["hd60"]
-    assert foreign_machines(cfg, TAG, ["hd51", "hd60"]) == []
+def test_a_lookup_finds_the_release_with_its_assets(tmp_path, monkeypatch):
+    cfg = _machines_config(tmp_path, "hd51")
+    seen = _release_view(monkeypatch, {"isDraft": False, "assets": [
+        {"name": "a_multi.zip"}, {"name": "SHA256SUMS"}]})
+    assert lookup_release(cfg, TAG) == _found("a_multi.zip", "SHA256SUMS")
     assert seen[0][:4] == ["gh", "release", "view", TAG]
     assert seen[0][seen[0].index("--repo") + 1] == cfg.publish_repo
 
 
-def test_an_image_of_no_configured_machine_counts_as_foreign(tmp_path,
-                                                            monkeypatch):
+def test_only_an_explicit_not_found_means_no_release(tmp_path, monkeypatch):
     cfg = _machines_config(tmp_path, "hd51")
-    _release_view(monkeypatch, _assets(
-        "tuxbox-image-hd51-4.0.35.501-20261001_multi.zip",
-        "tuxbox-image-vuduo4k-4.0.35.501-20261001_usb.zip"))
-    assert foreign_machines(cfg, TAG, ["hd51"]) == [
+    _release_view(monkeypatch, "", 1, "release not found\n")
+    assert lookup_release(cfg, TAG) == MISSING
+
+
+@pytest.mark.parametrize("answer, returncode, stderr", [
+    ("", 1, "HTTP 502: Bad Gateway"),
+    ("", 4, "authentication required"),
+    ("not json", 0, ""), ("[]", 0, ""), ('{"isDraft": false}', 0, ""),
+    ('{"isDraft": false, "assets": [1]}', 0, ""),
+    ('{"isDraft": "no", "assets": []}', 0, "")])
+def test_a_lookup_that_fails_says_nothing_about_the_release(
+        tmp_path, monkeypatch, answer, returncode, stderr):
+    cfg = _machines_config(tmp_path, "hd51")
+    _release_view(monkeypatch, answer, returncode, stderr)
+    release = lookup_release(cfg, TAG)
+    assert release.state == "unknown" and release.error
+
+
+def test_a_lookup_without_gh_says_nothing_about_the_release(tmp_path,
+                                                            monkeypatch):
+    def missing(cmd, **kw):
+        raise FileNotFoundError(2, "No such file or directory", "gh")
+    monkeypatch.setattr(publish_mod.subprocess, "run", missing)
+    assert lookup_release(_machines_config(tmp_path, "hd51"),
+                          TAG).state == "unknown"
+
+
+def test_images_of_a_machine_this_run_does_not_release_are_found(tmp_path):
+    cfg = _machines_config(tmp_path, "hd51", "hd60", "h7")
+    release = _found("tuxbox-image-hd51-4.0.35.501-20261001_multi.zip",
+                     "tuxbox-image-hd60-4.0.35.501-20261001_multi.zip",
+                     "tuxbox-image-hd60-4.0.35.501-20261001_recovery_emmc.zip",
+                     "SHA256SUMS")
+    assert foreign_machines(cfg, release, ["hd51"]) == ["hd60"]
+    assert foreign_machines(cfg, release, ["hd51", "hd60"]) == []
+
+
+def test_an_image_of_no_configured_machine_counts_as_foreign(tmp_path):
+    cfg = _machines_config(tmp_path, "hd51")
+    release = _found("tuxbox-image-hd51-4.0.35.501-20261001_multi.zip",
+                     "tuxbox-image-vuduo4k-4.0.35.501-20261001_usb.zip")
+    assert foreign_machines(cfg, release, ["hd51"]) == [
         "tuxbox-image-vuduo4k-4.0.35.501-20261001_usb.zip"]
 
 
-def test_the_longest_machine_name_owns_an_image(tmp_path, monkeypatch):
+def test_the_longest_machine_name_owns_an_image(tmp_path):
     cfg = _machines_config(tmp_path, "hd51", "hd51-se")
-    _release_view(monkeypatch, _assets(
-        "tuxbox-image-hd51-se-4.0.35.501-20261001_multi.zip"))
-    assert foreign_machines(cfg, TAG, ["hd51"]) == ["hd51-se"]
-    assert foreign_machines(cfg, TAG, ["hd51-se"]) == []
+    release = _found("tuxbox-image-hd51-se-4.0.35.501-20261001_multi.zip")
+    assert foreign_machines(cfg, release, ["hd51"]) == ["hd51-se"]
+    assert foreign_machines(cfg, release, ["hd51-se"]) == []
 
 
-@pytest.mark.parametrize("answer, returncode", [
-    ({"isDraft": True,
-      "assets": [{"name": "tuxbox-image-hd60-4.0_multi.zip"}]}, 0),
-    ("", 1)])
-def test_a_draft_or_missing_release_holds_nothing_to_keep(
-        tmp_path, monkeypatch, answer, returncode):
+@pytest.mark.parametrize("release", [
+    _found("tuxbox-image-hd60-4.0_multi.zip", draft=True), MISSING])
+def test_a_draft_or_missing_release_holds_nothing_to_keep(tmp_path, release):
     cfg = _machines_config(tmp_path, "hd51", "hd60")
-    _release_view(monkeypatch, answer, returncode)
-    assert foreign_machines(cfg, TAG, ["hd51"]) == []
+    assert foreign_machines(cfg, release, ["hd51"]) == []
 
 
-@pytest.mark.parametrize("answer", ["not json", "[]", '{"isDraft": false}',
-                                    '{"isDraft": false, "assets": [1]}'])
-def test_an_unreadable_release_listing_is_an_error(tmp_path, monkeypatch,
-                                                   answer):
-    cfg = _machines_config(tmp_path, "hd51")
-    _release_view(monkeypatch, answer)
-    with pytest.raises(RuntimeError, match=TAG):
-        foreign_machines(cfg, TAG, ["hd51"])
+def test_a_failed_lookup_never_touches_the_release(tmp_path, monkeypatch):
+    asset = tmp_path / "image.zip"
+    asset.write_bytes(b"payload")
+    calls: list = []
+    monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
+    with pytest.raises(RuntimeError, match=f"^Release {TAG}: "):
+        publish(make_config(tmp_path), TAG, "notes", [asset], "277d6b8",
+                release=Release("unknown", error="HTTP 502: Bad Gateway"))
+    assert calls == []
+    monkeypatch.setattr(publish_mod, "lookup_release",
+                        lambda cfg, tag: Release("unknown", error="timeout"))
+    with pytest.raises(RuntimeError, match="timeout"):
+        publish(make_config(tmp_path), TAG, "notes", [asset], "277d6b8")
+    assert calls == []
+
+
+def test_a_release_that_was_not_found_is_created(tmp_path, monkeypatch):
+    asset = tmp_path / "image.zip"
+    asset.write_bytes(b"payload")
+    calls: list = []
+    monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
+    publish(make_config(tmp_path), TAG, "notes", [asset], "277d6b8",
+            release=MISSING)
+    assert [cmd[:3] for cmd in calls][:2] == [["gh", "release", "create"],
+                                              ["gh", "release", "upload"]]
 
 
 def test_a_first_run_deletes_nothing(tmp_path, monkeypatch):
@@ -350,7 +399,7 @@ def test_a_first_run_deletes_nothing(tmp_path, monkeypatch):
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _rerun_run(calls, [], asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: False)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: MISSING)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8", keep_draft=True)
@@ -378,7 +427,7 @@ def test_a_separate_release_repo_receives_every_release_call(tmp_path, monkeypat
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: False)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: MISSING)
 
     publish(_split_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8")
@@ -394,7 +443,7 @@ def test_a_separate_release_repo_is_not_pinned_to_a_foreign_commit(tmp_path, mon
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: False)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: MISSING)
 
     publish(_split_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8")
@@ -408,7 +457,7 @@ def test_the_build_system_repo_still_pins_the_built_commit(tmp_path, monkeypatch
     asset.write_bytes(b"payload")
     calls: list = []
     monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
-    monkeypatch.setattr(publish_mod, "release_exists", lambda cfg, tag: False)
+    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: MISSING)
 
     publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8")
@@ -427,10 +476,10 @@ def test_a_rerun_stays_in_the_separate_release_repo(tmp_path, monkeypatch):
     monkeypatch.setattr(publish_mod, "_run",
                         _rerun_run(calls, ["old.zip", asset.name], asset))
 
-    def exists(cfg, tag):
+    def lookup(cfg, tag):
         asked.append(cfg.publish_repo)
-        return True
-    monkeypatch.setattr(publish_mod, "release_exists", exists)
+        return FOUND
+    monkeypatch.setattr(publish_mod, "lookup_release", lookup)
 
     publish(_split_config(tmp_path), "v4.0.35.501-2026.10", "notes",
             [asset], "277d6b8")
@@ -442,10 +491,7 @@ def test_a_rerun_stays_in_the_separate_release_repo(tmp_path, monkeypatch):
                for cmd in calls), calls
 
 
-def test_release_exists_asks_the_release_repo(tmp_path, monkeypatch):
-    seen = []
-    monkeypatch.setattr(publish_mod.subprocess, "run",
-                        lambda cmd, **kw: seen.append(cmd) or
-                        type("R", (), {"returncode": 1})())
-    publish_mod.release_exists(_split_config(tmp_path), "v4.0.35.501-2026.10")
+def test_the_lookup_asks_the_release_repo(tmp_path, monkeypatch):
+    seen = _release_view(monkeypatch, "", 1, "release not found")
+    lookup_release(_split_config(tmp_path), "v4.0.35.501-2026.10")
     assert seen[0][seen[0].index("--repo") + 1] == "tuxbox-neutrino/tuxbox-os-images"

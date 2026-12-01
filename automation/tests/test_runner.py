@@ -17,6 +17,7 @@ from tuxbox_release.config import Config, Machine
 from tuxbox_release.feedguard import fingerprint
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import issue_fingerprint
+from tuxbox_release.publish import Release
 from tuxbox_release.state import BuildState, last_state
 
 #: The real update step; _prepared_config replaces it for most tests.
@@ -149,8 +150,8 @@ def _prepared_config(tmp_path: Path, monkeypatch) -> Config:
     monkeypatch.setattr("tuxbox_release.runner.backup_pr_database",
                         lambda cfg, build_id: None)
     # No release exists yet unless a test says otherwise.
-    monkeypatch.setattr("tuxbox_release.runner.foreign_machines",
-                        lambda cfg, tag, released: [])
+    monkeypatch.setattr("tuxbox_release.runner.lookup_release",
+                        lambda cfg, tag: Release("missing"))
     return cfg
 
 
@@ -693,6 +694,13 @@ def test_a_generation_the_server_already_has_is_never_uploaded(tmp_path,
     assert len(line.uploads) == 1 and line.pointer == {"hd51": ID1}
 
 
+def test_a_switch_that_happened_despite_its_error_is_released(tmp_path, line):
+    line.lost_switch_reply.add("hd51")
+    (status, _), _ = _release(tmp_path, ID1, _spec())
+    assert status == "released" and line.pointer == {"hd51": ID1}
+    assert _store(tmp_path).released_generation() == ID1
+
+
 def test_an_approved_release_with_a_failed_switch_needs_no_new_approval(
         tmp_path, line):
     # The line still serves the old generation, which holds the package the
@@ -771,19 +779,34 @@ def test_a_store_restored_from_an_older_copy_takes_marks_from_the_line(
     assert store.kernel_baseline() == first.kernel_digest
 
 
-def test_a_line_without_line_json_is_not_ahead(tmp_path, line):
-    # Published before generations named themselves: nobody can tell which
-    # side is newer, so the store's entry stays at an equal version.
+@pytest.mark.parametrize("record, damage, says", [
+    ("line.json", "missing", "line.json fehlt"),
+    ("highwater.json", "missing", "highwater.json fehlt"),
+    ("line.json", "garbage", "line.json unlesbar"),
+    ("highwater.json", "garbage", "highwater.json unlesbar")])
+def test_a_line_that_serves_indexes_without_its_records_is_refused(
+        tmp_path, line, record, damage, says):
+    # Every generation carries both records; a served line without one of
+    # them cannot be reconciled.
     _release(tmp_path, ID1, _spec())
-    copy = _copy_store(tmp_path, "copy")
-    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
-    _store(tmp_path).set_approval(held.fingerprint)
-    assert _release(tmp_path, ID3, _spec(b=None))[0][0] == "released"
-    (line.served("hd51") / "line.json").unlink()
-    _restore_store(tmp_path, copy)
-    (status, result), _ = _release(tmp_path, ID4, _spec(a="1.1-r0", b=None))
-    assert status == "held"
-    assert [f.kind for f in result.findings] == ["vanished"]
+    path = line.served("hd51") / record
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_text("{not json")
+    with pytest.raises(RuntimeError, match=(
+            f'^Feed hd51: die Linie ist unvollstaendig \\({says}\\); mit '
+            f'"tuxbox-release feed-rollback" wiederherstellen$')):
+        _release(tmp_path, ID2, _spec(a="1.1-r0"))
+    assert len(line.uploads) == 1
+
+
+def test_a_line_that_serves_nothing_is_still_unpublished(tmp_path, line):
+    (status, _), _ = _release(tmp_path, ID1, _spec())
+    assert status == "released"
+    line.pointer.clear()
+    shutil.rmtree(_line_config(tmp_path).feed_state_dir)
+    assert _release(tmp_path, ID2, _spec())[0][0] == "released"
 
 
 def test_an_equal_version_with_another_checksum_on_the_line_is_refused(
@@ -1322,6 +1345,19 @@ def test_housekeeping_keeps_three_stages_of_failed_rollbacks(tmp_path,
         [unmarked.name, *old[2:], *stages[2:]])
 
 
+def test_a_switch_error_is_settled_by_asking_the_line(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.line.lost_switch_reply.add("hd51")  # switched, reply lost
+    lr.line.fail_switch.add("hd60")  # not switched
+    assert lr.run(ID1, packages_only=True) == 2
+    machines = lr.machines(ID1)
+    assert machines["hd51"]["feed"] == "released"
+    assert machines["hd60"]["feed"] == "failed"
+    assert machines["hd60"]["recorded_generation"] == ID1
+    assert lr.store("hd60").released_generation() == ID1
+    assert lr.line.pointer == {"hd51": ID1}
+
+
 def test_a_feed_failed_after_its_record_names_the_recorded_generation(
         tmp_path, monkeypatch):
     lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
@@ -1336,20 +1372,32 @@ def test_a_feed_failed_after_its_record_names_the_recorded_generation(
 
 # --- published releases stay whole ---------------------------------------------
 
+def _gh_answers(monkeypatch, *answers) -> list:
+    """gh as the release lookup sees it: one answer per call, then the last."""
+    from tuxbox_release import publish as publish_mod
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        returncode, out, err = answers[min(len(seen), len(answers)) - 1]
+        return subprocess.CompletedProcess(cmd, returncode, out, err)
+    monkeypatch.setattr(publish_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr("tuxbox_release.runner.lookup_release",
+                        publish_mod.lookup_release)
+    return seen
+
+
+RELEASE_LISTING = json.dumps({"isDraft": False, "assets": [
+    {"name": "tuxbox-image-hd51-4.0.35.500-20261001_multi.zip"},
+    {"name": "tuxbox-image-hd60-4.0.35.500-20261001_multi.zip"},
+    {"name": "SHA256SUMS"}]})
+
+
 def test_a_partial_rerun_leaves_a_complete_published_release_untouched(
         tmp_path, monkeypatch):
-    from tuxbox_release import publish as publish_mod
     lr = LineRun(tmp_path, monkeypatch)
     lr.build_rc["hd60"] = 1
-    listing = {"isDraft": False, "assets": [
-        {"name": "tuxbox-image-hd51-4.0.35.500-20261001_multi.zip"},
-        {"name": "tuxbox-image-hd60-4.0.35.500-20261001_multi.zip"},
-        {"name": "SHA256SUMS"}]}
-    monkeypatch.setattr(publish_mod.subprocess, "run",
-                        lambda cmd, **kw: subprocess.CompletedProcess(
-                            cmd, 0, json.dumps(listing), ""))
-    monkeypatch.setattr("tuxbox_release.runner.foreign_machines",
-                        publish_mod.foreign_machines)
+    _gh_answers(monkeypatch, (0, RELEASE_LISTING, ""))
     assert lr.run(ID1) == 2
     assert lr.published == [], "the release was touched"
     assert lr.line.pointer == {"hd51": ID1}, "the feed was not released"
@@ -1361,6 +1409,36 @@ def test_a_partial_rerun_leaves_a_complete_published_release_untouched(
     subject, body = lr.mails[-1]
     assert "v4.0.35.501-2026.11" in subject
     assert "hd60" in body and "unveraendert" in body
+
+
+def test_a_failed_release_lookup_leaves_the_release_alone(tmp_path,
+                                                          monkeypatch):
+    # The lookup fails once; asked again it would answer. One lookup
+    # decides, so nothing is uploaded, edited or pruned.
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.build_rc["hd60"] = 1
+    seen = _gh_answers(monkeypatch, (1, "", "HTTP 502: Bad Gateway"),
+                       (0, RELEASE_LISTING, ""))
+    assert lr.run(ID1) == 2
+    assert [cmd[:3] for cmd in seen] == [["gh", "release", "view"]]
+    assert lr.published == []
+    assert lr.line.pointer == {"hd51": ID1}
+    phases = {p["phase"]: p for p in last_state(lr.cfg.state_dir)["phases"]}
+    assert phases["publish"]["status"] == "kept"
+    assert "HTTP 502" in phases["publish"]["release_lookup_failed"]
+    subject, body = lr.mails[-1]
+    assert "nicht aktualisiert" in subject
+    assert "liess sich nicht abfragen" in body and "unveraendert" in body
+
+
+def test_a_release_not_found_is_created_as_before(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    _gh_answers(monkeypatch, (1, "", "release not found"))
+    assert lr.run(ID1) == 0
+    [release] = lr.published
+    assert _asset_names(release) == ["SHA256SUMS",
+                                     "tuxbox-image-hd51_multi.zip",
+                                     "tuxbox-image-hd60_multi.zip"]
 
 
 # --- text that becomes public ---------------------------------------------------

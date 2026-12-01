@@ -10,6 +10,7 @@ import json
 import shutil
 from pathlib import Path
 
+from tuxbox_release import feedpublish
 from tuxbox_release.feedindex import read_feed
 
 
@@ -93,12 +94,14 @@ class FakeLine:
 
     def published_highwater(self, cfg, machine):
         served = self.served(machine)
-        if served is None:
+        if served is None or not (served / "highwater.json").is_file():
             return None
-        return json.loads((served / "highwater.json").read_text())
+        return feedpublish._checked_table(
+            (served / "highwater.json").read_bytes(), f"{machine}/highwater.json")
 
     def published_line(self, cfg, machine):
         served = self.served(machine)
         if served is None or not (served / "line.json").is_file():
             return None
-        return json.loads((served / "line.json").read_text())
+        return feedpublish._checked_line((served / "line.json").read_bytes(),
+                                         f"{machine}/line.json")

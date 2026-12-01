@@ -1,8 +1,8 @@
 """Local state of one machine's feed line between release runs.
 
 The build host keeps, per machine: the high-water table, the kernel
-baseline, a pending approval, the generation a rollback returned to (which
-holds the next release until it is approved), the tree of the last recorded
+baseline, the generation a rollback returned to (which holds the next
+release until it is approved), the tree of the last recorded
 generation (``released/``), the day each superseded ipk stopped being named
 by an index (``released.json``) and copies of the indexes of earlier
 generations (``generations/``) for a rollback. No network and no subprocess
@@ -201,72 +201,6 @@ class FeedStore:
 
     def set_kernel_baseline(self, digest: str) -> None:
         _atomic_write(self.root / "kernel.sha256", f"{digest}\n".encode())
-
-    def _recover_taken(self) -> None:
-        """Put an approval back that take_approval left moved aside.
-
-        A process that dies between moving the approval aside and putting
-        a different one back leaves it under .approved.taken.<pid>. Without
-        an approval beside it, the newest such file is the stored approval
-        again; any other is outdated and goes.
-        """
-        if not self.root.is_dir():
-            return
-        found = []
-        for leftover in self.root.glob(".approved.taken.*"):
-            try:
-                found.append((leftover.stat().st_mtime, leftover))
-            except FileNotFoundError:
-                continue  # its own take_approval just finished with it
-        taken = [leftover for _, leftover in sorted(found)]
-        if not taken:
-            return
-        path = self.root / "approved"
-        if not os.path.lexists(path):
-            try:
-                os.link(taken[-1], path)
-            except FileExistsError:
-                pass
-        for leftover in taken:
-            leftover.unlink(missing_ok=True)
-        _sync_dir(self.root)
-
-    def approval(self) -> str:
-        self._recover_taken()
-        return (_read_text(self.root / "approved") or "").strip()
-
-    def set_approval(self, fingerprint: str) -> None:
-        _atomic_write(self.root / "approved", f"{fingerprint}\n".encode())
-
-    def clear_approval(self) -> None:
-        (self.root / "approved").unlink(missing_ok=True)
-
-    def take_approval(self, fingerprint: str) -> bool:
-        """Remove the stored approval if, and only if, it is fingerprint.
-
-        The approval is moved aside before it is read, so one that the
-        approve command writes meanwhile is never removed in its place: a
-        moved one that does not match goes back only where no newer one
-        has arrived. Returns whether the approval was taken.
-        """
-        self._recover_taken()
-        path = self.root / "approved"
-        taken = self.root / f".approved.taken.{os.getpid()}"
-        try:
-            os.rename(path, taken)
-        except FileNotFoundError:
-            return False
-        try:
-            if taken.read_text(encoding="utf-8").strip() == fingerprint:
-                return True
-            try:
-                os.link(taken, path)
-            except FileExistsError:
-                pass
-            return False
-        finally:
-            taken.unlink(missing_ok=True)
-            _sync_dir(self.root)
 
     def rollback(self) -> str:
         """The generation the line was rolled back to; "" when none."""

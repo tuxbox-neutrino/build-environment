@@ -56,7 +56,7 @@ def test_fresh_store_is_empty_and_reads_do_not_create_it(tmp_path):
     assert store.load_highwater() == {}
     assert store.kernel_baseline() == ""
     assert store.released_generation() == ""
-    assert store.approval() == ""
+    assert store.rollback() == ""
     assert store.generation_indexes("20260101T000000Z") is None
     assert store.released_dir == (tmp_path / "hd51" / "released.d" /
                                   "current" / "released")
@@ -71,20 +71,15 @@ def test_values_survive_a_new_store_on_the_same_root(tmp_path):
     store = FeedStore(root)
     store.save_highwater(table)
     store.set_kernel_baseline("cd" * 32)
-    store.set_approval("ef" * 32)
 
     again = FeedStore(root)
     assert again.load_highwater() == table
     assert again.kernel_baseline() == "cd" * 32
-    assert again.approval() == "ef" * 32
-    again.clear_approval()
-    assert FeedStore(root).approval() == ""
-    again.clear_approval()  # clearing twice is fine
     assert sorted(p.name for p in root.iterdir()) == [
         "highwater.json", "kernel.sha256"]
 
 
-def test_a_rollback_marker_is_kept_like_an_approval(tmp_path):
+def test_a_rollback_marker_survives_a_new_store(tmp_path):
     root = tmp_path / "state" / "hd51"
     store = FeedStore(root)
     assert store.rollback() == ""
@@ -126,67 +121,11 @@ def test_writes_reach_the_disk_before_and_after_the_rename(tmp_path,
         real(fd)
     monkeypatch.setattr(feedstore.os, "fsync", recording)
     root = tmp_path / "hd51"
-    FeedStore(root).set_approval("0123456789ab")
+    FeedStore(root).set_rollback("20261101T060000Z")
     assert len(synced) == 2
     assert Path(synced[0]).parent == root
-    assert Path(synced[0]).name.startswith(".approved.")
+    assert Path(synced[0]).name.startswith(".rollback.")
     assert synced[1] == str(root)
-
-
-# --- an approval is taken only by the run it was meant for ---------------------
-
-def test_taking_an_approval_removes_only_a_matching_one(tmp_path):
-    store = FeedStore(tmp_path / "hd51")
-    assert store.take_approval("0123456789ab") is False
-    store.set_approval("0123456789ab")
-    assert store.take_approval("ba9876543210") is False
-    assert store.approval() == "0123456789ab"
-    assert store.take_approval("0123456789ab") is True
-    assert store.approval() == ""
-    assert sorted(p.name for p in store.root.iterdir()) == []
-
-
-def test_an_approval_left_moved_aside_is_read_again(tmp_path):
-    # take_approval died between moving the approval aside and putting a
-    # different one back.
-    store = FeedStore(tmp_path / "hd51")
-    store.root.mkdir(parents=True)
-    (store.root / ".approved.taken.4242").write_text("0123456789ab\n")
-    assert store.approval() == "0123456789ab"
-    assert sorted(p.name for p in store.root.iterdir()) == ["approved"]
-
-
-def test_an_approval_beside_one_left_moved_aside_wins(tmp_path):
-    store = FeedStore(tmp_path / "hd51")
-    store.set_approval("bbbbbbbbbbbb")
-    (store.root / ".approved.taken.4242").write_text("aaaaaaaaaaaa\n")
-    assert store.approval() == "bbbbbbbbbbbb"
-    assert sorted(p.name for p in store.root.iterdir()) == ["approved"]
-    assert store.take_approval("bbbbbbbbbbbb") is True
-    assert store.approval() == ""
-
-
-def test_an_approval_left_moved_aside_can_be_taken(tmp_path):
-    store = FeedStore(tmp_path / "hd51")
-    store.root.mkdir(parents=True)
-    (store.root / ".approved.taken.4242").write_text("0123456789ab\n")
-    assert store.take_approval("0123456789ab") is True
-    assert sorted(p.name for p in store.root.iterdir()) == []
-
-
-def test_an_approval_written_while_one_is_taken_stays(tmp_path, monkeypatch):
-    store = FeedStore(tmp_path / "hd51")
-    store.set_approval("aaaaaaaaaaaa")
-    real = os.rename
-
-    def approve_meanwhile(src, dst):
-        real(src, dst)
-        if Path(src).name == "approved":
-            store.set_approval("cccccccccccc")
-    monkeypatch.setattr(feedstore.os, "rename", approve_meanwhile)
-    assert store.take_approval("bbbbbbbbbbbb") is False
-    assert store.approval() == "cccccccccccc"
-    assert sorted(p.name for p in store.root.iterdir()) == ["approved"]
 
 
 def test_stage_keeps_the_replaced_ipk_of_the_previous_generation(tmp_path):

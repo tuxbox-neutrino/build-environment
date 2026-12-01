@@ -4,14 +4,23 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+
+#: A build id as new_build_id writes it.
+_BUILD_ID = re.compile(r"\d{8}T\d{6}Z")
 
 
 def new_build_id() -> str:
     """UTC timestamp, sortable: 20260922T060000Z."""
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def is_build_id(value: str) -> bool:
+    """True for what new_build_id writes, and nothing else."""
+    return bool(_BUILD_ID.fullmatch(value))
 
 
 def _now() -> str:
@@ -103,6 +112,26 @@ class BuildState:
         entry = data["machines"].setdefault(machine, {}) if machine else data
         entry.setdefault(key, []).append(text)
         self._write(data)
+
+
+def update_run(state_dir: Path, build_id: str, machine: str,
+               **extra) -> None:
+    """Add fields to machine's entry in the state file of run build_id.
+
+    For a run that has ended: its file is rewritten through a temporary
+    file and a rename, and last.json, which follows the newest writer, is
+    left alone. Nothing happens when the run has no state file.
+    """
+    path = Path(state_dir) / f"{build_id}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    data["machines"].setdefault(machine, {}).update(extra)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def run_mode(state: dict) -> str:

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import traceback
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
@@ -37,7 +39,8 @@ from .notify import (issue_fingerprint, log_excerpt, mail_subject,
                      mask_credentials, open_issue, send_mail)
 from .prdb import backup_pr_database
 from .publish import foreign_machines, lookup_release, publish, release_tag
-from .state import BuildState, acquire_lock, new_build_id, run_mode
+from .state import (BuildState, acquire_lock, is_build_id, new_build_id,
+                    run_mode, update_run)
 
 #: Phases in the order they run. Verification is not a phase of its own:
 #: deploy-info refuses missing images or manifests and select_assets refuses
@@ -58,8 +61,6 @@ FEED_OK = ("released", "unchanged")
 KEEP_PACKAGE_RUNS = 3
 #: Package changes listed per machine in the mail of a packages-only run.
 MAIL_CHANGES = 40
-#: A build id as new_build_id writes it.
-_BUILD_ID = re.compile(r"\d{8}T\d{6}Z")
 #: Marks the artefact directory of a rollback; it stays after a failure.
 ROLLBACK_STAGE = "rollback-stage"
 
@@ -574,8 +575,6 @@ class LineView:
     """What _reconcile learned of the line besides table and indexes."""
     #: The generation the line serves; "" when it names none.
     generation: str = ""
-    #: The line serves a generation newer than the store recorded.
-    ahead: bool = False
     #: The generation a rollback holds the line at; "" when none.
     rollback: str = ""
     #: Records a rollback went without, e.g. "line.json fehlt".
@@ -640,7 +639,6 @@ def _reconcile(cfg: Config, machine: str, store: FeedStore,
     if view is not None:
         view.generation = line["generation"] if line else ""
         view.rollback = line["rollback"] if line else ""
-        view.ahead = ahead
     local = store.load_highwater()
     conflict = "hat lokal und auf dem Server verschiedene Pruefsummen"
     table = (_merged(machine, remote, local, conflict) if ahead
@@ -671,38 +669,21 @@ def _versions(feed: Feed) -> dict:
             for arch, packages in feed.items()}
 
 
-def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
-                 today: date) -> tuple[str, GuardResult | None]:
-    """Guard the staged feed source of machine and release it as build_id.
+def _guard(cfg: Config, machine: str, source: Path, feed: Feed,
+           store: FeedStore
+           ) -> tuple[GuardResult, dict[str, dict], Feed | None]:
+    """The guard's decision on the staged tree source of machine.
 
-    Returns "released", "unchanged" (the line already serves exactly this
-    feed) or "held" (the guard found something nobody approved). After a
-    rollback every feed is held until it is approved; otherwise the next
-    run would publish the newer state again. Any RuntimeError leaves the
-    pointer where it was.
-
-    The result carries the fingerprint an approval must name: the
-    findings together with the newer of the generation the store had
-    recorded and the one the line serves. When the line is ahead of the
-    store, a stored approval is dropped as outdated (result.outdated). A
-    stored approval that does not match is discarded once the guard has
-    decided (and named in result.discarded when the feed is held), so it
-    can never apply to a later state; one that matches stays until the
-    release records its generation.
+    Reconciles the store with the line, evaluates the tree against the
+    table and the released files and adds the rolled-back finding while
+    a rollback holds the line. The fingerprint an approval must name
+    covers the findings together with the newer of the generation the
+    store had recorded and the one the line serves. Returns the result,
+    the reconciled table and the indexes the line serves.
     """
-    feed = read_feed(source)
-    store = FeedStore(cfg.feed_state_dir / machine)
     recorded = store.released_generation()
     view = LineView()
     table, served = _reconcile(cfg, machine, store, feed.keys(), view)
-    # An approval kept by a store that is older than the line (restored
-    # from a copy) may already have been used: it goes.
-    outdated = ""
-    if view.ahead and (stored := store.approval()):
-        store.take_approval(stored)
-        outdated = stored
-    base = max(recorded, view.generation)
-
     released = store.released_dir if store.released_dir.is_dir() else None
     result = evaluate(source, feed, table, released, store.kernel_baseline(),
                       cfg.feed_change_limit)
@@ -711,39 +692,117 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
         result = replace(result, findings=result.findings + (
             Finding("rolled-back", "", rolled_back,
                     detail="Linie wurde zurueckgedreht"),))
-    result = replace(result, fingerprint=fingerprint(result.findings, base),
-                     outdated=outdated)
-    stored = store.approval()
-    approved = (bool(result.findings) and is_approvable(result.findings) and
-                stored == result.fingerprint)
-    if stored and (not result.findings or stored != result.fingerprint):
-        store.take_approval(stored)
-        if result.findings:
-            result = replace(result, discarded=stored)
-    if result.findings and not approved:
+    result = replace(result, fingerprint=fingerprint(
+        result.findings, max(recorded, view.generation)))
+    return result, table, served
+
+
+def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
+                 today: date) -> tuple[str, GuardResult | None]:
+    """Guard the staged feed source of machine and release it as build_id.
+
+    Returns "released", "unchanged" (the line already serves exactly this
+    feed) or "held": every feed with findings is held, and after a
+    rollback every feed has one until a held build is approved. The tree
+    of a held feed stays where it is, so that release_held can publish
+    exactly it. Any RuntimeError leaves the pointer where it was.
+    """
+    feed = read_feed(source)
+    store = FeedStore(cfg.feed_state_dir / machine)
+    result, table, served = _guard(cfg, machine, source, feed, store)
+    if result.findings:
         return "held", result
-    if (not approved and not result.changes and not result.removed
-            and served is not None and _versions(served) == _versions(feed)):
+    if (not result.changes and not result.removed and served is not None
+            and _versions(served) == _versions(feed)):
         # Only a line whose packages are all there is left as it is.
         verify_line_online(cfg, machine, served)
         return "unchanged", result
 
-    gone = set(result.removed)
-    if approved:
-        gone |= {f.package for f in result.findings if f.kind == "vanished"}
-    new_table = merge_highwater(table, feed, gone=frozenset(gone))
+    new_table = merge_highwater(table, feed, gone=result.removed)
     store.stage(source, feed, today, cfg.feed_keep_days)
     _publish_generation(cfg, machine, build_id, source, feed, today, store,
-                        new_table, result.kernel_digest,
-                        approval=result.fingerprint if approved else "")
+                        new_table, result.kernel_digest)
     return "released", result
+
+
+def _linked_copy(tree: Path) -> Path:
+    """A copy of tree beside it, its files hard linked where possible."""
+    copy = Path(tempfile.mkdtemp(dir=tree.parent, prefix=f".{tree.name}."))
+
+    def link(src: str, dst: str) -> None:
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+    try:
+        shutil.copytree(tree, copy, symlinks=True, copy_function=link,
+                        dirs_exist_ok=True)
+    except BaseException:
+        shutil.rmtree(copy, ignore_errors=True)
+        raise
+    return copy
+
+
+def release_held(cfg: Config, machine: str, run: str, given: str,
+                 today: date) -> None:
+    """Publish the feed tree that run held for machine, exactly as built.
+
+    The tree is the one the run kept under <artifacts_dir>/<run>/feed/
+    <machine>. The guard decides on it again, as the release did, against
+    the line as it is now: it is published only when it still has
+    findings, all of them approvable, and their fingerprint is given.
+    Then it goes online as generation run, the approved vanished packages
+    marked gone and a rollback hold ended. The tree is published from a
+    linked copy, so a failed attempt leaves it as built for the next one.
+    Once the pointer serves it, the run's state records the machine as
+    released and approved and the tree is removed. Raises RuntimeError
+    with the reason when nothing is published.
+    """
+    if not is_build_id(run):
+        raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
+    tree = cfg.artifacts_dir / run / "feed" / machine
+    if not tree.is_dir():
+        raise RuntimeError(f"Feed {machine}: der angehaltene Stand des Laufs "
+                           f"{run} liegt nicht mehr vor; den naechsten Lauf "
+                           f"abwarten")
+    feed = read_feed(tree)
+    store = FeedStore(cfg.feed_state_dir / machine)
+    result, table, _ = _guard(cfg, machine, tree, feed, store)
+    if not result.findings:
+        raise RuntimeError(f"Feed {machine}: der Stand des Laufs {run} hat "
+                           f"keine Befunde mehr; der naechste Lauf gibt ihn "
+                           f"frei")
+    if not is_approvable(result.findings):
+        raise RuntimeError(f"Feed {machine}: die Befunde des Laufs {run} sind "
+                           f"nicht freigebbar")
+    if result.fingerprint != given:
+        raise RuntimeError(f"Feed {machine}: die Befunde haben sich seit dem "
+                           f"Lauf {run} geaendert (jetzt "
+                           f"{result.fingerprint}); nichts freigegeben")
+
+    gone = result.removed | {f.package for f in result.findings
+                             if f.kind == "vanished"}
+    new_table = merge_highwater(table, feed, gone=frozenset(gone))
+    source = _linked_copy(tree)
+    try:
+        store.stage(source, feed, today, cfg.feed_keep_days)
+        _publish_generation(cfg, machine, run, source, feed, today, store,
+                            new_table, result.kernel_digest)
+    finally:
+        shutil.rmtree(source, ignore_errors=True)
+    update_run(cfg.state_dir, run, machine, feed="released", generation=run,
+               approved=True)
+    shutil.rmtree(tree, ignore_errors=True)
+    try:
+        tree.parent.rmdir()
+    except OSError:
+        pass  # other machines' trees are still there
 
 
 def _publish_generation(cfg: Config, machine: str, build_id: str,
                         source: Path, feed: Feed, today: date,
                         store: FeedStore, table: dict[str, dict],
-                        kernel_digest: str, approval: str = "",
-                        rollback: str = "") -> None:
+                        kernel_digest: str, rollback: str = "") -> None:
     """Publish the staged tree source as generation build_id of machine.
 
     Writes table to source/highwater.json, so the line serves the very
@@ -755,11 +814,10 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     failure up to the record leaves everything as it was; one after it
     leaves a recorded generation that the next run uploads against.
 
-    approval is the fingerprint of the approval the release used. After
-    the record it is taken first, then the rollback hold is cleared, then
-    the table and the kernel baseline are saved: whichever step a crash
-    interrupts, the next run asks for an approval again rather than using
-    one twice, and a failed switch afterwards does not ask again.
+    After the record a release clears the rollback hold first, then the
+    table and the kernel baseline are saved: a crash before the clear
+    leaves the line held, so the next run asks for an approval again,
+    and a failed switch afterwards does not ask again.
 
     A generation is written once. build_id must sort after the recorded
     generation, every generation the store keeps and the one the line
@@ -783,8 +841,7 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     upload_generation(cfg, machine, build_id, source, recorded or served)
     verify_generation_online(cfg, machine, build_id, source)
     store.record(build_id, source, feed, today)
-    if approval:
-        store.take_approval(approval)
+    if not rollback:
         store.clear_rollback()
     store.save_highwater(table)
     if kernel_digest and not store.kernel_baseline():
@@ -823,11 +880,10 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     files. It is published without the guard, with the table reconciled
     with the line and otherwise unchanged: boxes may already run the
     newer versions, so every later feed is still guarded against them.
-    Holds the next release of machine until it is approved and returns
-    the new build id. The hold is set, and a stored approval removed,
-    before anything is published: a switch can take effect on the server
-    and still report a failure, so the hold stays whatever happens after
-    it. The tree is removed once the pointer is switched and kept for
+    Holds the next release of machine until a held build is approved and
+    returns the new build id. The hold is set before anything is
+    published: a switch can take effect on the server and still report a
+    failure, so the hold stays whatever happens after it. The tree is removed once the pointer is switched and kept for
     diagnosis after a failure, marked by ROLLBACK_STAGE so housekeeping
     finds it. A rollback is the repair of a broken line: records the line
     lacks are passed to warn as one line of text, and it goes on with
@@ -852,7 +908,6 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     feed = read_feed(source)
     store.stage(source, feed, today, cfg.feed_keep_days)
     store.set_rollback(generation)
-    store.clear_approval()
     _publish_generation(cfg, machine, build_id, source, feed,
                         today, store, table, kernel_digest="",
                         rollback=generation)
@@ -860,13 +915,13 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     return build_id
 
 
-def _outdated(approval: str) -> str:
-    return (f"Die vermerkte Freigabe {approval} stammt aus einem aelteren "
-            f"Stand und wurde verworfen.")
+def _held_issue(machine: str, build_id: str, result: GuardResult,
+                packages: bool) -> str:
+    """Body of the issue for a held feed: findings and how to go on.
 
-
-def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
-    """Body of the issue for a held feed: findings and how to go on."""
+    packages tells a packages-only run, whose kept tree housekeeping
+    prunes, from an image run, whose tree nothing removes.
+    """
     lines = [f"Lauf `{build_id}`: der Paketfeed von {machine} wurde nicht "
              f"veroeffentlicht.", "", "Befunde:", ""]
     for f in result.findings:
@@ -876,22 +931,29 @@ def _held_issue(machine: str, build_id: str, result: GuardResult) -> str:
             line += f" ({f.detail})"
         lines.append(line)
     held_fp = result.fingerprint
-    if result.outdated:
-        lines += ["", _outdated(result.outdated)]
-    if result.discarded:
-        lines += ["", f"Die vermerkte Freigabe {result.discarded} passte "
-                      f"nicht zu diesen Befunden und wurde verworfen."]
     lines.append("")
-    if is_approvable(result.findings):
-        lines += ["Die Befunde sind freigebbar. Wenn sie gewollt sind, auf dem "
-                  "Build-Host freigeben; der naechste Lauf mit genau diesen "
-                  "Befunden veroeffentlicht dann:", "",
-                  f"    tuxbox-release approve --machine {machine} "
-                  f"--fingerprint {held_fp}"]
-    else:
+    if not is_approvable(result.findings):
         lines.append(f"Die Befunde sind nicht freigebbar (Fingerabdruck "
                      f"`{held_fp}`): erst die Pakete korrigieren, dann neu "
                      f"bauen.")
+        return "\n".join(lines)
+    lines += ["Die Befunde sind freigebbar. Wenn sie gewollt sind, auf dem "
+              "Build-Host freigeben; das veroeffentlicht sofort genau den "
+              "Stand dieses Laufs, sofern die Befunde dann noch dieselben "
+              "sind:", "",
+              f"    tuxbox-release approve --machine {machine} "
+              f"--run {build_id} --fingerprint {held_fp}", ""]
+    if packages:
+        lines.append("Jeder Paketlauf entfernt zu Beginn die Verzeichnisse "
+                     "aelterer Paketlaeufe bis auf die drei neuesten, die "
+                     "noch angehaltene oder fehlgeschlagene Feeds enthalten. "
+                     "Haelt jeder Lauf diese Maschine weiter an, ist dieser "
+                     "Stand mit dem Beginn des vierten Paketlaufs nach diesem "
+                     "fort; dann den Stand eines spaeteren Laufs freigeben.")
+    else:
+        lines.append("Den Stand eines Monatsbuilds entfernt kein "
+                     "Aufraeumschritt: er bleibt, bis er freigegeben oder von "
+                     "Hand geloescht wird.")
     return "\n".join(lines)
 
 
@@ -912,6 +974,7 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
     """
     staging = staging or {}
     unreported = [] if unreported is None else unreported
+    packages = run_mode(state.read()) == "packages"
     feeds: dict[str, tuple[str, GuardResult | None]] = {}
     for artefacts in results:
         machine = artefacts.machine
@@ -939,8 +1002,6 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
         if status == "held":
             extra = {"fingerprint": result.fingerprint,
                      "findings": [asdict(f) for f in result.findings]}
-        if result is not None and result.outdated:
-            extra["notice"] = _outdated(result.outdated)
         recorded = (build_id if status == "released"
                     else _released_generation(cfg, machine))
         # A failed feed may be recorded locally without being online.
@@ -960,7 +1021,7 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
             held_fp = result.fingerprint
             _report_issue(cfg, state, unreported, machine,
                           f"[feed] {machine} angehalten",
-                          _held_issue(machine, build_id, result),
+                          _held_issue(machine, build_id, result, packages),
                           issue_fingerprint(issue_key, f"angehalten {held_fp}"))
     return feeds
 
@@ -986,8 +1047,6 @@ def _feed_line(machine: str, entry: dict) -> str:
         line += f" - {entry['error']}"
     if entry.get("fingerprint"):
         line += f" (Fingerabdruck {entry['fingerprint']})"
-    if entry.get("notice"):
-        line += f"\n  {entry['notice']}"
     return line
 
 
@@ -1161,7 +1220,7 @@ def _prune_old_runs(cfg: Config, build_id: str) -> list[str]:
         if not root.is_dir():
             return []
         for path in sorted(root.iterdir()):
-            if (path.name == build_id or not _BUILD_ID.fullmatch(path.name)
+            if (path.name == build_id or not is_build_id(path.name)
                     or not path.is_dir() or path.is_symlink()):
                 continue
             if (path / ROLLBACK_STAGE).is_file():

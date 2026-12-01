@@ -430,11 +430,27 @@ def line(tmp_path, monkeypatch) -> FakeLine:
     return fake
 
 
+def _tree(tmp_path: Path, build_id: str) -> Path:
+    """Where the run build_id stages, and keeps, the feed of hd51."""
+    return _line_config(tmp_path).artifacts_dir / build_id / "feed" / "hd51"
+
+
 def _release(tmp_path: Path, build_id: str, spec: dict):
     """Stage spec as a fresh tree, as a run does, and release it for hd51."""
-    source = make_feed(tmp_path / "staged" / build_id / "hd51", spec)
+    source = make_feed(_tree(tmp_path, build_id), spec)
     return release_feed(_line_config(tmp_path), "hd51", build_id, source,
                         date(2026, 11, 1)), source
+
+
+def _approve(tmp_path: Path, build_id: str, fp: str) -> None:
+    """Release the held tree of the run build_id, as approve does."""
+    runner_module.release_held(_line_config(tmp_path), "hd51", build_id, fp,
+                               date(2026, 11, 1))
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    return {path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(root.rglob("*")) if path.is_file()}
 
 
 def _store(tmp_path: Path) -> FeedStore:
@@ -443,7 +459,7 @@ def _store(tmp_path: Path) -> FeedStore:
 
 def _snapshot(store: FeedStore) -> tuple:
     return (store.load_highwater(), store.kernel_baseline(),
-            store.released_generation(), store.approval())
+            store.released_generation(), store.rollback())
 
 
 def test_a_first_release_records_table_baseline_and_generation(tmp_path, line):
@@ -495,112 +511,31 @@ def test_a_vanished_package_is_released_once_approved(tmp_path, line):
     assert [(f.kind, f.package) for f in result.findings] == [("vanished", "b")]
     assert result.fingerprint == fingerprint(result.findings, ID1)
 
+    _approve(tmp_path, ID2, result.fingerprint)
     store = _store(tmp_path)
-    store.set_approval(result.fingerprint)
-    (status, _), _ = _release(tmp_path, ID3, _spec(b=None))
-    assert status == "released"
-    assert store.approval() == ""
+    assert store.released_generation() == ID2
     assert store.load_highwater()["b"]["gone"] is True
-    assert line.pointer == {"hd51": ID3}
+    assert line.pointer == {"hd51": ID2}
+    (status, _), _ = _release(tmp_path, ID3, _spec(b=None))
+    assert status == "unchanged"
 
 
-def test_an_approval_for_other_findings_is_discarded(tmp_path, line):
-    _release(tmp_path, ID1, _spec())
-    _store(tmp_path).set_approval("0123456789ab")
-    (status, result), _ = _release(tmp_path, ID2, _spec(b=None))
-    assert status == "held"
-    assert result.discarded == "0123456789ab"
-    assert _store(tmp_path).approval() == ""
-    assert len(line.uploads) == 1
-    body = runner_module._held_issue("hd51", ID2, result)
-    assert ("Die vermerkte Freigabe 0123456789ab passte nicht zu diesen "
-            "Befunden und wurde verworfen.") in body
-
-
-@pytest.mark.parametrize("spec, expected", [(_spec(a="1.1-r0"), "released"),
-                                            (_spec(), "unchanged")])
-def test_an_approval_a_clean_run_does_not_need_is_discarded(
-        tmp_path, line, spec, expected):
-    _release(tmp_path, ID1, _spec())
-    _store(tmp_path).set_approval("0123456789ab")
-    (status, result), _ = _release(tmp_path, ID2, spec)
-    assert (status, result.findings) == (expected, ())
-    assert _store(tmp_path).approval() == ""
-
-
-def test_an_approval_belongs_to_the_generation_it_was_given_against(
-        tmp_path, line):
+def test_an_approval_whose_upload_failed_can_be_given_again(tmp_path, line):
+    # The held tree stays as it was built; the next attempt judges it again.
     _release(tmp_path, ID1, _spec())
     (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
-    # Another release makes ID3 the recorded generation; only then is the
-    # approval for the findings against ID1 given.
-    assert _release(tmp_path, ID3, _spec(a="1.1-r0"))[0][0] == "released"
-    _store(tmp_path).set_approval(held.fingerprint)
-    (status, result), _ = _release(tmp_path, "20261104T060000Z",
-                                   _spec(a="1.1-r0", b=None))
-    assert result.findings == held.findings
-    assert status == "held" and result.fingerprint != held.fingerprint
-    assert result.discarded == held.fingerprint
-    assert line.pointer == {"hd51": ID3}
-
-
-def test_an_unapprovable_finding_stays_held_with_its_approval(tmp_path, line):
-    _release(tmp_path, ID1, _spec())
-    (_, result), _ = _release(tmp_path, ID2, _spec(a="0.9-r0"))
-    _store(tmp_path).set_approval(result.fingerprint)
-    (status, again), _ = _release(tmp_path, ID3, _spec(a="0.9-r0"))
-    assert status == "held" and again.discarded == ""
-    assert _store(tmp_path).approval() == result.fingerprint
-
-
-def test_a_failed_upload_keeps_a_matching_approval(tmp_path, line):
-    _release(tmp_path, ID1, _spec())
-    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
-    _store(tmp_path).set_approval(held.fingerprint)
+    kept = _files(_tree(tmp_path, ID2))
     line.fail_upload.add("hd51")
     with pytest.raises(RuntimeError, match="Feed-Upload"):
-        _release(tmp_path, ID3, _spec(b=None))
-    assert _store(tmp_path).approval() == held.fingerprint
+        _approve(tmp_path, ID2, held.fingerprint)
+    assert _files(_tree(tmp_path, ID2)) == kept
+    assert sorted(p.name for p in _tree(tmp_path, ID2).parent.iterdir()) == [
+        "hd51"]
+    assert _store(tmp_path).released_generation() == ID1
     line.fail_upload.clear()
-    assert _release(tmp_path, "20261104T060000Z",
-                    _spec(b=None))[0][0] == "released"
-    assert _store(tmp_path).approval() == ""
-
-
-def test_an_approval_written_during_a_release_survives_it(tmp_path, line,
-                                                          monkeypatch):
-    _release(tmp_path, ID1, _spec())
-    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
-    store = _store(tmp_path)
-    store.set_approval(held.fingerprint)
-
-    def upload(cfg, machine, build_id, source, previous):
-        store.set_approval("fedcba987654")  # approve runs meanwhile
-        line.upload_generation(cfg, machine, build_id, source, previous)
-    monkeypatch.setattr("tuxbox_release.runner.upload_generation", upload)
-    assert _release(tmp_path, ID3, _spec(b=None))[0][0] == "released"
-    assert store.approval() == "fedcba987654"
-
-
-def test_a_release_killed_after_taking_its_approval_asks_again(
-        tmp_path, line, monkeypatch):
-    _release(tmp_path, ID1, _spec())
-    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
-    _store(tmp_path).set_approval(held.fingerprint)
-
-    def killed(self):
-        raise runner_module.RunAborted("SIGTERM erhalten, Lauf abgebrochen")
-    monkeypatch.setattr(FeedStore, "clear_rollback", killed)
-    with pytest.raises(runner_module.RunAborted):
-        _release(tmp_path, ID3, _spec(b=None))
-    monkeypatch.undo()
-    line.install(monkeypatch)
-    store = _store(tmp_path)
-    assert store.approval() == "" and store.released_generation() == ID3
-    (status, result), _ = _release(tmp_path, "20261104T060000Z",
-                                   _spec(b=None))
-    assert status == "held"
-    assert [f.kind for f in result.findings] == ["vanished"]
+    _approve(tmp_path, ID2, held.fingerprint)
+    assert line.pointer == {"hd51": ID2}
+    assert not _tree(tmp_path, ID2).parent.exists()
 
 
 def test_a_failed_switch_keeps_the_record_and_the_next_run_links_to_it(
@@ -722,12 +657,11 @@ def test_an_approved_release_with_a_failed_switch_needs_no_new_approval(
     # approval let go; that must not bring the package back into the table.
     _release(tmp_path, ID1, _spec())
     (_, result), _ = _release(tmp_path, ID2, _spec(b=None))
-    _store(tmp_path).set_approval(result.fingerprint)
     line.fail_switch.add("hd51")
     with pytest.raises(RuntimeError, match="Umschalten"):
-        _release(tmp_path, ID3, _spec(b=None))
+        _approve(tmp_path, ID2, result.fingerprint)
     line.fail_switch.clear()
-    (status, _), _ = _release(tmp_path, "20261104T060000Z", _spec(b=None))
+    (status, _), _ = _release(tmp_path, ID3, _spec(b=None))
     assert status == "released"
     assert _store(tmp_path).load_highwater()["b"]["gone"] is True
 
@@ -783,8 +717,7 @@ def test_a_store_restored_from_an_older_copy_takes_marks_from_the_line(
     copy = _copy_store(tmp_path, "copy")
     (copy / "kernel.sha256").unlink()  # a copy from before the baseline
     (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
-    _store(tmp_path).set_approval(held.fingerprint)
-    assert _release(tmp_path, ID3, _spec(b=None))[0][0] == "released"
+    _approve(tmp_path, ID2, held.fingerprint)
 
     store = _restore_store(tmp_path, copy)
     assert "gone" not in store.load_highwater()["b"]
@@ -815,54 +748,6 @@ def test_a_line_that_serves_indexes_without_its_records_is_refused(
             f'"tuxbox-release feed-rollback" wiederherstellen$')):
         _release(tmp_path, ID2, _spec(a="1.1-r0"))
     assert len(line.uploads) == 1
-
-
-def test_a_restored_store_cannot_use_a_consumed_approval_again(tmp_path,
-                                                               line):
-    # Approval against A, B uses it to drop b, C brings b back, the store
-    # of A (with its approval) is restored, and b goes again.
-    _release(tmp_path, ID1, _spec())
-    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
-    _store(tmp_path).set_approval(held.fingerprint)
-    backup = _copy_store(tmp_path, "backup")
-    assert _release(tmp_path, ID3, _spec(b=None))[0][0] == "released"
-    assert _release(tmp_path, ID4, _spec())[0][0] == "released"
-    store = _restore_store(tmp_path, backup)
-    assert store.approval() == held.fingerprint
-
-    (status, result), _ = _release(tmp_path, "20261105T060000Z",
-                                   _spec(b=None))
-    assert status == "held"
-    assert result.findings == held.findings
-    assert result.fingerprint == fingerprint(result.findings, ID4)
-    assert result.outdated == held.fingerprint
-    assert store.approval() == ""
-    body = runner_module._held_issue("hd51", "20261105T060000Z", result)
-    assert (f"Die vermerkte Freigabe {held.fingerprint} stammt aus einem "
-            f"aelteren Stand und wurde verworfen.") in body
-    assert line.pointer == {"hd51": ID4}
-
-
-def test_an_approval_dropped_as_outdated_is_noted_in_the_run(tmp_path,
-                                                            monkeypatch):
-    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
-    assert lr.run(ID1, packages_only=True) == 0
-    lr.store("hd51").set_approval("0123456789ab")
-    shutil.copytree(lr.store("hd51").root, tmp_path / "with-approval",
-                    symlinks=True)
-    lr.specs["hd51"] = _spec(a="1.1-r0")
-    assert lr.run(ID2, packages_only=True) == 0
-    shutil.rmtree(lr.store("hd51").root)
-    shutil.copytree(tmp_path / "with-approval", lr.store("hd51").root,
-                    symlinks=True)
-    lr.mails.clear()
-    lr.specs["hd51"] = _spec(a="1.2-r0")
-    assert lr.run(ID3, packages_only=True) == 0
-    notice = lr.machines(ID3)["hd51"]["notice"]
-    assert notice == ("Die vermerkte Freigabe 0123456789ab stammt aus einem "
-                      "aelteren Stand und wurde verworfen.")
-    [(_, body)] = lr.mails
-    assert notice in body
 
 
 def test_a_line_that_serves_nothing_is_still_unpublished(tmp_path, line):
@@ -936,6 +821,7 @@ def test_a_line_with_a_missing_package_is_not_unchanged(tmp_path, line):
 
 
 # --- a whole run with the feed line ------------------------------------------
+
 
 class LineRun:
     """Whole runs over several machines with build and outside world faked."""
@@ -1115,8 +1001,60 @@ def test_a_held_approvable_machine_names_the_approval_command(tmp_path,
     [(_, body, _)] = lr.issues
     assert "vanished" in body
     held_fp = lr.machines(ID1)["hd51"]["fingerprint"]
-    assert (f"tuxbox-release approve --machine hd51 --fingerprint {held_fp}"
-            in body)
+    assert (f"    tuxbox-release approve --machine hd51 --run {ID1} "
+            f"--fingerprint {held_fp}") in body.splitlines()
+    # Package runs prune the kept trees of older package runs.
+    assert ("bis auf die drei neuesten, die noch angehaltene oder "
+            "fehlgeschlagene Feeds enthalten") in body
+
+
+def test_the_held_tree_of_an_image_run_is_kept_until_it_is_approved(
+        tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    lr.hold("hd51", {"c": {"version": "1.0-r0", "sha256": "0" * 64,
+                           "filename": "c_1.0-r0_all.ipk",
+                           "architecture": "all"}})
+    assert lr.run(ID1) == 1
+    [(_, body, _)] = lr.issues
+    assert f"--run {ID1} " in body
+    assert ("Den Stand eines Monatsbuilds entfernt kein Aufraeumschritt: er "
+            "bleibt, bis er freigegeben oder von Hand geloescht wird.") in body
+
+
+def test_each_night_held_alike_names_its_own_run(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    assert lr.run(ID1, packages_only=True) == 0
+    lr.specs["hd51"] = _spec(b=None)
+    assert lr.run(ID2, packages_only=True) == 2
+    assert lr.run(ID3, packages_only=True) == 2
+    [(_, first, key2), (_, second, key3)] = lr.issues
+    assert key2 == key3, "the same findings got a second issue"
+    assert f"--run {ID2} " in first and ID3 not in first
+    assert f"--run {ID3} " in second and ID2 not in second
+
+
+def test_approving_a_held_run_releases_its_kept_tree(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    assert lr.run(ID1, packages_only=True) == 0
+    lr.specs["hd51"] = _spec(b=None)
+    assert lr.run(ID2, packages_only=True) == 2
+    held_fp = lr.machines(ID2)["hd51"]["fingerprint"]
+    feed_dir = lr.cfg.artifacts_dir / ID2 / "feed"
+    assert [p.name for p in feed_dir.iterdir()] == ["hd51"]
+
+    runner_module.release_held(lr.cfg, "hd51", ID2, held_fp,
+                               date(2026, 11, 1))
+
+    assert lr.line.pointer == {"hd51": ID2}
+    entry = lr.machines(ID2)["hd51"]
+    assert (entry["feed"], entry["generation"], entry["approved"]) == (
+        "released", ID2, True)
+    assert entry["fingerprint"] == held_fp
+    assert not feed_dir.exists()
+    assert lr.store("hd51").load_highwater()["b"]["gone"] is True
+    # The next night builds the same: the line serves it already.
+    assert lr.run(ID3, packages_only=True) == 0
+    assert lr.machines(ID3)["hd51"]["feed"] == "unchanged"
 
 
 def test_an_image_run_without_any_released_feed_publishes_nothing(
@@ -1286,6 +1224,7 @@ def test_sigterm_during_a_feed_release_stops_the_run(tmp_path, monkeypatch):
 
 
 # --- one machine's failure stays with that machine -----------------------------
+
 
 @pytest.mark.parametrize("error", [OSError(28, "No space left on device"),
                                    ValueError("kaputt"),

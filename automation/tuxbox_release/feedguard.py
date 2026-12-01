@@ -64,11 +64,6 @@ class GuardResult:
     removed: frozenset[str]  # left the feed and are on the removal list
     #: Set by the release: what an approval of these findings must name.
     fingerprint: str = ""
-    #: Set by the release: a stored approval it discarded as not matching.
-    discarded: str = ""
-    #: Set by the release: a stored approval it discarded because the line
-    #: serves a newer generation than the store had recorded.
-    outdated: str = ""
 
 
 def _located(feed: dict[str, dict[str, Package]]
@@ -293,8 +288,8 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
 def fingerprint(findings: Iterable[Finding], base: str = "") -> str:
     """Short digest that names one set of findings for an approval.
 
-    base is the generation the store had recorded when the findings were
-    found: an approval holds only for the state it was given against.
+    base is the newest generation the findings were judged against: an
+    approval holds only for the state it was given against.
     """
     lines = sorted(f"{f.kind}|{f.package}|{f.old}|{f.new}\n" for f in findings)
     lines.append(f"base|{base}\n")

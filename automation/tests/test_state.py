@@ -6,8 +6,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from tuxbox_release import state as state_module
 from tuxbox_release.state import (LOCK_ATTEMPTS, BuildState, acquire_lock,
-                                  last_state, new_build_id)
+                                  is_build_id, last_state, new_build_id,
+                                  update_run)
 
 
 def test_build_id_is_sortable_utc():
@@ -110,6 +112,51 @@ def test_update_machine_adds_to_the_entry(tmp_path):
     entry = state.read()["machines"]["hd51"]
     assert entry["status"] == "ok" and entry["image_version"] == "4.0.35.501"
     assert entry["feed"] == "released" and entry["changes"] == 3
+
+
+
+def test_update_run_changes_one_machine_of_an_earlier_run(tmp_path,
+                                                         monkeypatch):
+    older = BuildState(tmp_path, "20261101T060000Z")
+    older.machine_result("hd51", "ok")
+    older.update_machine("hd51", feed="held", fingerprint="0123456789ab")
+    older.machine_result("hd60", "ok")
+    BuildState(tmp_path, "20261102T060000Z")
+    last = (tmp_path / "last.json").read_bytes()
+    renamed = []
+    real = os.replace
+
+    def replace(src, dst):
+        renamed.append((Path(src).parent, Path(dst).name))
+        real(src, dst)
+    monkeypatch.setattr(state_module.os, "replace", replace)
+
+    update_run(tmp_path, "20261101T060000Z", "hd51", feed="released",
+               generation="20261101T060000Z", approved=True)
+
+    entry = older.read()["machines"]["hd51"]
+    assert entry == {**entry, "status": "ok", "fingerprint": "0123456789ab",
+                     "feed": "released", "generation": "20261101T060000Z",
+                     "approved": True}
+    assert older.read()["machines"]["hd60"]["status"] == "ok"
+    assert renamed == [(tmp_path, "20261101T060000Z.json")]
+    assert (tmp_path / "last.json").read_bytes() == last
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "20261101T060000Z.json", "20261102T060000Z.json", "last.json"]
+
+
+def test_update_run_of_a_missing_run_does_nothing(tmp_path):
+    update_run(tmp_path, "20261101T060000Z", "hd51", feed="released")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("20261101T060000Z", True), ("20261101T060000", False),
+    ("2026-11-01", False), ("../20261101T060000Z", False),
+    ("20261101T060000Z\n", False), ("", False)])
+def test_a_build_id_is_what_new_build_id_writes(value, expected):
+    assert is_build_id(value) is expected
+    assert is_build_id(new_build_id())
 
 
 # --- the run lock between processes -------------------------------------------

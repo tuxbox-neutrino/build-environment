@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from fakeline import FakeLine
 from feedhelpers import make_feed
 from tuxbox_release import runner
 from tuxbox_release.config import load_config
-from tuxbox_release.feedguard import fingerprint
+from tuxbox_release.feedguard import Finding, fingerprint
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.state import BuildState, acquire_lock
 
@@ -85,12 +86,36 @@ def _store(env: Path, machine: str = "hd51") -> FeedStore:
     return FeedStore(_cfg(env).feed_state_dir / machine)
 
 
-def _release(tmp_path: Path, env: Path, build_id: str, a: str):
-    """Stage a two-package feed with package a at version a and release it."""
-    source = make_feed(tmp_path / "staged" / build_id / "hd51",
-                       {"all": [{"name": "a", "version": a},
-                                {"name": "b", "version": "1.0-r0"}]})
+def _tree_of(env: Path, build_id: str, machine: str = "hd51") -> Path:
+    """Where a run stages, and keeps, the feed of machine."""
+    return _cfg(env).artifacts_dir / build_id / "feed" / machine
+
+
+def _release(tmp_path: Path, env: Path, build_id: str, a: str,
+             b: bool = True, c: bool = False):
+    """Stage a feed with package a at version a (b and c at 1.0-r0 when
+    given) where a run stages it, and release it."""
+    packages = [{"name": "a", "version": a}]
+    packages += [{"name": name, "version": "1.0-r0"}
+                 for name, there in (("b", b), ("c", c)) if there]
+    source = make_feed(_tree_of(env, build_id), {"all": packages})
     return runner.release_feed(_cfg(env), "hd51", build_id, source, DAY)
+
+
+def _run(tmp_path: Path, env: Path, build_id: str, a: str = "1.0-r0",
+         b: bool = True, c: bool = False):
+    """One packages run of hd51 as the runner records it in its state."""
+    status, result = _release(tmp_path, env, build_id, a, b, c)
+    state = BuildState(_cfg(env).state_dir, build_id, mode="packages")
+    state.machine_result("hd51", "ok")
+    extra = ({"fingerprint": result.fingerprint,
+              "findings": [asdict(f) for f in result.findings]}
+             if status == "held" else {})
+    generation = (build_id if status == "released"
+                  else _store(env).released_generation())
+    state.update_machine("hd51", feed=status, generation=generation,
+                         changes=len(result.changes), **extra)
+    return status, result
 
 
 def _rollback(cli, env: Path, generation: str = ID1,
@@ -99,9 +124,15 @@ def _rollback(cli, env: Path, generation: str = ID1,
                      "--generation", generation])
 
 
-def _approve(cli, env: Path, fp: str, machine: str = "hd51") -> int:
+def _approve(cli, env: Path, run: str, fp: str, machine: str = "hd51") -> int:
     return cli.main(["approve", "--env", str(env), "--machine", machine,
-                     "--fingerprint", fp])
+                     "--run", run, "--fingerprint", fp])
+
+
+def _files(root: Path) -> dict[str, bytes]:
+    """Every regular file below root by relative path, with its content."""
+    return {path.relative_to(root).as_posix(): path.read_bytes()
+            for path in sorted(root.rglob("*")) if path.is_file()}
 
 
 def _two_generations(tmp_path: Path, env: Path) -> None:
@@ -196,41 +227,188 @@ def test_the_existing_call_forms_reach_their_command(
 
 # --- approve -------------------------------------------------------------------
 
-@pytest.mark.parametrize("machine, fp", [
-    ("hd52", FP),               # not configured
-    ("hd51", FP[:11]),          # too short
-    ("hd51", FP + "c"),         # too long
-    ("hd51", FP[:11] + "g"),    # not hex
-    ("hd51", ""),
+def test_approve_help_names_its_options():
+    result = subprocess.run([sys.executable, str(SCRIPT), "approve", "--help"],
+                            capture_output=True, text=True, check=True)
+    for option in ("--machine", "--run", "--fingerprint", "--env"):
+        assert option in result.stdout
+
+
+@pytest.mark.parametrize("machine, run, fp", [
+    ("hd52", ID2, FP),                  # not configured
+    ("hd51", "2026-11-02", FP),         # not a build id
+    ("hd51", ID2 + "x", FP),
+    ("hd51", f"../{ID2}", FP),
+    ("hd51", "", FP),
+    ("hd51", ID2, FP[:11]),             # too short
+    ("hd51", ID2, FP + "c"),            # too long
+    ("hd51", ID2, FP[:11] + "g"),       # not hex
+    ("hd51", ID2, ""),
 ])
 def test_approve_refuses_bad_input_and_writes_nothing(tmp_path, cli, capsys,
-                                                      machine, fp):
+                                                      signals, machine, run,
+                                                      fp):
     env = _env(tmp_path)
-    assert _approve(cli, env, fp, machine) == 2
+    assert _approve(cli, env, run, fp, machine) == 2
     assert not (tmp_path / "work").exists()
     captured = capsys.readouterr()
     assert captured.err and not captured.out
-
-
-def test_approve_writes_the_approval_without_secrets_or_lock(tmp_path, cli,
-                                                             capsys):
-    env = _env(tmp_path)
-    cfg = _cfg(env)
-    # The lock belongs to runs; an approval may be given while one runs.
-    with acquire_lock(cfg.state_dir):
-        assert _approve(cli, env, FP.upper()) == 0
-    assert _store(env).approval() == FP
-    assert capsys.readouterr().out == (
-        "Freigabe fuer hd51 vermerkt; sie gilt fuer den naechsten Lauf mit "
-        "genau diesen Befunden.\n")
+    assert signals == []
 
 
 def test_approve_refuses_an_incomplete_feed_configuration(tmp_path, cli,
                                                           capsys):
     env = _env(tmp_path, feed=False)
-    assert _approve(cli, env, FP) == 1
+    assert _approve(cli, env, ID2, FP) == 1
     assert not (tmp_path / "work").exists()
     assert "TUXBOX_FEED_BASE_URL" in capsys.readouterr().err
+
+
+def _held(tmp_path: Path, env: Path, build_id: str = ID2, **spec):
+    """ID1 released, then build_id held; returns its guard result."""
+    assert _run(tmp_path, env, ID1)[0] == "released"
+    status, result = _run(tmp_path, env, build_id, **spec)
+    assert status == "held"
+    return result
+
+
+def test_approve_publishes_exactly_the_held_build(tmp_path, cli, line,
+                                                  signals, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    assert [(f.kind, f.package) for f in held.findings] == [("vanished", "b")]
+    tree = _tree_of(env, ID2)
+    kept = _files(tree)
+    capsys.readouterr()
+
+    assert _approve(cli, env, ID2, held.fingerprint.upper()) == 0
+
+    assert capsys.readouterr().out == (
+        f"Feed von hd51 freigegeben: der Stand des Laufs {ID2} ist "
+        f"online.\n")
+    assert signals == ["installed"]
+    assert line.pointer == {"hd51": ID2}
+    assert line.uploads[-1] == ("hd51", ID2, ID1)
+    served = _files(line.root / "hd51" / ID2)
+    assert {name: served.get(name) for name in kept} == kept
+    store = _store(env)
+    assert store.released_generation() == ID2
+    assert store.load_highwater()["b"]["gone"] is True
+    assert json.loads(served["line.json"])["rollback"] == ""
+    assert not tree.exists() and not tree.parent.exists()
+    entry = json.loads((_cfg(env).state_dir / f"{ID2}.json").read_text()
+                       )["machines"]["hd51"]
+    assert (entry["feed"], entry["generation"], entry["approved"]) == (
+        "released", ID2, True)
+
+
+def test_a_later_run_does_not_change_what_approve_publishes(tmp_path, cli,
+                                                            line):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    # The next night builds a newer a and is held for the same findings.
+    status, later = _run(tmp_path, env, ID3, a="1.1-r0", b=False)
+    assert status == "held" and later.fingerprint == held.fingerprint
+    index = (_tree_of(env, ID2) / "all" / "Packages").read_bytes()
+
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+
+    served = line.root / "hd51" / ID2 / "all"
+    assert (served / "Packages").read_bytes() == index
+    assert b"Version: 1.0-r0" in index and b"1.1-r0" not in index
+    assert "a_1.1-r0_all.ipk" not in {p.name for p in served.iterdir()}
+    assert _tree_of(env, ID3).is_dir()
+    # Released with b gone, the next build without b is not held.
+    assert _run(tmp_path, env, ID4, a="1.1-r0", b=False)[0] == "released"
+
+
+def _refused(cli, env: Path, line: FakeLine, capsys, run: str, fp: str,
+             says: str) -> None:
+    """approve returns 1 with says on stderr; nothing goes online."""
+    uploads, pointer = list(line.uploads), dict(line.pointer)
+    generation = _store(env).released_generation()
+    capsys.readouterr()
+    assert _approve(cli, env, run, fp) == 1
+    captured = capsys.readouterr()
+    assert captured.err == f"{says}\n" and not captured.out
+    assert line.uploads == uploads and line.pointer == pointer
+    assert _store(env).released_generation() == generation
+
+
+def test_approve_refuses_another_fingerprint(tmp_path, cli, line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    _refused(cli, env, line, capsys, ID2, FP,
+             f"Feed hd51: die Befunde haben sich seit dem Lauf {ID2} "
+             f"geaendert (jetzt {held.fingerprint}); nichts freigegeben")
+    assert _tree_of(env, ID2).is_dir()
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_approve_refuses_a_run_whose_tree_is_gone(tmp_path, cli, line,
+                                                  capsys, removed):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    run = ID2 if removed else "20261031T060000Z"
+    if removed:
+        shutil.rmtree(_tree_of(env, ID2))
+    _refused(cli, env, line, capsys, run, held.fingerprint,
+             f"Feed hd51: der angehaltene Stand des Laufs {run} liegt nicht "
+             f"mehr vor; den naechsten Lauf abwarten")
+
+
+def test_approve_refuses_findings_that_cannot_be_approved(tmp_path, cli,
+                                                          line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, a="0.9-r0")
+    assert [f.kind for f in held.findings] == ["backwards"]
+    _refused(cli, env, line, capsys, ID2, held.fingerprint,
+             f"Feed hd51: die Befunde des Laufs {ID2} sind nicht freigebbar")
+
+
+def test_approve_refuses_findings_changed_by_a_later_release(tmp_path, cli,
+                                                             line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    assert _run(tmp_path, env, ID3, c=True)[0] == "released"
+    now = fingerprint([Finding("vanished", "b", "1.0-r0"),
+                       Finding("vanished", "c", "1.0-r0")], ID3)
+    _refused(cli, env, line, capsys, ID2, held.fingerprint,
+             f"Feed hd51: die Befunde haben sich seit dem Lauf {ID2} "
+             f"geaendert (jetzt {now}); nichts freigegeben")
+
+
+def test_approve_refuses_a_run_without_findings_any_more(tmp_path, cli,
+                                                         line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    assert _run(tmp_path, env, ID3, b=False)[0] == "held"
+    assert _approve(cli, env, ID3, held.fingerprint) == 0
+    _refused(cli, env, line, capsys, ID2, held.fingerprint,
+             f"Feed hd51: der Stand des Laufs {ID2} hat keine Befunde mehr; "
+             f"der naechste Lauf gibt ihn frei")
+
+
+def test_approve_waits_for_a_running_build(tmp_path, cli, line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    capsys.readouterr()
+    with acquire_lock(_cfg(env).state_dir) as lock:
+        assert _approve(cli, env, ID2, held.fingerprint) == 1
+        assert lock.read_text() == f"{os.getpid()}\n"
+    assert "Build" in capsys.readouterr().err
+    assert line.pointer == {"hd51": ID1} and len(line.uploads) == 1
+    assert _tree_of(env, ID2).is_dir()
+
+
+def test_a_file_named_approved_does_not_release_a_held_feed(tmp_path, line):
+    # A store of an earlier version may still hold one.
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    (_store(env).root / "approved").write_text(f"{held.fingerprint}\n")
+    status, again = _run(tmp_path, env, ID3, b=False)
+    assert status == "held" and again.fingerprint == held.fingerprint
+    assert line.pointer == {"hd51": ID1}
 
 
 # --- feed-rollback -------------------------------------------------------------
@@ -356,14 +534,6 @@ def test_a_rollback_repairs_a_line_without_its_records_and_warns(
     assert "zurueckgedreht" in captured.out
 
 
-def test_a_rollback_removes_a_stored_approval(tmp_path, cli, line):
-    env = _env(tmp_path)
-    _two_generations(tmp_path, env)
-    _store(env).set_approval(FP)
-    assert _rollback(cli, env) == 0
-    assert _store(env).approval() == ""
-
-
 def test_an_os_error_of_a_rollback_is_one_line_on_stderr(tmp_path, cli, line,
                                                          capsys, monkeypatch):
     env = _env(tmp_path)
@@ -434,11 +604,11 @@ def test_after_a_rollback_the_next_release_waits_for_an_approval(
     assert line.pointer == {"hd51": ROLLBACK_ID}
 
     assert result.fingerprint == fingerprint(result.findings, ROLLBACK_ID)
-    assert _approve(cli, env, result.fingerprint) == 0
-    status, _ = _release(tmp_path, env, ID4, "1.2-r0")
+    assert _approve(cli, env, ID3, result.fingerprint) == 0
+    assert line.pointer == {"hd51": ID3}
+    assert _store(env).rollback() == ""
+    status, _ = _release(tmp_path, env, ID4, "1.3-r0")
     assert status == "released" and line.pointer == {"hd51": ID4}
-    store = _store(env)
-    assert store.rollback() == "" and store.approval() == ""
 
 
 def test_a_rollback_names_its_hold_on_the_line(tmp_path, cli, line):
@@ -474,30 +644,51 @@ def test_an_approved_release_ends_the_hold_on_the_line(tmp_path, cli, line):
     _two_generations(tmp_path, env)
     assert _rollback(cli, env) == 0
     _, result = _release(tmp_path, env, ID3, "1.2-r0")
-    assert _approve(cli, env, result.fingerprint) == 0
-    assert _release(tmp_path, env, ID4, "1.2-r0")[0] == "released"
-    served = json.loads((line.root / "hd51" / ID4 / "line.json").read_text())
+    assert _approve(cli, env, ID3, result.fingerprint) == 0
+    served = json.loads((line.root / "hd51" / ID3 / "line.json").read_text())
     assert served["rollback"] == ""
 
 
 def test_an_approved_release_after_a_rollback_is_not_held_again(
-        tmp_path, cli, line):
-    # The approval and the hold are used up once the release is recorded,
-    # even when the pointer switch behind the record fails.
+        tmp_path, cli, line, capsys):
+    # The hold is used up once the release is recorded, even when the
+    # pointer switch behind the record fails.
     env = _env(tmp_path)
     _two_generations(tmp_path, env)
     assert _rollback(cli, env) == 0
     _, result = _release(tmp_path, env, ID3, "1.2-r0")
-    assert _approve(cli, env, result.fingerprint) == 0
     line.fail_switch.add("hd51")
-    with pytest.raises(RuntimeError, match="Umschalten"):
-        _release(tmp_path, env, ID4, "1.2-r0")
+    assert _approve(cli, env, ID3, result.fingerprint) == 1
+    assert "Umschalten fehlgeschlagen" in capsys.readouterr().err
     line.fail_switch.clear()
+    assert _store(env).rollback() == ""
 
     status, _ = _release(tmp_path, env, ID5, "1.2-r0")
     assert status == "released" and line.pointer == {"hd51": ID5}
+
+
+def test_an_approval_killed_after_its_record_keeps_the_hold(
+        tmp_path, cli, line, monkeypatch, capsys):
+    # The hold is cleared only after the record: an approval that stops
+    # before that leaves the line held, never released twice unasked.
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    assert _rollback(cli, env) == 0
+    _, result = _release(tmp_path, env, ID3, "1.2-r0")
+
+    def killed(self):
+        raise runner.RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr(FeedStore, "clear_rollback", killed)
+    capsys.readouterr()
+    assert _approve(cli, env, ID3, result.fingerprint) == 1
+    assert capsys.readouterr().err == "SIGTERM erhalten, Lauf abgebrochen\n"
+    monkeypatch.undo()
+    line.install(monkeypatch)
     store = _store(env)
-    assert store.rollback() == "" and store.approval() == ""
+    assert store.released_generation() == ID3 and store.rollback() == ID1
+    status, again = _release(tmp_path, env, ID4, "1.2-r0")
+    assert status == "held"
+    assert [f.kind for f in again.findings] == ["rolled-back"]
 
 
 def test_the_held_issue_of_a_rollback_has_no_empty_package(tmp_path):
@@ -506,8 +697,9 @@ def test_the_held_issue_of_a_rollback_has_no_empty_package(tmp_path):
         findings=(Finding("rolled-back", "", ID1,
                           detail="Linie wurde zurueckgedreht"),),
         changes=(), kernel_digest="", removed=frozenset(), fingerprint=FP)
-    body = runner._held_issue("hd51", ID3, result)
-    assert f"--fingerprint {FP}" in body
+    body = runner._held_issue("hd51", ID3, result, packages=True)
+    assert (f"    tuxbox-release approve --machine hd51 --run {ID3} "
+            f"--fingerprint {FP}") in body.splitlines()
     assert (f"- `rolled-back`: `{ID1}` -> `-` (Linie wurde zurueckgedreht)"
             in body.splitlines())
     assert "``" not in body
@@ -541,12 +733,41 @@ def test_status_shows_a_held_machine_with_its_fingerprint(tmp_path, cli,
     assert f"  hd60       ok, Feed released, Generation {ID3}\n" in out
 
 
+def test_status_names_the_run_and_fingerprint_to_approve(tmp_path, cli,
+                                                         line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    capsys.readouterr()
+
+    assert cli.main(["status", "--env", str(env)]) == 0
+
+    out = capsys.readouterr().out
+    assert out.startswith(f"Lauf {ID2}\n")
+    assert (f"  hd51       ok, Feed held, Generation {ID1}, Fingerabdruck "
+            f"{held.fingerprint}\n"
+            f"             freigeben: tuxbox-release approve --machine hd51 "
+            f"--run {ID2} --fingerprint {held.fingerprint}\n") in out
+
+
+def test_status_says_when_a_hold_cannot_be_approved(tmp_path, cli, line,
+                                                    capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, a="0.9-r0")
+    capsys.readouterr()
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert (f"  hd51       ok, Feed held, Generation {ID1}, Fingerabdruck "
+            f"{held.fingerprint}\n"
+            f"             nicht freigebbar\n") in out
+    assert "tuxbox-release approve" not in out
+
+
 def test_status_shows_what_each_feed_store_holds(tmp_path, cli, line,
                                                  capsys):
     env = _env(tmp_path)
     _two_generations(tmp_path, env)
     assert _rollback(cli, env) == 0
-    _store(env).set_approval(FP)
+    (_store(env).root / "approved").write_text(f"{FP}\n")  # ignored
     _run_state(env)
     capsys.readouterr()
 
@@ -555,8 +776,7 @@ def test_status_shows_what_each_feed_store_holds(tmp_path, cli, line,
     out = capsys.readouterr().out
     store_part = out[out.index("Feed-Linie 4.0\n"):]
     assert store_part == (f"Feed-Linie 4.0\n  hd51       Generation "
-                          f"{ROLLBACK_ID}, Freigabe {FP}, zurueckgedreht auf "
-                          f"{ID1}\n")
+                          f"{ROLLBACK_ID}, zurueckgedreht auf {ID1}\n")
 
 
 def test_status_names_an_unreadable_feed_store(tmp_path, cli, capsys):
@@ -591,11 +811,11 @@ def test_status_shows_the_feed_stores_once_a_line_is_configured(tmp_path, cli,
                                                                 capsys):
     env = _env(tmp_path, feed=False, TUXBOX_FEED_LINE="4.0")
     _run_state(env)
-    _store(env).set_approval(FP)
+    _store(env).set_rollback(ID1)
     assert cli.main(["status", "--env", str(env)]) == 0
     out = capsys.readouterr().out
     assert out.endswith(f"Feed-Linie 4.0\n  hd51       Generation -, "
-                        f"Freigabe {FP}\n")
+                        f"zurueckgedreht auf {ID1}\n")
 
 
 def test_status_works_before_the_feed_settings_exist(tmp_path, cli, capsys):

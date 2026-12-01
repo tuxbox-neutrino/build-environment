@@ -331,6 +331,34 @@ def test_an_exception_right_after_the_switch_keeps_the_new_state(
     assert again.released_generation() == "C"
 
 
+def test_an_exception_after_the_index_copy_is_named_keeps_it(tmp_path,
+                                                            monkeypatch):
+    # A signal can arrive after the copy got its name, before record ends;
+    # the saved index of the generation current selects must stay.
+    store = FeedStore(tmp_path / "store")
+    _release(store, tmp_path, "A", {ARCH: _pkgs(("foo", "1.0"))}, DAY0)
+    staged_b, feed_b = _staged(tmp_path, "B", {ARCH: _pkgs(("foo", "2.0"))})
+    states = store.root / "released.d"
+    real = feedstore._sync_dir
+
+    def interrupted(path):
+        if Path(path) == states:  # the sync after the copy was named
+            raise RuntimeError("SIGTERM erhalten, Lauf abgebrochen")
+        real(path)
+    monkeypatch.setattr(feedstore, "_sync_dir", interrupted)
+    with pytest.raises(RuntimeError, match="SIGTERM"):
+        store.record("B", staged_b, feed_b, DAY0)
+    monkeypatch.setattr(feedstore, "_sync_dir", real)
+
+    again = FeedStore(store.root)
+    assert again.released_generation() == "B"
+    assert _tree(again.released_dir) == _tree(staged_b)
+    saved = again.generation_indexes("B")
+    assert saved is not None
+    assert (saved / ARCH / "Packages").read_bytes() == (
+        staged_b / ARCH / "Packages").read_bytes()
+
+
 def test_record_flushes_before_it_switches(tmp_path, monkeypatch):
     events = []
     monkeypatch.setattr(feedstore.os, "sync", lambda: events.append("sync"))

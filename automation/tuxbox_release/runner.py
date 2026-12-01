@@ -18,7 +18,7 @@ from .build import (build_machine, cleanup_tmpdir, container_name, free_gb,
                     keep_mirrored_objects, remove_container)
 from .collect import (MachineArtifacts, archive_release, collect_machine,
                       scan_build_log, write_sha256sums)
-from .config import Config
+from .config import Config, Machine
 from .feed import (collect_feed, feed_config_problem, feed_dest_path,
                    image_feed_url, verify_image_feed)
 from .feedguard import (Finding, GuardResult, evaluate, fingerprint,
@@ -242,6 +242,28 @@ def _report_mail(cfg: Config, state: BuildState, subject: str,
         state.append("mail_errors", text)
 
 
+def _remove_containers(cfg: Config, state: BuildState, unreported: list[str],
+                       build_id: str) -> list[Machine]:
+    """Remove the leftover container of every configured machine.
+
+    Returns the machines whose container is still there; each is recorded
+    as failed with an issue, and the run goes on without it.
+    """
+    stuck = []
+    for machine in cfg.machines:
+        if remove_container(machine):
+            continue
+        stuck.append(machine)
+        reason = (f"Container {container_name(machine)} laeuft noch und "
+                  f"liess sich nicht entfernen")
+        state.machine_result(machine.machine, "failed", reason=reason)
+        _report_issue(cfg, state, unreported, machine.machine,
+                      f"[build] {machine.machine} fehlgeschlagen",
+                      f"Lauf `{build_id}`: {reason}.",
+                      issue_fingerprint(machine.machine, reason))
+    return stuck
+
+
 def _run_phases(cfg: Config, today: date, state: BuildState,
                 run_dir: Path, build_id: str, dry_run: bool,
                 keep_draft: bool, packages_only: bool = False) -> int:
@@ -261,13 +283,19 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         # needs. Before the space check: their leftovers may be what
         # fills it.
         cleanup += _prune_old_runs(cfg, build_id)
+    # A runner that was killed leaves its containers building; their
+    # TMPDIRs may be what fills the disk, so they go before any space
+    # check. A machine whose container stays fails and keeps its TMPDIR.
+    stuck = ([] if dry_run else
+             _remove_containers(cfg, state, unreported, build_id))
     problems = preflight(cfg, require_feed=not dry_run)
     if problems:
         _note_cleanup(run_dir, cleanup)
         state.finish("preflight", "failed", problems=problems,
                      **_cleanup_state(cleanup))
         _report_mail(cfg, state, mail_subject(f"{kind} nicht gestartet"),
-                     "\n".join(problems + _cleanup_lines(cleanup)))
+                     "\n".join(problems + _cleanup_lines(cleanup) +
+                               _unreported_lines(unreported)))
         return 1
     state.finish("preflight", "ok")
 
@@ -292,7 +320,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     artefact_dir = cfg.artifacts_dir / build_id / "images"
     # The feed is staged beside the images and leaves once it is online.
     feed_dir = cfg.artifacts_dir / build_id / "feed"
-    built, failed, results, diffs = [], [], [], {}
+    built, failed, results, diffs = [], list(stuck), [], {}
     sections: dict[str, dict[str, str]] = {}
     # Machines whose feed could not be staged: they fail on their own.
     staging: dict[str, str] = {}
@@ -301,18 +329,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         if dry_run:
             state.machine_result(machine.machine, "skipped (dry-run)")
             continue
-        # A runner that was killed leaves its container building. It goes
-        # before the space check, since its TMPDIR may be what fills the
-        # disk; one that stays keeps its TMPDIR.
-        if not remove_container(machine):
-            failed.append(machine)
-            reason = (f"Container {container_name(machine)} laeuft noch und "
-                      f"liess sich nicht entfernen")
-            state.machine_result(machine.machine, "failed", reason=reason)
-            _report_issue(cfg, state, unreported, machine.machine,
-                          f"[build] {machine.machine} fehlgeschlagen",
-                          f"Lauf `{build_id}`: {reason}.",
-                          issue_fingerprint(machine.machine, reason))
+        if machine in stuck:
             continue
         if free_gb(cfg.tmp_root) < MIN_FREE_GB:
             failed.append(machine)

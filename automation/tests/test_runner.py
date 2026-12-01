@@ -1488,8 +1488,8 @@ def test_sigterm_while_reporting_still_ends_the_run(tmp_path, monkeypatch):
     assert lr.line.pointer == {}
 
 
-def test_a_leftover_container_goes_before_the_space_check(tmp_path,
-                                                          monkeypatch):
+def test_leftover_containers_go_before_any_space_check(tmp_path,
+                                                      monkeypatch):
     lr = LineRun(tmp_path, monkeypatch)
     events = []
     monkeypatch.setattr("tuxbox_release.runner.remove_container",
@@ -1498,9 +1498,49 @@ def test_a_leftover_container_goes_before_the_space_check(tmp_path,
     monkeypatch.setattr("tuxbox_release.runner.free_gb",
                         lambda path: events.append(("space", path)) or 500)
     assert lr.run(ID1) == 0
-    tmp = lr.cfg.tmp_root
-    assert events[-4:] == [("remove", "hd51"), ("space", tmp),
-                           ("remove", "hd60"), ("space", tmp)]
+    assert events[:2] == [("remove", "hd51"), ("remove", "hd60")]
+    assert {kind for kind, _ in events[2:]} == {"space"}
+
+
+def test_a_leftover_container_that_fills_the_disk_is_removed_first(
+        tmp_path, monkeypatch):
+    # The orphan's TMPDIR is what leaves too little space at the start.
+    lr = LineRun(tmp_path, monkeypatch)
+    removed = []
+    monkeypatch.setattr("tuxbox_release.runner.remove_container",
+                        lambda machine: removed.append(machine.machine)
+                        or True)
+    monkeypatch.setattr("tuxbox_release.runner.free_gb",
+                        lambda path: 500 if len(removed) == 2
+                        else MIN_FREE_GB - 1)
+    assert lr.run(ID1) == 0
+    assert removed == ["hd51", "hd60"]
+    assert lr.line.pointer == {"hd51": ID1, "hd60": ID1}
+
+
+def test_a_container_that_stays_is_reported_when_space_stops_the_run(
+        tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    monkeypatch.setattr("tuxbox_release.runner.remove_container",
+                        lambda machine: machine.machine != "hd51")
+    monkeypatch.setattr("tuxbox_release.runner.free_gb",
+                        lambda path: MIN_FREE_GB - 1)
+
+    def broken(cfg, title, body, key):
+        raise OSError(2, "No such file or directory", "gh")
+    monkeypatch.setattr("tuxbox_release.runner.open_issue", broken)
+    assert lr.run(ID1) == 1
+    assert lr.machines(ID1)["hd51"]["status"] == "failed"
+    subject, body = lr.mails[-1]
+    assert "nicht gestartet" in subject and "zu wenig Platz" in body
+    assert "[build] hd51 fehlgeschlagen" in body
+
+
+def test_a_dry_run_leaves_containers_alone(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    monkeypatch.setattr("tuxbox_release.runner.remove_container",
+                        lambda machine: pytest.fail("container removed"))
+    assert lr.run(ID1, dry_run=True) == 0
 
 
 def test_a_container_that_stays_fails_its_machine_and_keeps_its_tmpdir(
@@ -1519,6 +1559,8 @@ def test_a_container_that_stays_fails_its_machine_and_keeps_its_tmpdir(
     assert cleaned == ["hd60"]
     assert ("build", "hd51") not in lr.events
     assert lr.line.pointer == {"hd60": ID1}
+    [(title, body, _)] = lr.issues
+    assert title == "[build] hd51 fehlgeschlagen" and ID1 in body
 
 
 # --- published releases stay whole ---------------------------------------------

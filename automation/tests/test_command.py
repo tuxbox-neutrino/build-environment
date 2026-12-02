@@ -330,6 +330,21 @@ def test_approve_publishes_exactly_the_held_build(tmp_path, cli, line,
         "released", ID2, True)
 
 
+@pytest.mark.parametrize("images", [False, True])
+def test_an_approve_removes_the_run_directory_once_it_is_empty(
+        tmp_path, cli, line, images):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    root = _cfg(env).artifacts_dir / ID2
+    if images:
+        (root / "images").mkdir()
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+    assert not (root / "feed").exists()
+    assert root.is_dir() is images
+    if images:
+        assert [p.name for p in root.iterdir()] == ["images"]
+
+
 def test_a_later_run_does_not_change_what_approve_publishes(tmp_path, cli,
                                                             line):
     env = _env(tmp_path)
@@ -364,12 +379,26 @@ def _refused(cli, env: Path, line: FakeLine, capsys, run: str, fp: str,
 
 
 def test_approve_refuses_another_fingerprint(tmp_path, cli, line, capsys):
+    # A mistyped fingerprint is not a change of the findings.
     env = _env(tmp_path)
     held = _held(tmp_path, env, b=False)
     _refused(cli, env, line, capsys, ID2, FP,
+             f"Feed hd51: der Fingerabdruck passt nicht zu Lauf {ID2} (dort "
+             f"{held.fingerprint}); nichts freigegeben")
+    assert _tree_of(env, ID2).is_dir()
+
+
+def test_approve_of_a_run_without_a_recorded_fingerprint_compares_anew(
+        tmp_path, cli, line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    path = _cfg(env).state_dir / f"{ID2}.json"
+    data = json.loads(path.read_text())
+    del data["machines"]["hd51"]["fingerprint"]
+    path.write_text(json.dumps(data))
+    _refused(cli, env, line, capsys, ID2, FP,
              f"Feed hd51: die Befunde haben sich seit dem Lauf {ID2} "
              f"geaendert (jetzt {held.fingerprint}); nichts freigegeben")
-    assert _tree_of(env, ID2).is_dir()
 
 
 @pytest.mark.parametrize("removed", [False, True])
@@ -440,6 +469,32 @@ def test_a_repeated_approve_after_a_completed_upload_says_what_to_do(
     assert line.pointer == {"hd51": ID1}
     assert "gone" not in _store(env).load_highwater()["b"]
     assert _tree_of(env, ID2).is_dir()
+
+
+def test_status_says_a_run_whose_generation_is_spent_waits_for_the_next(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+
+    def broken(cfg, machine, build_id, source):
+        raise RuntimeError(f"Feed {machine}/line.json: Inhalt weicht ab")
+    # The first approve uploads its generation, then fails.
+    monkeypatch.setattr("tuxbox_release.runner.verify_generation_online",
+                        broken)
+    assert _approve(cli, env, ID2, held.fingerprint) == 1
+    capsys.readouterr()
+    assert cli.main(["status", "--env", str(env)]) == 0
+    assert "freigeben: tuxbox-release approve" in capsys.readouterr().out
+
+    assert _approve(cli, env, ID2, held.fingerprint) == 1
+    assert "abgebrochenen Versuch" in capsys.readouterr().err
+    assert _entry(env, ID2)["spent"] is True
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert (f"  hd51       ok, Feed held, Generation {ID1}, Fingerabdruck "
+            f"{held.fingerprint}\n"
+            f"             Lauf verbraucht, naechsten Lauf abwarten\n") in out
+    assert "tuxbox-release approve" not in out
 
 
 def test_an_approve_whose_state_file_breaks_still_succeeds(

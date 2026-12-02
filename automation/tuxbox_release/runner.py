@@ -824,27 +824,39 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
 
     The tree is the one the run kept under <artifacts_dir>/<run>/feed/
     <machine>, and the run's state must record that it held machine's
-    feed. The guard decides on it again, as the release did, against
-    the line as it is now: it is published only when it still has
-    findings, all of them approvable, and their fingerprint is given.
-    Then it goes online as generation run, the approved vanished packages
-    marked gone and a rollback hold ended. The tree is published from a
-    linked copy, so a failed attempt leaves it as built for the next one.
-    Raises RuntimeError with the reason when nothing is published.
+    feed; a fingerprint the state records for it must be the given one.
+    The guard decides on it again, as the release did, against the line
+    as it is now: it is published only when it still has findings, all
+    of them approvable, and their fingerprint is given. Then it goes
+    online as generation run, the approved vanished packages marked gone
+    and a rollback hold ended. The tree is published from a linked copy,
+    so a failed attempt leaves it as built for the next one. Raises
+    RuntimeError with the reason when nothing is published; when an
+    earlier attempt already uploaded generation run, the run's state
+    records the machine as spent first.
 
     Once the pointer serves it, the run's state records the machine as
-    released and approved and the tree is removed. The feed is online
-    then: a failure of either step goes to warn as one line of text
-    instead of being raised.
+    released and approved, the tree is removed, and so are the feed
+    directory and the run's directory above it as far as they are empty.
+    The feed is online then: a failure of the record or of removing the
+    tree goes to warn as one line of text instead of being raised.
     """
     if not is_build_id(run):
         raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
     tree = cfg.artifacts_dir / run / "feed" / machine
     if not tree.is_dir():
         raise _tree_gone(machine, run)
-    if _held_entry(cfg, run, machine) is None:
+    entry = _held_entry(cfg, run, machine)
+    if entry is None:
         raise RuntimeError(f"Feed {machine}: der Lauf {run} hat den Feed "
                            f"dieser Maschine nicht angehalten")
+    recorded = entry.get("fingerprint")
+    if isinstance(recorded, str) and recorded and recorded != given:
+        # A fingerprint the run never named is a typing error, not a
+        # change of the findings.
+        raise RuntimeError(f"Feed {machine}: der Fingerabdruck passt nicht "
+                           f"zu Lauf {run} (dort {recorded}); nichts "
+                           f"freigegeben")
     feed = read_feed(tree)
     store = FeedStore(cfg.feed_state_dir / machine)
     result, table, _ = _guard(cfg, machine, tree, feed, store)
@@ -870,7 +882,11 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
                             new_table, result.kernel_digest)
     except GenerationExists:
         # An earlier attempt got as far as the upload; the run id cannot
-        # be used again.
+        # be used again, which status shows from now on.
+        try:
+            update_run(cfg.state_dir, run, machine, spent=True)
+        except (KeyError, TypeError, ValueError, OSError):
+            pass  # the refusal below says it as well
         raise RuntimeError(f"Feed {machine}: die Generation {run} liegt nach "
                            f"einem abgebrochenen Versuch schon auf dem "
                            f"Server; den naechsten Lauf abwarten") from None
@@ -895,10 +911,11 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     except OSError as exc:
         failed("das Entfernen des angehaltenen Stands", exc)
         return
-    try:
-        tree.parent.rmdir()
-    except OSError:
-        pass  # other machines' trees are still there
+    for directory in (tree.parent, tree.parent.parent):
+        try:
+            directory.rmdir()
+        except OSError:
+            return  # other machines' trees or the run's images are there
 
 
 #: An OE field that names a recipe bitbake can take on a shell line.

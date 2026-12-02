@@ -98,10 +98,11 @@ def _unknown_machine(cfg: Config, machine: str) -> str:
 def _machine_line(machine: str, info: dict, build_id: str) -> str:
     """A machine of the newest run: build status, feed status, a hold.
 
-    A held machine gets a second line: the command that approves it; when
-    backwards is the only kind that cannot be approved, the command that
-    has its packages built and numbered again, or that this was done;
-    otherwise that its findings cannot be approved.
+    A held machine gets a second line: the command that approves it, or
+    that an attempt already used the run up; when backwards is the only
+    kind that cannot be approved, the command that has its packages built
+    and numbered again, or that this was done; otherwise that its
+    findings cannot be approved.
     """
     line = f"  {machine:<10} {info.get('status', '?')}"
     if "feed" in info:
@@ -116,7 +117,9 @@ def _machine_line(machine: str, info: dict, build_id: str) -> str:
     if info.get("feed") == "held" and info.get("fingerprint"):
         kinds = {finding.get("kind") for finding in info.get("findings", [])
                  if isinstance(finding, dict)}
-        if kinds <= APPROVABLE:
+        if info.get("spent") is True:
+            second = "Lauf verbraucht, naechsten Lauf abwarten"
+        elif kinds <= APPROVABLE:
             second = (f"freigeben: tuxbox-release approve --machine "
                       f"{machine} --run {build_id} --fingerprint "
                       f"{info['fingerprint']}")

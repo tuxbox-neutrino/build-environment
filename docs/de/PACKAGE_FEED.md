@@ -383,19 +383,32 @@ du auf die letzte gute Generation zurück.
 `Feed hd51: der Lauf 20261202T030000Z ist verbraucht; den naechsten Lauf abwarten`.
 Eine Freigabe gilt nur für den Stand, gegen den die Befunde geprüft wurden.
 Haben sich die Befunde seit dem Lauf geändert, etwa weil zwischendurch eine
-andere Generation online ging, oder hat ein abgebrochenes `approve` die
-Generation schon hochgeladen, lässt sich der Lauf nicht mehr freigeben. Warte
+andere Generation online ging, oder wurde ein `approve` mitten im Hochladen
+abgebrochen, lässt sich der Lauf nicht mehr freigeben. Warte
 den nächsten Lauf ab, oder starte einen mit
 `tuxbox-release run --packages-only`; er wird neu beurteilt.
 
-**Ein abgebrochenes `approve`.** Gib denselben Befehl noch einmal. War der
-Zeiger schon umgestellt, vermerkt er nur noch die Freigabe und entfernt die
-behaltene Kopie. Wurde die Generation hochgeladen, der Zeiger aber nicht
-umgestellt, ist der Lauf verbraucht:
+**Ein abgebrochenes `approve`.** Gib denselben Befehl noch einmal. Der
+Feed-Zustand merkt sich eine Freigabe von ihrem Beginn bis zum Abschluss;
+solange eine offen ist, ergänzt `status` die Zeile der Maschine um
+`Freigabe des Laufs 20261202T030000Z nicht abgeschlossen`. War der Zeiger
+schon umgestellt, prüft der Befehl, was die Linie ausliefert, vermerkt die
+Freigabe und entfernt die behaltene Kopie. Wurde die Generation vollständig
+hochgeladen, der Zeiger aber nicht umgestellt, prüft der Befehl die Generation
+auf dem Server noch einmal, stellt den Zeiger um und schließt ab. Nur ein
+abgeschnittenes Hochladen verbraucht den Lauf:
 `Feed hd51: die Generation 20261202T030000Z liegt nach einem abgebrochenen Versuch schon auf dem Server; den naechsten Lauf abwarten`.
 Ein Fehler vor dem Upload hinterlässt nichts: Der behaltene Feed bleibt wie
 gebaut, der nächste Lauf wird beurteilt, als hätte es keine Freigabe gegeben,
 und du kannst denselben Befehl noch einmal geben.
+
+**Eine Freigabe, die noch offen ist.** Ein Lauf, ein `approve` oder ein
+`feed-rollback`, der beginnt, während eine Freigabe offen ist, erledigt sie
+zuerst. Eine Freigabe, die schon online ist, wird abgeschlossen, bevor etwas
+anderes beurteilt wird. Solange sich die Linie nicht lesen lässt, halten ein
+Lauf und ein `approve` an mit
+`Feed hd51: die Freigabe des Laufs 20261202T030000Z ist nicht abgeschlossen und die Linie laesst sich nicht lesen`;
+ein Zurückdrehen geht weiter.
 
 **Ein angehaltener Feed, der weg ist.** Die Meldung
 `Feed hd51: der angehaltene Stand des Laufs 20261202T030000Z liegt nicht mehr vor; den naechsten Lauf abwarten`
@@ -407,6 +420,16 @@ spätere Lauf der Maschine mit dem Befund `rolled-back` angehalten, was er
 sonst auch findet. Das Anhalten wird gesetzt, bevor etwas veröffentlicht
 wird, also bleibt es, wenn das Zurückdrehen scheitert. Gib den Lauf frei,
 dessen Stand als Nächstes hinausgehen soll; das beendet das Anhalten.
+
+**Ein Zurückdrehen, das an der ausgelieferten Tabelle hängt.** `feed-rollback`
+vergleicht die Tabelle der veröffentlichten Versionen, die die Linie
+ausliefert, mit der eigenen. Ist die Datei auf dem Server so beschädigt, dass
+sie sich noch als Tabelle lesen lässt, hält es an, zum Beispiel mit
+`Feed hd51: a 1.1-r0 hat lokal und auf dem Server verschiedene Pruefsummen`.
+Entferne `highwater.json` aus der Generation, die die Linie ausliefert, auf
+dem Feed-Server und gib den Befehl noch einmal: Er warnt dann
+`Warnung: der Linie von hd51 fehlen Angaben (highwater.json fehlt); die Rueckdrehung nimmt, was der Feed-Zustand hat`
+und arbeitet mit der Tabelle des Build-Hosts.
 
 ## Die PR-Datenbank
 
@@ -429,15 +452,18 @@ oder zurückgespielt wird, bekommt eine neue `TUXBOX_PR_AUTHORITY`.** Ist die
 Datenbank verloren oder beschädigt, spiel die neueste Sicherung zurück und
 gib der Einstellung einen neuen Wert. Dann:
 
-- Der Name der Datenbank ist Teil der Signatur des Paketier-Schritts jedes
-  Rezepts. Der nächste Lauf paketiert deshalb jedes Rezept neu, was viel
-  länger dauert als sonst, und die Datenbank vergibt neue Nummern, jede über
-  allen, die sie zuvor vergeben hat. Aus der neuesten Sicherung
-  zurückgespielt, liegt das über jeder veröffentlichten Version.
-- Jedes Paket der Linie ändert seine Version. Der Wächter hält den Lauf wegen
-  `too-many-changes` an (und wegen `kernel-bound-changed` für die Pakete des
-  Kernels); prüfe ihn und gib ihn frei. Die Boxen laden danach jedes Paket
-  neu.
+- Der Name der Datenbank ist Teil der Signatur des Schritts, der die Nummern
+  erfragt, also fragt beim nächsten Lauf jedes Rezept neu. Ein Rezept, das
+  gegen andere Rezepte baut, wird neu gebaut und paketiert, was viel länger
+  dauert als sonst, und bekommt eine neue Nummer über allen, die zuvor
+  vergeben wurden. Aus der neuesten Sicherung zurückgespielt, liegt das über
+  jeder veröffentlichten Version. Ein Rezept, das gegen nichts anderes baut
+  (Datenpakete, Paketgruppen, der Kernel), behält seine Version; seine Pakete
+  werden mit demselben Inhalt neu geschrieben.
+- Die meisten Pakete der Linie ändern ihre Version. Der Wächter hält den Lauf
+  wegen `too-many-changes` an (und wegen `kernel-bound-changed` für geänderte
+  Pakete, die zum Kernel gehören); prüfe ihn und gib ihn frei. Die Boxen laden
+  danach die geänderten Pakete neu.
 - Die Linie kann nur weitergehen, wenn das neu gebaute Kernel-Abbild genau so
   herauskommt wie das, mit dem die Linie begann. Tut es das nicht, meldet der
   Wächter `kernel-image-changed`, was sich nicht freigeben lässt, und die

@@ -364,17 +364,29 @@ the last good generation.
 `Feed hd51: der Lauf 20261202T030000Z ist verbraucht; den naechsten Lauf abwarten`.
 An approval holds only for the state the findings were judged against. When
 the findings changed since the run, for example because another generation
-went online in between, or when an interrupted `approve` already uploaded the
-generation, the run can no longer be approved. Wait for the next run, or start
+went online in between, or when an `approve` was cut short in the middle of
+its upload, the run can no longer be approved. Wait for the next run, or start
 one with `tuxbox-release run --packages-only`; it is judged anew.
 
-**An interrupted `approve`.** Give the same command again. If the pointer was
-already switched, it only finishes the record and removes the kept copy. If
-the generation was uploaded but the pointer not switched, the run is used up:
+**An interrupted `approve`.** Give the same command again. The feed store
+keeps a note of an approval from its start until it is finished; while one is
+open, `status` adds `Freigabe des Laufs 20261202T030000Z nicht abgeschlossen`
+to the machine's line. If the pointer was already switched, the command checks
+what the line serves, finishes the record and removes the kept copy. If the
+generation was uploaded completely but the pointer not switched, the command
+checks the generation on the server once more, switches the pointer and
+finishes. Only an upload that was cut short uses the run up:
 `Feed hd51: die Generation 20261202T030000Z liegt nach einem abgebrochenen Versuch schon auf dem Server; den naechsten Lauf abwarten`.
 A failure before the upload leaves nothing behind: the kept feed stays as
 built, the next run is judged as if no approval had been given, and you can
 give the same command again.
+
+**An approval that is still open.** A run, an `approve` or a `feed-rollback`
+that starts while an approval is open deals with it first. An approval that is
+already online is finished before anything else is judged. While the line
+cannot be read, a run and an `approve` stop with
+`Feed hd51: die Freigabe des Laufs 20261202T030000Z ist nicht abgeschlossen und die Linie laesst sich nicht lesen`;
+a rollback goes on.
 
 **A held feed that is gone.** The message
 `Feed hd51: der angehaltene Stand des Laufs 20261202T030000Z liegt nicht mehr vor; den naechsten Lauf abwarten`
@@ -385,6 +397,16 @@ hand. Approve a later run instead.
 machine is held with the finding `rolled-back`, whatever else it finds. The
 hold is set before anything is published, so it stays when the rollback
 fails. Approve the run whose state should go out next; that ends the hold.
+
+**A rollback that stops on the served table.** `feed-rollback` compares the
+table of published versions the line serves with its own. If the file on the
+server is damaged in a way that still reads as a table, it stops, for example
+with
+`Feed hd51: a 1.1-r0 hat lokal und auf dem Server verschiedene Pruefsummen`.
+Remove `highwater.json` from the generation the line serves on the feed
+server and give the command again: it then warns
+`Warnung: der Linie von hd51 fehlen Angaben (highwater.json fehlt); die Rueckdrehung nimmt, was der Feed-Zustand hat`
+and works from the table of the build host.
 
 ## The PR database
 
@@ -404,14 +426,18 @@ revision numbers repeat. The rule: **a database that is replaced or restored
 gets a new `TUXBOX_PR_AUTHORITY`.** If the database is lost or damaged,
 restore the newest backup and give the setting a new value. Then:
 
-- The name of the database is part of the signature of every recipe's
-  packaging step. The next run therefore packages every recipe again, which
-  takes much longer than usual, and the database hands out new numbers, each
-  above every number it handed out before. Restored from the newest backup,
-  that is above every published version.
-- Every package of the line changes its version. The guard holds the run for
-  `too-many-changes` (and `kernel-bound-changed` for the kernel's packages);
-  check it and approve it. The boxes then download every package again.
+- The name of the database is part of the signature of the step that asks
+  for the numbers, so on the next run every recipe asks again. A recipe that
+  builds against other recipes is built and packaged again, which takes much
+  longer than usual, and gets a new number above every number handed out
+  before. Restored from the newest backup, that is above every published
+  version. A recipe that builds against nothing else (data packages, package
+  groups, the kernel) keeps its version; its packages are written again with
+  the same content.
+- Most packages of the line change their version. The guard holds the run for
+  `too-many-changes` (and `kernel-bound-changed` for changed packages that
+  belong to the kernel); check it and approve it. The boxes then download the
+  changed packages again.
 - The line can go on only if the rebuilt kernel image comes out identical to
   the one the line started with. If it does not, the guard reports
   `kernel-image-changed`, which cannot be approved, and the line ends there.

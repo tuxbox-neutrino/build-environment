@@ -827,13 +827,14 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     feed; a fingerprint the state records for it must be the given one.
     The guard decides on it again, as the release did, against the line
     as it is now: it is published only when it still has findings, all
-    of them approvable, and their fingerprint is given. Then it goes
-    online as generation run, the approved vanished packages marked gone
-    and a rollback hold ended. The tree is published from a linked copy,
-    so a failed attempt leaves it as built for the next one. Raises
-    RuntimeError with the reason when nothing is published; when an
-    earlier attempt already uploaded generation run, the run's state
-    records the machine as spent first.
+    of them approvable, and their fingerprint is given; a run whose
+    recorded fingerprint the guard no longer finds cannot be approved.
+    Then it goes online as generation run, the approved vanished
+    packages marked gone and a rollback hold ended. The tree is published
+    from a linked copy, so a failed attempt leaves it as built for the
+    next one. Raises RuntimeError with the reason when nothing is
+    published; when an earlier attempt already uploaded generation run,
+    the run's state records the machine as spent first.
 
     Once the pointer serves it, the run's state records the machine as
     released and approved, the tree is removed, and so are the feed
@@ -867,6 +868,12 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     if not is_approvable(result.findings):
         raise RuntimeError(f"Feed {machine}: die Befunde des Laufs {run} sind "
                            f"nicht freigebbar")
+    if result.fingerprint != given and isinstance(recorded, str) and recorded:
+        # The run's issue named other findings than the guard finds now;
+        # the operator has to see the new ones, which the next run reports.
+        raise RuntimeError(f"Feed {machine}: die Befunde haben sich seit dem "
+                           f"Lauf {run} geaendert; nichts freigegeben, den "
+                           f"naechsten Lauf abwarten")
     if result.fingerprint != given:
         raise RuntimeError(f"Feed {machine}: die Befunde haben sich seit dem "
                            f"Lauf {run} geaendert (jetzt "

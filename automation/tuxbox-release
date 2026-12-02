@@ -124,8 +124,8 @@ def _machine_line(machine: str, info: dict, build_id: str) -> str:
                       f"{machine} --run {build_id} --fingerprint "
                       f"{info['fingerprint']}")
         elif isinstance(info.get("renumbered"), list):
-            second = (f"neu nummeriert ({len(info['renumbered'])} Rezepte), "
-                      f"naechsten Lauf abwarten")
+            second = (f"neu nummeriert (Rezepte: "
+                      f"{len(info['renumbered'])}), naechsten Lauf abwarten")
         elif renumber_helps(kinds):
             second = (f"neu nummerieren: tuxbox-release renumber --machine "
                       f"{machine} --run {build_id}")

@@ -423,16 +423,43 @@ def test_approve_refuses_findings_that_cannot_be_approved(tmp_path, cli,
              f"Feed hd51: die Befunde des Laufs {ID2} sind nicht freigebbar")
 
 
+CHANGED = ("Feed hd51: die Befunde haben sich seit dem Lauf {run} "
+           "geaendert; nichts freigegeben, den naechsten Lauf abwarten")
+
+
 def test_approve_refuses_findings_changed_by_a_later_release(tmp_path, cli,
                                                              line, capsys):
     env = _env(tmp_path)
     held = _held(tmp_path, env, b=False)
     assert _run(tmp_path, env, ID3, c=True)[0] == "released"
+    _refused(cli, env, line, capsys, ID2, held.fingerprint,
+             CHANGED.format(run=ID2))
+
+
+def test_a_run_whose_findings_changed_can_no_longer_be_approved(
+        tmp_path, cli, line, capsys):
+    # Neither the recorded fingerprint nor the one the findings have now
+    # releases the run; the next run reports the new findings with their
+    # own fingerprint, and that run can be approved.
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    assert _run(tmp_path, env, ID3, c=True)[0] == "released"
     now = fingerprint([Finding("vanished", "b", "1.0-r0"),
                        Finding("vanished", "c", "1.0-r0")], ID3)
+    assert now != held.fingerprint
     _refused(cli, env, line, capsys, ID2, held.fingerprint,
-             f"Feed hd51: die Befunde haben sich seit dem Lauf {ID2} "
-             f"geaendert (jetzt {now}); nichts freigegeben")
+             CHANGED.format(run=ID2))
+    assert "jetzt" not in CHANGED and now not in CHANGED.format(run=ID2)
+    _refused(cli, env, line, capsys, ID2, now,
+             f"Feed hd51: der Fingerabdruck passt nicht zu Lauf {ID2} (dort "
+             f"{held.fingerprint}); nichts freigegeben")
+    assert line.pointer == {"hd51": ID3}
+    assert _tree_of(env, ID2).is_dir()
+
+    status, later = _run(tmp_path, env, ID4, b=False)
+    assert status == "held" and later.fingerprint == now
+    assert _approve(cli, env, ID4, now) == 0
+    assert line.pointer == {"hd51": ID4}
 
 
 def test_approve_refuses_a_run_without_findings_any_more(tmp_path, cli,
@@ -949,15 +976,15 @@ def test_status_names_renumber_when_only_backwards_blocks(tmp_path, cli,
             f"{FP}\n             {second}\n") in out
 
 
+@pytest.mark.parametrize("recipes", [["alpha"], ["alpha", "zeta"]])
 def test_status_says_a_renumbered_run_waits_for_the_next(tmp_path, cli,
-                                                         capsys):
+                                                         capsys, recipes):
     env = _env(tmp_path)
-    _held_state(env, ["backwards", "backwards"],
-                renumbered=["alpha", "zeta"])
+    _held_state(env, ["backwards", "backwards"], renumbered=recipes)
     assert cli.main(["status", "--env", str(env)]) == 0
     out = capsys.readouterr().out
-    assert (f"Fingerabdruck {FP}\n             neu nummeriert (2 Rezepte), "
-            f"naechsten Lauf abwarten\n") in out
+    assert (f"Fingerabdruck {FP}\n             neu nummeriert (Rezepte: "
+            f"{len(recipes)}), naechsten Lauf abwarten\n") in out
     assert "renumber --machine" not in out
 
 
@@ -969,7 +996,7 @@ def test_status_after_renumber_names_the_recipes_cleaned(tmp_path, cli, line,
     capsys.readouterr()
     assert cli.main(["status", "--env", str(env)]) == 0
     assert (f"Fingerabdruck {held.fingerprint}\n             neu nummeriert "
-            f"(2 Rezepte), naechsten Lauf abwarten\n"
+            f"(Rezepte: 2), naechsten Lauf abwarten\n"
             ) in capsys.readouterr().out
 
 

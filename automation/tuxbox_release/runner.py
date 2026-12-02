@@ -23,9 +23,9 @@ from .config import Config, Machine
 from .feed import (collect_feed, feed_config_problem, feed_dest_path,
                    image_feed_url, verify_image_feed)
 from .feedguard import (APPROVABLE, Finding, GuardResult, evaluate,
-                        fingerprint, is_approvable, is_kernel_image,
-                        merge_highwater)
-from .feedindex import compare_versions, ipk_manifest, read_feed
+                        fingerprint, indexed_control, is_approvable,
+                        is_kernel_image, merge_highwater)
+from .feedindex import Package, compare_versions, read_feed
 from .feedpublish import (GenerationExists, RecordUnreadable,
                           published_feed, published_highwater,
                           published_line, require_new_generation,
@@ -1008,7 +1008,8 @@ def renumber_helps(kinds) -> bool:
 
 
 def renumber_held(cfg: Config, machine: str, run: str,
-                  allow_kernel: bool = False) -> tuple[str, ...]:
+                  allow_kernel: bool = False
+                  ) -> tuple[tuple[str, ...], bool]:
     """Have the recipes whose packages run brought back lower built again.
 
     A layer state that is taken back makes recipes' task hashes equal to
@@ -1019,16 +1020,21 @@ def renumber_held(cfg: Config, machine: str, run: str,
     above every earlier one.
 
     The state of run must record machine's feed as held with backwards
-    findings, and the tree the run kept must still be there: the recipe
-    of each backwards package is the OE field of its control data in that
-    tree. A recipe that ships the kernel image is cleaned only with
-    allow_kernel: its new build may differ from the image the line
-    started with, and the guard would then hold every later run for a
-    changed kernel image, which cannot be approved in this line. Nothing
-    is uploaded and the feed store is not touched; the run's state
-    records the recipes as renumbered. Returns the recipes sorted. Raises
-    RuntimeError with the reason; nothing is started unless every recipe
-    is known and allowed.
+    findings, and no later run may have recorded a feed result for
+    machine: only the newest result is acted on. A run whose state
+    already records the recipes as renumbered starts nothing again;
+    those recipes are returned with False. Otherwise the tree the run
+    kept must still be there: the recipe of each backwards package is
+    the OE field of its control data, read from the file the tree's
+    index names (indexed_control). Without allow_kernel the recipes of
+    every kernel image package of the tree are determined the same way,
+    and a selected recipe among them is refused: its new build may
+    differ from the image the line started with, and the guard would
+    then hold every later run for a changed kernel image, which cannot
+    be approved in this line. Nothing is uploaded and the feed store is
+    not touched; the run's state records the recipes as renumbered.
+    Returns the recipes sorted and True. Raises RuntimeError with the
+    reason; nothing is started unless every recipe is known and allowed.
     """
     if not is_build_id(run):
         raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
@@ -1041,6 +1047,14 @@ def renumber_held(cfg: Config, machine: str, run: str,
     if entry is None:
         raise RuntimeError(f"Feed {machine}: der Lauf {run} hat ihn nicht "
                            f"angehalten")
+    newer = _newer_feed_result(cfg, machine, run)
+    if newer:
+        raise RuntimeError(f"Feed {machine}: der Lauf {run} ist nicht mehr "
+                           f"der neueste Stand dieser Maschine (neuer: "
+                           f"{newer}); nichts verworfen")
+    done = entry.get("renumbered")
+    if isinstance(done, list):
+        return tuple(str(recipe) for recipe in done), False
     findings = entry.get("findings")
     if not isinstance(findings, list):
         findings = []
@@ -1053,38 +1067,71 @@ def renumber_held(cfg: Config, machine: str, run: str,
     tree = cfg.artifacts_dir / run / "feed" / machine
     if not tree.is_dir():
         raise _tree_gone(machine, run)
-    files = {name: tree / arch / package.filename
-             for arch, indexed in read_feed(tree).items()
-             for name, package in indexed.items()}
-    recipes = {}
-    for package in packages:
-        recipe = _recipe(files.get(package))
+    indexed = {name: (arch, package)
+               for arch, packages_of in read_feed(tree).items()
+               for name, package in packages_of.items()}
+
+    def recipe_of(name: str) -> str:
+        recipe = _recipe(tree, *indexed[name]) if name in indexed else ""
         if not recipe:
-            raise RuntimeError(f"Feed {machine}: zu Paket {package} laesst "
+            raise RuntimeError(f"Feed {machine}: zu Paket {name} laesst "
                                f"sich kein Rezept bestimmen")
-        recipes[package] = recipe
-    kernel = [recipes[package] for package in packages
-              if is_kernel_image(package)]
-    if kernel and not allow_kernel:
-        raise RuntimeError(f"Feed {machine}: {kernel[0]} liefert das "
-                           f"Kernel-Abbild; ein neuer Bau kann von dem der "
-                           f"Linie abweichen und waere dann in dieser Linie "
-                           f"nicht veroeffentlichbar. Mit --allow-kernel "
-                           f"trotzdem neu bauen lassen")
-    names = tuple(sorted(set(recipes.values())))
+        return recipe
+    names = tuple(sorted({recipe_of(package) for package in packages}))
+    if not allow_kernel:
+        shipping = {recipe_of(name) for name in sorted(indexed)
+                    if is_kernel_image(name)}
+        kernel = [recipe for recipe in names if recipe in shipping]
+        if kernel:
+            raise RuntimeError(f"Feed {machine}: {kernel[0]} liefert das "
+                               f"Kernel-Abbild; ein neuer Bau kann von dem "
+                               f"der Linie abweichen und waere dann in dieser "
+                               f"Linie nicht veroeffentlichbar. Mit "
+                               f"--allow-kernel trotzdem neu bauen lassen")
     log_path = cfg.runs_dir / run / f"renumber-{machine}.log"
     if clean_recipes(cfg, target, names, log_path) != 0:
         raise RuntimeError(f"Feed {machine}: das Verwerfen der gebauten "
                            f"Staende ist gescheitert, siehe {log_path}")
     update_run(cfg.state_dir, run, machine, renumbered=list(names))
-    return names
+    return names, True
 
 
-def _recipe(path: Path | None) -> str:
-    """The recipe the OE field of the ipk at path names; "" if none."""
-    if path is None or not path.is_file():
+def _newer_feed_result(cfg: Config, machine: str, run: str) -> str:
+    """The newest run after run that recorded a feed result for machine.
+
+    "" when there is none. A later state that cannot be read counts as
+    one, since it may record a result.
+    """
+    newest = ""
+    for path in cfg.state_dir.glob("*.json"):
+        build_id = path.stem
+        if not is_build_id(build_id) or build_id <= run:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        machines = data.get("machines") if isinstance(data, dict) else None
+        if isinstance(machines, dict):
+            entry = machines.get(machine)
+            if not (isinstance(entry, dict) and "feed" in entry):
+                continue
+        newest = max(newest, build_id)
+    return newest
+
+
+def _recipe(tree: Path, arch: str, package: Package) -> str:
+    """The recipe the OE field of package's ipk in tree names; "" if none.
+
+    The ipk must be the file the index entry names, as the guard checks
+    it; one that is not, or cannot be read, names no recipe.
+    """
+    try:
+        control = indexed_control(tree, arch, package)
+    except RunAborted:
+        raise
+    except RuntimeError:
         return ""
-    control, _ = ipk_manifest(path, with_members=False)
     recipe = control.get("OE", "")
     return recipe if RECIPE.fullmatch(recipe) else ""
 

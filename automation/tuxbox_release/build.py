@@ -13,6 +13,11 @@ from .feed import image_feed_url
 
 #: A recipe name that bitbake takes and a shell line cannot misread.
 RECIPE = re.compile(r"[a-z0-9][a-z0-9+._-]*")
+#: Names bitbake takes for every recipe it knows, not for one recipe.
+NOT_A_RECIPE = ("world", "universe")
+#: The files of a machine's build configuration below builds/<machine>/conf;
+#: the script that sets up the build environment writes a missing one anew.
+BUILD_CONFIGURATION = ("local.conf", "bblayers.conf")
 
 
 def mounted_types(proc_mounts: str) -> dict[str, str]:
@@ -212,13 +217,16 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
 
     "bitbake -c cleansstate" runs in the machine's build container, with
     the mounts and environment of its build, against the build
-    configuration the host already has: regenerating it here could change
-    what the next run builds. Without recipes, with one that RECIPE does
-    not take, without that configuration, or while a leftover container
-    of the machine stays, RuntimeError is raised and nothing is started.
-    The machine's TMPDIR is dropped once the call returns, whatever its
-    status. An interrupted call removes the container, and drops the
-    TMPDIR only when the container is gone, as a run does.
+    configuration the host already has (every file of
+    BUILD_CONFIGURATION): regenerating it here could change what the next
+    run builds. Without recipes, with one that RECIPE does not take or
+    that is in NOT_A_RECIPE, without that configuration, or while a
+    leftover container of the machine stays, RuntimeError is raised and
+    nothing is started. A TMPDIR this call created is removed again when
+    the preparation fails before the container starts. The machine's
+    TMPDIR is dropped once the call returns status 0; after any other
+    status or an interruption the container is removed, and the TMPDIR
+    dropped only when the container is gone, as a run does.
     """
     name = machine.machine
     recipes = tuple(recipes)
@@ -226,10 +234,12 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
         raise RuntimeError(f"Feed {name}: keine Rezepte zum Verwerfen "
                            f"angegeben")
     for recipe in recipes:
-        if not (isinstance(recipe, str) and RECIPE.fullmatch(recipe)):
+        if (not (isinstance(recipe, str) and RECIPE.fullmatch(recipe))
+                or recipe in NOT_A_RECIPE):
             raise RuntimeError(f"Feed {name}: Rezeptname {recipe!r} ist "
                                f"ungueltig")
-    if not (cfg.checkout / "builds" / name / "conf" / "local.conf").is_file():
+    conf = cfg.checkout / "builds" / name / "conf"
+    if not all((conf / part).is_file() for part in BUILD_CONFIGURATION):
         raise RuntimeError(f"Feed {name}: fuer diese Maschine gibt es noch "
                            f"keine Baukonfiguration")
     if not remove_container(cfg, machine):
@@ -238,7 +248,14 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
     inner = (f"cd /work && source poky/oe-init-build-env /work/builds/{name} "
              f"> /dev/null && bitbake -c cleansstate {' '.join(recipes)}")
     command = _container(cfg, machine, inner, image_feed_url(cfg, name))
-    _prepare_mounts(cfg, machine, log_path)
+    created = not os.path.lexists(tmp_dir(cfg, machine))
+    try:
+        _prepare_mounts(cfg, machine, log_path)
+    except BaseException:
+        # No container has started; only what this call made goes.
+        if created:
+            cleanup_tmpdir(cfg, machine)
+        raise
     try:
         status = _run_logged(command, log_path)
     except BaseException:
@@ -246,7 +263,8 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
         if remove_container(cfg, machine):
             cleanup_tmpdir(cfg, machine)
         raise
-    cleanup_tmpdir(cfg, machine)
+    if status == 0 or remove_container(cfg, machine):
+        cleanup_tmpdir(cfg, machine)
     return status
 
 

@@ -518,7 +518,8 @@ def _cleaning_config(tmp_path: Path) -> Config:
                               feed_line="4.0", pr_authority="a1")
     conf = cfg.checkout / "builds" / "hd51" / "conf"
     conf.mkdir(parents=True)
-    (conf / "local.conf").write_text("")
+    for name in ("local.conf", "bblayers.conf"):
+        (conf / name).write_text("")
     return cfg
 
 
@@ -594,13 +595,69 @@ def test_an_interrupted_cleaning_keeps_the_tmpdir_of_a_container_that_stays(
     assert (tmp_dir(cfg, machine) / "work").is_dir()
 
 
+def test_a_failed_cleaning_keeps_the_tmpdir_of_a_container_that_stays(
+        tmp_path, monkeypatch):
+    cfg = _cleaning_config(tmp_path)
+    machine = Machine("hd51", "mutant51")
+    started = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "run"]:
+            started.append(cmd)
+            (tmp_dir(cfg, machine) / "work").mkdir()
+            return subprocess.CompletedProcess(cmd, 125)
+        left = "3f2a1b\n" if started and cmd[:2] == ["docker", "ps"] else ""
+        return subprocess.CompletedProcess(cmd, 0, left, "")
+    monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
+    assert clean_recipes(cfg, machine, ("alpha",), tmp_path / "clean.log") == 125
+    assert started
+    assert (tmp_dir(cfg, machine) / "work").is_dir()
+
+
+@pytest.mark.parametrize("existed", [False, True])
+def test_a_cleaning_whose_preparation_fails_drops_only_a_tmpdir_it_made(
+        tmp_path, monkeypatch, existed):
+    cfg = _cleaning_config(tmp_path)
+    machine = Machine("hd51", "mutant51")
+    calls = _docker(monkeypatch, left="")
+    if existed:
+        (tmp_dir(cfg, machine) / "work").mkdir(parents=True)
+    runs = tmp_path / "runs"
+    runs.write_text("")  # a file where the log's directory belongs
+    with pytest.raises(OSError):
+        clean_recipes(cfg, machine, ("alpha",), runs / "renumber-hd51.log")
+    assert not [cmd for cmd in calls if cmd[:2] == ["docker", "run"]]
+    assert tmp_dir(cfg, machine).is_dir() is existed
+    if existed:
+        assert (tmp_dir(cfg, machine) / "work").is_dir()
+
+
+@pytest.mark.parametrize("missing", ["local.conf", "bblayers.conf"])
+def test_cleaning_needs_both_files_of_the_build_configuration(
+        tmp_path, monkeypatch, missing):
+    # The script that sets up the build environment writes a missing one
+    # anew, and the next run would then build with another configuration.
+    cfg = _cleaning_config(tmp_path)
+    (cfg.checkout / "builds" / "hd51" / "conf" / missing).unlink()
+    calls = _docker(monkeypatch, left="")
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51: fuer diese Maschine gibt es noch keine "
+            "Baukonfiguration$")):
+        clean_recipes(cfg, Machine("hd51", "mutant51"), ("alpha",),
+                      tmp_path / "clean.log")
+    assert calls == []
+
+
 @pytest.mark.parametrize("recipes, says", [
     ((), "keine Rezepte"),
     (("alpha", "be ta"), "'be ta'"),
     (("alpha;reboot",), "'alpha;reboot'"),
     (("Alpha",), "'Alpha'"),
     (("-alpha",), "'-alpha'"),
-    (("",), "''")])
+    (("",), "''"),
+    # bitbake's names for every recipe it knows.
+    (("world",), "Rezeptname 'world' ist ungueltig"),
+    (("alpha", "universe"), "Rezeptname 'universe' ist ungueltig")])
 def test_cleaning_refuses_recipes_unfit_for_the_shell_line(
         tmp_path, monkeypatch, recipes, says):
     cfg = _cleaning_config(tmp_path)

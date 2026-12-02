@@ -1,4 +1,5 @@
 """The operator's commands of tuxbox-release: run, status, approve, rollback."""
+import gzip
 import importlib.machinery
 import importlib.util
 import json
@@ -14,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from fakeline import FakeLine
-from feedhelpers import make_feed
+from feedhelpers import make_feed, make_ipk
 from tuxbox_release import runner
 from tuxbox_release.build import container_command, container_name, tmp_dir
 from tuxbox_release.config import Machine, load_config
@@ -937,7 +938,8 @@ def _renumber_env(tmp_path: Path, configured: bool = True) -> Path:
     if configured:
         conf = _cfg(env).checkout / "builds" / "hd51" / "conf"
         conf.mkdir(parents=True)
-        (conf / "local.conf").write_text("")
+        for name in ("local.conf", "bblayers.conf"):
+            (conf / name).write_text("")
     return env
 
 
@@ -996,6 +998,53 @@ def test_renumber_leaves_the_kernel_recipe_alone_unless_allowed(
                       "--allow-kernel trotzdem neu bauen lassen")
     assert docker.calls == []
     assert _entry(env, ID2) == before
+
+
+def test_renumber_leaves_any_package_of_the_kernel_recipe_alone(
+        tmp_path, cli, line, docker, capsys):
+    # Only kernel-dev came back lower, but its recipe ships the image.
+    env = _renumber_env(tmp_path)
+
+    def packages(version: str) -> list[dict]:
+        return [{"name": KERNEL_PACKAGE, "version": "2.0-r0",
+                 "oe": "linux-hd51"},
+                {"name": "kernel-dev", "version": version,
+                 "oe": "linux-hd51"},
+                {"name": "a", "version": "2.0-r0", "oe": "zeta"}]
+    assert _release_packages(env, ID1, packages("2.0-r0"))[0] == "released"
+    status, result = _release_packages(env, ID2, packages("1.0-r0"))
+    assert status == "held"
+    assert [(f.kind, f.package) for f in result.findings] == [
+        ("backwards", "kernel-dev")]
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      "Feed hd51: linux-hd51 liefert das Kernel-Abbild; ein "
+                      "neuer Bau kann von dem der Linie abweichen und waere "
+                      "dann in dieser Linie nicht veroeffentlichbar. Mit "
+                      "--allow-kernel trotzdem neu bauen lassen")
+    assert docker.calls == []
+
+
+@pytest.mark.parametrize("allow_kernel", [False, True])
+def test_renumber_needs_the_recipe_of_every_kernel_image_package(
+        tmp_path, cli, line, docker, capsys, allow_kernel):
+    # Without it nobody can tell whether a selected recipe ships the image.
+    env = _renumber_env(tmp_path)
+
+    def packages(version: str) -> list[dict]:
+        return [{"name": KERNEL_PACKAGE, "version": "2.0-r0"},
+                {"name": "a", "version": version, "oe": "zeta"}]
+    assert _release_packages(env, ID1, packages("2.0-r0"))[0] == "released"
+    assert _release_packages(env, ID2, packages("1.0-r0"))[0] == "held"
+    capsys.readouterr()
+    argv = ["renumber", "--env", str(env), "--machine", "hd51", "--run", ID2]
+    if allow_kernel:
+        assert cli.main(argv + ["--allow-kernel"]) == 0
+        assert capsys.readouterr().out.endswith("nummeriert: zeta\n")
+        return
+    assert cli.main(argv) == 1
+    assert capsys.readouterr().err == (f"Feed hd51: zu Paket {KERNEL_PACKAGE} "
+                                       f"laesst sich kein Rezept bestimmen\n")
+    assert docker.calls == []
 
 
 def test_renumber_rebuilds_the_kernel_recipe_when_allowed(
@@ -1136,6 +1185,101 @@ def test_renumber_refuses_a_package_without_a_usable_recipe(
                       "Feed hd51: zu Paket b laesst sich kein Rezept "
                       "bestimmen")
     assert docker.calls == []
+
+
+def _restate(tree: Path, package: str, field: str, value: str) -> None:
+    """Give one field of package's stanza in the index of tree another
+    value, in Packages and Packages.gz alike."""
+    arch_dir = tree / "all"
+    lines = (arch_dir / "Packages").read_text().split("\n")
+    stanza = ""
+    for at, text in enumerate(lines):
+        if text.startswith("Package: "):
+            stanza = text[len("Package: "):]
+        elif stanza == package and text.startswith(f"{field}: "):
+            lines[at] = f"{field}: {value}"
+    text = "\n".join(lines)
+    (arch_dir / "Packages").write_text(text)
+    (arch_dir / "Packages.gz").write_bytes(gzip.compress(text.encode(),
+                                                         mtime=0))
+
+
+@pytest.mark.parametrize("damage", ["file", "control"])
+def test_renumber_takes_a_recipe_only_from_the_file_the_index_names(
+        tmp_path, cli, line, docker, capsys, damage):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    tree = _tree_of(env, ID2)
+    if damage == "file":
+        # Another file under the name the index gives b.
+        other = make_ipk(tmp_path / "other", "b", "1.0-r0", "all", oe="evil",
+                         files={"x": b"other"})
+        shutil.copy(other, tree / "all" / other.name)
+    else:
+        # The index entry names another version than the file's control.
+        _restate(tree, "b", "Version", "1.0-r1")
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      "Feed hd51: zu Paket b laesst sich kein Rezept "
+                      "bestimmen")
+    assert docker.calls == []
+
+
+def test_renumber_acts_only_on_the_newest_feed_result_of_the_machine(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    # A later run held hd51 again.
+    status, _ = _release_packages(env, ID3, [
+        {"name": name, "version": "1.0-r0", "oe": RECIPES[name]}
+        for name in ("a", "b", "c")])
+    assert status == "held"
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      f"Feed hd51: der Lauf {ID2} ist nicht mehr der neueste "
+                      f"Stand dieser Maschine (neuer: {ID3}); nichts verworfen")
+    assert docker.calls == []
+
+
+def test_renumber_counts_an_unreadable_later_state_as_newer(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    (_cfg(env).state_dir / f"{ID3}.json").write_text("{not json")
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      f"Feed hd51: der Lauf {ID2} ist nicht mehr der neueste "
+                      f"Stand dieser Maschine (neuer: {ID3}); nichts verworfen")
+    assert docker.calls == []
+
+
+def test_renumber_ignores_later_runs_without_a_feed_result_of_the_machine(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    later = BuildState(_cfg(env).state_dir, ID3, mode="packages")
+    later.machine_result("hd51", "failed", returncode=1)
+    later.machine_result("hd60", "ok")
+    later.update_machine("hd60", feed="released", generation=ID3)
+    capsys.readouterr()
+    assert _renumber(cli, env, ID2) == 0
+    assert "alpha, zeta" in capsys.readouterr().out
+
+
+def test_renumber_of_a_run_already_renumbered_starts_nothing(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    assert _renumber(cli, env, ID2) == 0
+    docker.calls.clear()
+    capsys.readouterr()
+
+    assert _renumber(cli, env, ID2) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == (f"Fuer hd51 ist der Lauf {ID2} schon neu "
+                            f"nummeriert (alpha, zeta); naechsten Lauf "
+                            f"abwarten\n")
+    assert not captured.err
+    assert docker.calls == []
+    assert _entry(env, ID2)["renumbered"] == ["alpha", "zeta"]
 
 
 def test_renumber_refuses_a_machine_without_a_build_configuration(

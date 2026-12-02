@@ -106,6 +106,36 @@ def _staged_file(feed_dir: Path, arch: str, package: Package) -> Path:
     return path
 
 
+def _control(path: Path, arch: str, package: Package, with_members: bool
+             ) -> tuple[dict[str, str], list[str]]:
+    """The control fields of path and, with_members, its member names.
+
+    path must be the ipk of package: its control data must name the
+    package, version and architecture of the index entry.
+    """
+    control, members = ipk_manifest(path, with_members=with_members)
+    if (control.get("Package"), control.get("Version"),
+            control.get("Architecture")) != (
+                package.name, package.version, package.architecture):
+        raise RuntimeError(f"Feed {arch}/{package.filename}: Paketdaten "
+                           f"passen nicht zum Index")
+    return control, members
+
+
+def indexed_control(feed_dir: Path, arch: str, package: Package
+                    ) -> dict[str, str]:
+    """The control fields of the ipk the index entry package names.
+
+    The file is checked as evaluate checks it: it must be there with the
+    indexed size and SHA-256, and its control data must name the package,
+    version and architecture of the entry. Raises RuntimeError otherwise.
+    """
+    path = _staged_file(feed_dir, arch, package)
+    if _sha256(path) != package.sha256:
+        raise _mismatch(arch, package)
+    return _control(path, arch, package, with_members=False)[0]
+
+
 def is_kernel_image(name: str) -> bool:
     """True for a package that carries the kernel image (kernel-image*).
 
@@ -272,12 +302,8 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
         changes.append(Change(name, old, package.version))
         # What the guard judges is the stanza; the ipk must be that
         # package. Its member list comes with the same read.
-        control, members = ipk_manifest(path, with_members=not first_release)
-        if (control.get("Package"), control.get("Version"),
-                control.get("Architecture")) != (
-                    name, package.version, package.architecture):
-            raise RuntimeError(f"Feed {arch}/{package.filename}: Paketdaten "
-                               f"passen nicht zum Index")
+        _, members = _control(path, arch, package,
+                              with_members=not first_release)
         if released_dir is not None:
             released = released_dir / arch / package.filename
             if released.is_file() and digest(released) != package.sha256:

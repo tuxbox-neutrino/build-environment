@@ -230,11 +230,15 @@ def _renumber(cfg: Config, machine: str, run: str,
     install_signal_handlers()
     try:
         with acquire_lock(cfg.state_dir):
-            recipes = renumber_held(cfg, machine, run,
-                                    allow_kernel=allow_kernel)
+            recipes, started = renumber_held(cfg, machine, run,
+                                             allow_kernel=allow_kernel)
     except (RuntimeError, OSError, ValueError) as exc:
         print(exc, file=sys.stderr)
         return 1
+    if not started:
+        print(f"Fuer {machine} ist der Lauf {run} schon neu nummeriert "
+              f"({', '.join(recipes)}); naechsten Lauf abwarten")
+        return 0
     print(f"Fuer {machine} werden beim naechsten Lauf neu gebaut und neu "
           f"nummeriert: {', '.join(recipes)}")
     return 0

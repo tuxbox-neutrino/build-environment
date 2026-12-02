@@ -45,8 +45,9 @@ class Config:
     #: Names the PR database a published feed was numbered with. A feed
     #: stays consistent only while the same database numbers its packages.
     pr_authority: str = ""
-    #: How long superseded feed generations are kept, and how many package
-    #: changes one publication may carry.
+    #: Days a package file no index names any more is still carried into
+    #: the generations that follow, and how many package changes one
+    #: publication may carry.
     feed_keep_days: int = 60
     feed_change_limit: int = 300
 

@@ -508,8 +508,10 @@ def test_persist_dir_exists_before_docker_starts(tmp_path, monkeypatch):
 # --- dropping the cached objects of recipes --------------------------------
 
 FEED_URL = "https://feed.example.org/ipk/4.0/hd51"
-CLEAN_LINE = ("cd /work && source poky/oe-init-build-env /work/builds/hd51 "
-              "> /dev/null && bitbake -c cleansstate alpha zeta")
+CLEAN_LINE = ("cd /work && test -r builds/hd51/conf/local.conf && "
+              "test -r builds/hd51/conf/bblayers.conf && "
+              "source poky/oe-init-build-env /work/builds/hd51 > /dev/null "
+              "&& bitbake -c cleansstate alpha zeta")
 
 
 def _cleaning_config(tmp_path: Path) -> Config:

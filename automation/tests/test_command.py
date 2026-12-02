@@ -1543,8 +1543,10 @@ def test_an_open_approval_that_cannot_be_read_stops_every_operation(
 
 #: The recipe each package of the backwards run comes from.
 RECIPES = {"a": "zeta", "b": "alpha", "c": "zeta"}
-CLEANSSTATE = ("cd /work && source poky/oe-init-build-env /work/builds/hd51 "
-               "> /dev/null && bitbake -c cleansstate alpha zeta")
+CLEANSSTATE = ("cd /work && test -r builds/hd51/conf/local.conf && "
+               "test -r builds/hd51/conf/bblayers.conf && "
+               "source poky/oe-init-build-env /work/builds/hd51 > /dev/null "
+               "&& bitbake -c cleansstate alpha zeta")
 
 
 @pytest.fixture

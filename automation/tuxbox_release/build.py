@@ -218,8 +218,9 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
     "bitbake -c cleansstate" runs in the machine's build container, with
     the mounts and environment of its build, against the build
     configuration the host already has (every file of
-    BUILD_CONFIGURATION, readable by the calling user): regenerating it
-    here could change what the next run builds. Without recipes, with one
+    BUILD_CONFIGURATION, readable by the calling user and, checked first
+    in the container, by the container's user): regenerating it here
+    could change what the next run builds. Without recipes, with one
     that RECIPE does not take or that is in NOT_A_RECIPE, without that
     configuration, or while a leftover container of the machine stays,
     RuntimeError is raised and nothing is started. A TMPDIR this call
@@ -247,8 +248,13 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
     if not remove_container(cfg, machine):
         raise RuntimeError(f"Container {container_name(cfg, machine)} laeuft "
                            f"noch und liess sich nicht entfernen")
-    inner = (f"cd /work && source poky/oe-init-build-env /work/builds/{name} "
-             f"> /dev/null && bitbake -c cleansstate {' '.join(recipes)}")
+    # The container may run as another user: a file it cannot read ends
+    # the call before the setup script could write a new one.
+    readable = " && ".join(f"test -r builds/{name}/conf/{part}"
+                           for part in BUILD_CONFIGURATION)
+    inner = (f"cd /work && {readable} && source poky/oe-init-build-env "
+             f"/work/builds/{name} > /dev/null && bitbake -c cleansstate "
+             f"{' '.join(recipes)}")
     command = _container(cfg, machine, inner, image_feed_url(cfg, name))
     created = not os.path.lexists(tmp_dir(cfg, machine))
     try:

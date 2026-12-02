@@ -715,19 +715,22 @@ def test_a_switch_that_happened_despite_its_error_is_released(tmp_path, line):
     assert _store(tmp_path).released_generation() == ID1
 
 
-def test_an_approved_release_with_a_failed_switch_needs_no_new_approval(
+def test_an_approved_release_with_a_failed_switch_is_asked_for_again(
         tmp_path, line):
-    # The line still serves the old generation, which holds the package the
-    # approval let go; that must not bring the package back into the table.
+    # The approval did not go live: the next run is judged as if it had
+    # not been given, though the store keeps the recorded generation.
     _release(tmp_path, ID1, _spec())
     (_, result), _ = _release(tmp_path, ID2, _spec(b=None))
     line.fail_switch.add("hd51")
     with pytest.raises(RuntimeError, match="Umschalten"):
         _approve(tmp_path, ID2, result.fingerprint)
     line.fail_switch.clear()
-    (status, _), _ = _release(tmp_path, ID3, _spec(b=None))
-    assert status == "released"
-    assert _store(tmp_path).load_highwater()["b"]["gone"] is True
+    assert _store(tmp_path).released_generation() == ID2
+    assert "gone" not in _store(tmp_path).load_highwater()["b"]
+    (status, again), _ = _release(tmp_path, ID3, _spec(b=None))
+    assert status == "held"
+    assert [(f.kind, f.package) for f in again.findings] == [("vanished", "b")]
+    assert line.pointer == {"hd51": ID1}
 
 
 def test_a_lost_local_state_is_rebuilt_from_the_published_line(tmp_path, line):

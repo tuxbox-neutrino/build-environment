@@ -421,6 +421,8 @@ def test_approve_refuses_findings_that_cannot_be_approved(tmp_path, cli,
     assert [f.kind for f in held.findings] == ["backwards"]
     _refused(cli, env, line, capsys, ID2, held.fingerprint,
              f"Feed hd51: die Befunde des Laufs {ID2} sind nicht freigebbar")
+    # The findings are those the run recorded: status keeps naming renumber.
+    assert "spent" not in _entry(env, ID2)
 
 
 CHANGED = ("Feed hd51: die Befunde haben sich seit dem Lauf {run} "
@@ -490,8 +492,8 @@ def test_a_run_whose_findings_changed_can_no_longer_be_approved(
              CHANGED.format(run=ID2))
     assert "jetzt" not in CHANGED and now not in CHANGED.format(run=ID2)
     _refused(cli, env, line, capsys, ID2, now,
-             f"Feed hd51: der Fingerabdruck passt nicht zu Lauf {ID2} (dort "
-             f"{held.fingerprint}); nichts freigegeben")
+             f"Feed hd51: der Lauf {ID2} ist verbraucht; den naechsten Lauf "
+             f"abwarten")
     assert line.pointer == {"hd51": ID3}
     assert _tree_of(env, ID2).is_dir()
 
@@ -510,6 +512,7 @@ def test_approve_refuses_a_run_without_findings_any_more(tmp_path, cli,
     _refused(cli, env, line, capsys, ID2, held.fingerprint,
              f"Feed hd51: der Stand des Laufs {ID2} hat keine Befunde mehr; "
              f"der naechste Lauf gibt ihn frei")
+    assert _entry(env, ID2)["spent"] is True
 
 
 def test_a_repeated_approve_after_a_completed_upload_says_what_to_do(
@@ -583,7 +586,8 @@ def test_an_approve_whose_state_file_breaks_still_succeeds(
         "Laufzustand ist fehlgeschlagen: ")
     assert captured.err.count("\n") == 1
     assert line.pointer == {"hd51": ID2}
-    assert not _tree_of(env, ID2).exists()
+    # The tree goes only once the run's state says it is online.
+    assert _tree_of(env, ID2).is_dir()
 
 
 def test_an_approve_whose_tree_cannot_be_removed_still_succeeds(
@@ -623,6 +627,216 @@ def test_an_approve_whose_pointer_check_fails_is_an_error(
     captured = capsys.readouterr()
     assert captured.err == f"Feed hd51: der Zeiger bedient nicht {ID2}\n"
     assert not captured.out
+
+
+# --- an approve that does not go live -----------------------------------------
+
+def test_an_approve_whose_switch_fails_leaves_the_table_as_it_was(
+        tmp_path, cli, line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    line.fail_switch.add("hd51")
+    capsys.readouterr()
+    assert _approve(cli, env, ID2, held.fingerprint) == 1
+    assert capsys.readouterr().err == "Feed hd51: Umschalten fehlgeschlagen\n"
+    line.fail_switch.clear()
+    assert line.pointer == {"hd51": ID1}
+    store = _store(env)
+    assert store.released_generation() == ID2  # a generation is used once
+    assert "gone" not in store.load_highwater()["b"]
+
+    # Another build that lacks b as well is held for it, not published.
+    status, later = _run(tmp_path, env, ID3, a="1.1-r0", b=False, c=True)
+    assert status == "held"
+    assert [(f.kind, f.package) for f in later.findings] == [("vanished", "b")]
+    assert line.pointer == {"hd51": ID1}
+
+
+def test_an_approve_after_a_rollback_whose_switch_fails_keeps_the_hold(
+        tmp_path, cli, line, capsys):
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    assert _rollback(cli, env) == 0
+    _, result = _release(tmp_path, env, ID3, "1.2-r0")
+    line.fail_switch.add("hd51")
+    capsys.readouterr()
+    assert _approve(cli, env, ID3, result.fingerprint) == 1
+    assert capsys.readouterr().err == "Feed hd51: Umschalten fehlgeschlagen\n"
+    line.fail_switch.clear()
+    assert _store(env).rollback() == ID1
+
+    status, later = _release(tmp_path, env, ID5, "1.3-r0", c=True)
+    assert status == "held"
+    assert [f.kind for f in later.findings] == ["rolled-back"]
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+
+
+@pytest.mark.parametrize("rolled_back", [False, True])
+def test_an_approve_whose_switch_took_effect_despite_its_error_stands(
+        tmp_path, cli, line, capsys, rolled_back):
+    env = _env(tmp_path)
+    if rolled_back:
+        _two_generations(tmp_path, env)
+        assert _rollback(cli, env) == 0
+        _, held = _release(tmp_path, env, ID3, "1.2-r0", b=False)
+        run = ID3
+    else:
+        held, run = _held(tmp_path, env, b=False), ID2
+    line.lost_switch_reply.add("hd51")
+    capsys.readouterr()
+    assert _approve(cli, env, run, held.fingerprint) == 0
+    assert capsys.readouterr().out == (f"Feed von hd51 freigegeben: der Stand "
+                                       f"des Laufs {run} ist online.\n")
+    assert line.pointer == {"hd51": run}
+    store = _store(env)
+    assert store.load_highwater()["b"]["gone"] is True
+    assert store.rollback() == ""
+    entry = _entry(env, run)
+    assert (entry["feed"], entry["approved"]) == ("released", True)
+
+
+def _switched_then_failed(cli, env: Path, line: FakeLine, monkeypatch,
+                          fp: str) -> None:
+    """An approve of ID2 whose pointer switched and whose check after the
+    switch failed: the line serves ID2, the run's state still says held."""
+    def broken(cfg, machine, build_id, source):
+        raise RuntimeError(f"Feed {machine}: der Zeiger bedient nicht "
+                           f"{build_id}")
+    with monkeypatch.context() as patched:
+        patched.setattr("tuxbox_release.runner.verify_pointer_online", broken)
+        assert _approve(cli, env, ID2, fp) == 1
+    assert line.pointer == {"hd51": ID2}
+    assert _entry(env, ID2)["feed"] == "held"
+    # The line serves the approval: nothing of it is taken back.
+    assert _store(env).load_highwater()["b"]["gone"] is True
+
+
+def test_an_approve_that_is_live_already_is_finished_without_an_upload(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    _switched_then_failed(cli, env, line, monkeypatch, held.fingerprint)
+    uploads = list(line.uploads)
+    checked = []
+
+    def check(cfg, machine, build_id, source):
+        checked.append((build_id, source))
+        line.verify_pointer_online(cfg, machine, build_id, source)
+    monkeypatch.setattr("tuxbox_release.runner.verify_pointer_online", check)
+    capsys.readouterr()
+
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == (f"Feed von hd51 freigegeben: der Stand des Laufs "
+                            f"{ID2} ist online.\n")
+    assert not captured.err
+    assert line.uploads == uploads
+    assert checked == [(ID2, _tree_of(env, ID2))]
+    entry = _entry(env, ID2)
+    assert (entry["feed"], entry["generation"], entry["approved"]) == (
+        "released", ID2, True)
+    assert not _tree_of(env, ID2).exists()
+    assert not (_cfg(env).artifacts_dir / ID2).exists()
+
+
+def test_an_approve_that_is_live_already_keeps_the_tree_until_recorded(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    _switched_then_failed(cli, env, line, monkeypatch, held.fingerprint)
+    uploads = list(line.uploads)
+
+    def broken(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr("tuxbox_release.runner.update_run", broken)
+    capsys.readouterr()
+
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+
+    assert capsys.readouterr().err == (
+        "Warnung: Feed von hd51 ist online, aber das Vermerken im "
+        "Laufzustand ist fehlgeschlagen: [Errno 28] No space left on "
+        "device\n")
+    assert line.uploads == uploads
+    assert _tree_of(env, ID2).is_dir()
+    assert _entry(env, ID2)["feed"] == "held"
+
+
+def test_an_approve_that_is_live_already_needs_no_kept_tree(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    _switched_then_failed(cli, env, line, monkeypatch, held.fingerprint)
+    shutil.rmtree(_tree_of(env, ID2))
+    uploads = list(line.uploads)
+    capsys.readouterr()
+
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+
+    assert line.uploads == uploads
+    entry = _entry(env, ID2)
+    assert (entry["feed"], entry["approved"]) == ("released", True)
+
+
+def test_a_spent_run_is_refused_before_tree_and_line_are_read(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    update_run(_cfg(env).state_dir, ID2, "hd51", spent=True)
+    shutil.rmtree(_tree_of(env, ID2))
+    with monkeypatch.context() as patched:
+        _no_line_reads(patched)
+        _refused(cli, env, line, capsys, ID2, held.fingerprint,
+                 f"Feed hd51: der Lauf {ID2} ist verbraucht; den naechsten "
+                 f"Lauf abwarten")
+
+
+SPENT_LINE = "             Lauf verbraucht, naechsten Lauf abwarten\n"
+
+
+def test_a_run_without_findings_any_more_is_spent(tmp_path, cli, line,
+                                                  capsys):
+    env = _env(tmp_path, TUXBOX_FEED_CHANGE_LIMIT="2")
+    assert _run(tmp_path, env, ID1)[0] == "released"
+    newer = [{"name": name, "version": "1.1-r0"} for name in ("a", "b")]
+    status, held = _release_packages(
+        env, ID2, newer + [{"name": "c", "version": "1.0-r0"}])
+    assert status == "held"
+    assert [f.kind for f in held.findings] == ["too-many-changes"]
+    # A release that records no run state takes a and b; ID2 stays the
+    # newest run, and its tree now changes only c.
+    source = make_feed(_tree_of(env, ID3), {"all": newer})
+    assert runner.release_feed(_cfg(env), "hd51", ID3, source,
+                               DAY)[0] == "released"
+
+    _refused(cli, env, line, capsys, ID2, held.fingerprint,
+             f"Feed hd51: der Stand des Laufs {ID2} hat keine Befunde mehr; "
+             f"der naechste Lauf gibt ihn frei")
+    assert _entry(env, ID2)["spent"] is True
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert f"Fingerabdruck {held.fingerprint}\n{SPENT_LINE}" in out
+    assert "tuxbox-release approve" not in out
+
+
+def test_a_run_whose_findings_cannot_be_approved_any_more_is_spent(
+        tmp_path, cli, line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    # A release that records no run state raises a above the held tree.
+    source = make_feed(_tree_of(env, ID3), {"all": [
+        {"name": "a", "version": "1.1-r0"}, {"name": "b", "version": "1.0-r0"}]})
+    assert runner.release_feed(_cfg(env), "hd51", ID3, source,
+                               DAY)[0] == "released"
+
+    _refused(cli, env, line, capsys, ID2, held.fingerprint,
+             f"Feed hd51: die Befunde des Laufs {ID2} sind nicht freigebbar")
+    assert _entry(env, ID2)["spent"] is True
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert f"Fingerabdruck {held.fingerprint}\n{SPENT_LINE}" in out
+    assert "tuxbox-release renumber" not in out
 
 
 def _no_line_reads(monkeypatch) -> None:
@@ -1399,24 +1613,6 @@ def test_an_approved_release_ends_the_hold_on_the_line(tmp_path, cli, line):
     assert _approve(cli, env, ID3, result.fingerprint) == 0
     served = json.loads((line.root / "hd51" / ID3 / "line.json").read_text())
     assert served["rollback"] == ""
-
-
-def test_an_approved_release_after_a_rollback_is_not_held_again(
-        tmp_path, cli, line, capsys):
-    # The hold is used up once the release is recorded, even when the
-    # pointer switch behind the record fails.
-    env = _env(tmp_path)
-    _two_generations(tmp_path, env)
-    assert _rollback(cli, env) == 0
-    _, result = _release(tmp_path, env, ID3, "1.2-r0")
-    line.fail_switch.add("hd51")
-    assert _approve(cli, env, ID3, result.fingerprint) == 1
-    assert "Umschalten fehlgeschlagen" in capsys.readouterr().err
-    line.fail_switch.clear()
-    assert _store(env).rollback() == ""
-
-    status, _ = _release(tmp_path, env, ID5, "1.2-r0")
-    assert status == "released" and line.pointer == {"hd51": ID5}
 
 
 def test_an_approval_killed_after_its_record_keeps_the_hold(

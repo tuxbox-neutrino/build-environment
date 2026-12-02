@@ -826,31 +826,46 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     The tree is the one the run kept under <artifacts_dir>/<run>/feed/
     <machine>, and the run's state must record that it held machine's
     feed; a fingerprint the state records for it must be the given one.
-    The guard decides on it again, as the release did, against the line
-    as it is now: it is published only when it still has findings, all
-    of them approvable, and their fingerprint is given; a run whose
-    recorded fingerprint the guard no longer finds cannot be approved.
-    Then it goes online as generation run, the approved vanished
+    A run the state records as spent is refused before the tree or the
+    line is read. When the line already serves generation run, an
+    earlier attempt switched the pointer and stopped after it: nothing is
+    uploaded, the pointer is checked against the tree when it is still
+    there, and the approval is finished as below.
+
+    Otherwise the guard decides on the tree again, as the release did,
+    against the line as it is now: it is published only when it still
+    has findings, all of them approvable, and their fingerprint is given.
+    A run whose recorded fingerprint the guard no longer finds, with
+    other findings, none or ones that cannot be approved, can never be
+    approved, nor can a run whose generation an earlier attempt already
+    uploaded: the run's state then records the machine as spent first.
+    Then the tree goes online as generation run, the approved vanished
     packages marked gone and a rollback hold ended. The tree is published
     from a linked copy, so a failed attempt leaves it as built for the
     next one. Raises RuntimeError with the reason when nothing is
-    published. When the run can never be approved, because its findings
-    changed or an earlier attempt already uploaded generation run, the
-    run's state records the machine as spent first.
+    published. When the publication fails after the store recorded
+    generation run while the line does not serve it, the table and the
+    rollback hold the store had before go back in place, so the next run
+    is judged as if the approval had not been given; the recorded
+    generation stays, as a generation id is used once.
 
     Once the pointer serves it, the run's state records the machine as
-    released and approved, the tree is removed, and so are the feed
-    directory and the run's directory above it as far as they are empty.
-    The feed is online then: a failure of the record or of removing the
-    tree goes to warn as one line of text instead of being raised.
+    released and approved; only after that record the tree is removed,
+    and so are the feed directory and the run's directory above it as far
+    as they are empty. The feed is online then: a failure of the record
+    or of removing the tree goes to warn as one line of text instead of
+    being raised.
     """
     if not is_build_id(run):
         raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
     tree = cfg.artifacts_dir / run / "feed" / machine
-    if not tree.is_dir():
-        raise _tree_gone(machine, run)
     entry = _held_entry(cfg, run, machine)
+    if entry is not None and entry.get("spent") is True:
+        raise RuntimeError(f"Feed {machine}: der Lauf {run} ist verbraucht; "
+                           f"den naechsten Lauf abwarten")
     if entry is None:
+        if not tree.is_dir():
+            raise _tree_gone(machine, run)
         raise RuntimeError(f"Feed {machine}: der Lauf {run} hat den Feed "
                            f"dieser Maschine nicht angehalten")
     recorded = entry.get("fingerprint")
@@ -860,19 +875,32 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
         raise RuntimeError(f"Feed {machine}: der Fingerabdruck passt nicht "
                            f"zu Lauf {run} (dort {recorded}); nichts "
                            f"freigegeben")
+    if _line_serves(cfg, machine, run):
+        if tree.is_dir():
+            verify_pointer_online(cfg, machine, run, tree)
+        _approved(cfg, machine, run, tree, warn)
+        return
+    if not tree.is_dir():
+        raise _tree_gone(machine, run)
     feed = read_feed(tree)
     store = FeedStore(cfg.feed_state_dir / machine)
     result, table, _ = _guard(cfg, machine, tree, feed, store)
+    # The run's issue named other findings than the guard finds now; the
+    # operator has to see the new ones, which the next run reports.
+    changed = (isinstance(recorded, str) and bool(recorded)
+               and result.fingerprint != recorded)
     if not result.findings:
+        if changed:
+            _mark_spent(cfg, run, machine)
         raise RuntimeError(f"Feed {machine}: der Stand des Laufs {run} hat "
                            f"keine Befunde mehr; der naechste Lauf gibt ihn "
                            f"frei")
     if not is_approvable(result.findings):
+        if changed:
+            _mark_spent(cfg, run, machine)
         raise RuntimeError(f"Feed {machine}: die Befunde des Laufs {run} sind "
                            f"nicht freigebbar")
-    if result.fingerprint != given and isinstance(recorded, str) and recorded:
-        # The run's issue named other findings than the guard finds now;
-        # the operator has to see the new ones, which the next run reports.
+    if changed:
         _mark_spent(cfg, run, machine)
         raise RuntimeError(f"Feed {machine}: die Befunde haben sich seit dem "
                            f"Lauf {run} geaendert; nichts freigegeben, den "
@@ -885,6 +913,9 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     gone = result.removed | {f.package for f in result.findings
                              if f.kind == "vanished"}
     new_table = merge_highwater(table, feed, gone=frozenset(gone))
+    # What the next run is judged against when this approval does not go
+    # live.
+    kept_table, kept_rollback = store.load_highwater(), store.rollback()
     source = _linked_copy(tree)
     try:
         store.stage(source, feed, today, cfg.feed_keep_days)
@@ -897,9 +928,39 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
         raise RuntimeError(f"Feed {machine}: die Generation {run} liegt nach "
                            f"einem abgebrochenen Versuch schon auf dem "
                            f"Server; den naechsten Lauf abwarten") from None
+    except BaseException:
+        _restore_unserved(cfg, machine, run, store, kept_table, kept_rollback)
+        raise
     finally:
         shutil.rmtree(source, ignore_errors=True)
+    _approved(cfg, machine, run, tree, warn)
 
+
+def _restore_unserved(cfg: Config, machine: str, run: str, store: FeedStore,
+                      table: dict[str, dict], rollback: str) -> None:
+    """Put table and the rollback hold back when generation run is not live.
+
+    Only when the store recorded generation run and the line does not
+    serve it: the record saved the approved table and ended the hold,
+    and the next run would otherwise be released without the approval
+    this run was given. The recorded generation stays.
+    """
+    if store.released_generation() != run or _line_serves(cfg, machine, run):
+        return
+    store.save_highwater(table)
+    if rollback:
+        store.set_rollback(rollback)
+
+
+def _approved(cfg: Config, machine: str, run: str, tree: Path,
+              warn=None) -> None:
+    """Finish an approval of run that is online: record it, then tidy up.
+
+    The run's state records machine as released and approved; only once
+    that succeeded the kept tree is removed, then the feed directory and
+    the run's directory as far as they are empty. A failure goes to warn
+    as one line of text; a tree whose record failed stays.
+    """
     def failed(what: str, exc: Exception) -> None:
         if warn is not None:
             warn(f"Warnung: Feed von {machine} ist online, aber {what} ist "
@@ -911,6 +972,7 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
         raise
     except (KeyError, TypeError, ValueError, OSError) as exc:
         failed("das Vermerken im Laufzustand", exc)
+        return
     try:
         _remove(tree)
     except RunAborted:
@@ -1045,8 +1107,10 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
 
     After the record a release clears the rollback hold first, then the
     table and the kernel baseline are saved: a crash before the clear
-    leaves the line held, so the next run asks for an approval again,
-    and a failed switch afterwards does not ask again.
+    leaves the line held, so the next run asks for an approval again.
+    What a failed switch afterwards leaves is up to the caller;
+    release_held puts table and hold back while the line does not serve
+    build_id.
 
     A generation is written once. build_id must sort after the recorded
     generation, every generation the store keeps and the one the line

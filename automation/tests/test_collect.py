@@ -1,9 +1,11 @@
 import json
+import subprocess
 import pytest
 from pathlib import Path
 from tuxbox_release.collect import (select_assets, write_sha256sums, IMAGE_SUFFIXES,
                                     EXTRA_SUFFIXES, _to_host_path,
                                     read_package_sections, archive_release)
+from tuxbox_release.build import cleanup_tmpdir, container_command, tmp_dir
 from tuxbox_release.config import Config, Machine
 
 MANIFEST = {
@@ -110,7 +112,36 @@ def test_container_tmpdir_path_maps_back_to_the_ssd(tmp_path):
     cfg = make_config(tmp_path)
     got = _to_host_path(cfg, Machine("hd51", "mutant51"),
                         "/work/builds/hd51/tmp/deploy/images/hd51")
-    assert got == cfg.tmp_root / "tmp-hd51" / "deploy/images/hd51"
+    assert got == (tmp_dir(cfg, Machine("hd51", "mutant51")) /
+                   "deploy/images/hd51")
+
+
+def test_a_run_builds_collects_and_cleans_up_in_one_tmpdir(tmp_path,
+                                                          monkeypatch):
+    from tuxbox_release import collect as collect_mod
+    cfg = make_config(tmp_path)
+    machine = Machine("hd51", "mutant51")
+    own = tmp_dir(cfg, machine)
+    assert own.parent == cfg.tmp_root and own.name.startswith("tmp-hd51-")
+    mount = f"{own}:/work/builds/hd51/tmp"
+    assert mount in container_command(cfg, machine)
+    seen = []
+
+    def deploy_info(cmd, **kwargs):
+        seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+            "status": "OK", "deploy_ipk": "/work/builds/hd51/tmp/deploy/ipk",
+            "deploy_images": "/work/builds/hd51/tmp/deploy/images/hd51"}),
+            "")
+    monkeypatch.setattr(collect_mod.subprocess, "run", deploy_info)
+    info = collect_mod.deploy_info(cfg, machine)
+    assert mount in seen[0]
+    # The feed is collected from what deploy-info names, on the host.
+    assert info["deploy_ipk"] == str(own / "deploy" / "ipk")
+    assert info["deploy_images"] == str(own / "deploy" / "images" / "hd51")
+    (own / "deploy" / "ipk").mkdir(parents=True)
+    cleanup_tmpdir(cfg, machine)
+    assert not own.exists()
 
 
 def test_container_work_path_maps_back_to_the_checkout(tmp_path):
@@ -135,7 +166,8 @@ def test_the_log_scan_reads_the_cooker_log_on_the_ssd(tmp_path, monkeypatch):
     script = cfg.checkout / "scripts" / "scan-build-log.sh"
     script.parent.mkdir(parents=True)
     script.write_text("#!/bin/sh\n")
-    log = cfg.tmp_root / "tmp-hd51" / "log" / "cooker" / "hd51" / "20261010.log"
+    log = (tmp_dir(cfg, Machine("hd51", "mutant51")) / "log" / "cooker" /
+           "hd51" / "20261010.log")
     log.parent.mkdir(parents=True)
     log.write_text("NOTE: done\n")
     (cfg.checkout / "builds" / "hd51" / "tmp").mkdir(parents=True)

@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .build import tmp_dir
 from .config import Config, Machine
 
 #: The image a user flashes, in order of preference: multiboot boxes ship a
@@ -46,8 +47,8 @@ def _to_host_path(cfg: Config, machine: Machine, container_path: str) -> Path:
     tmp_prefix = f"/work/builds/{machine.machine}/tmp"
     if container_path.startswith(tmp_prefix):
         rest = container_path[len(tmp_prefix):].lstrip("/")
-        return cfg.tmp_root / f"tmp-{machine.machine}" / rest if rest \
-            else cfg.tmp_root / f"tmp-{machine.machine}"
+        return tmp_dir(cfg, machine) / rest if rest \
+            else tmp_dir(cfg, machine)
     if container_path.startswith("/work"):
         rest = container_path[len("/work"):].lstrip("/")
         return cfg.checkout / rest if rest else cfg.checkout
@@ -65,8 +66,7 @@ def deploy_info(cfg: Config, machine: Machine) -> dict:
     result = subprocess.run(
         ["docker", "run", "--rm",
          "-v", f"{cfg.checkout}:/work",
-         "-v", f"{cfg.tmp_root / f'tmp-{machine.machine}'}:"
-               f"/work/builds/{machine.machine}/tmp",
+         "-v", f"{tmp_dir(cfg, machine)}:/work/builds/{machine.machine}/tmp",
          "-w", "/work", cfg.image,
          "./cli.py", "deploy-info",
          "--machine", machine.machine,
@@ -189,8 +189,8 @@ def scan_build_log(cfg: Config, machine: Machine, dest: Path) -> tuple[Path | No
     metrics = dest / f"build-log-scan-{machine.machine}.env"
     subprocess.run(
         [str(script),
-         "--glob", str(cfg.tmp_root / f"tmp-{machine.machine}"
-                       / "log" / "cooker" / "*" / "*.log"),
+         "--glob", str(tmp_dir(cfg, machine) / "log" / "cooker" / "*"
+                       / "*.log"),
          "--report", str(report), "--metrics", str(metrics),
          "--allow-missing", "--no-fail-on-critical"],
         cwd=cfg.checkout, capture_output=True, text=True, check=False)

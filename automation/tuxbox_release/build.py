@@ -60,20 +60,38 @@ def mirror_is_usable(path: Path, deadline: int = 20) -> bool:
     return mounted_type(path) not in (None, "autofs")
 
 
+def _work_root_id(cfg: Config) -> str:
+    """First eight hex digits of the SHA-256 of the resolved work root.
+
+    Two installations on one host each have their own work root; what a
+    run of one names on the host must not be what a run of the other
+    names.
+    """
+    root = str(cfg.work_root.resolve()).encode("utf-8")
+    return hashlib.sha256(root).hexdigest()[:8]
+
+
 def container_name(cfg: Config, machine: Machine) -> str:
     """One predictable name per machine and work root.
 
     Without it docker invents a name and an abandoned container can only
     be found by guessing - which is how a Yocto build kept running
     unattended after a stopped run on 2026-09-24. The name ends in the
-    first eight hex digits of the SHA-256 of the resolved work root: a
-    run removes the leftover containers of its machines, and two
-    installations on one host, each with its own work root, must not
-    remove each other's running container.
+    work root's id: a run removes the leftover containers of its
+    machines, and two installations on one host must not remove each
+    other's running container.
     """
-    root = str(cfg.work_root.resolve()).encode("utf-8")
-    return (f"tuxbox-build-{machine.machine}-"
-            f"{hashlib.sha256(root).hexdigest()[:8]}")
+    return f"tuxbox-build-{machine.machine}-{_work_root_id(cfg)}"
+
+
+def tmp_dir(cfg: Config, machine: Machine) -> Path:
+    """The machine's TMPDIR on the host, below tmp_root.
+
+    Named after the machine and the work root's id: two installations
+    that share tmp_root build at the same time, and each removes its
+    machine's TMPDIR when the machine is done.
+    """
+    return cfg.tmp_root / f"tmp-{machine.machine}-{_work_root_id(cfg)}"
 
 
 def container_command(cfg: Config, machine: Machine, feed_url: str = "") -> list[str]:
@@ -111,7 +129,7 @@ def _container(cfg: Config, machine: Machine, inner: str,
     Mounts, environment, name and image are those of the machine's build,
     whatever inner does.
     """
-    tmpdir = cfg.tmp_root / f"tmp-{machine.machine}"
+    tmpdir = tmp_dir(cfg, machine)
     mounts = [
         f"{cfg.checkout}:/work",
         f"{cfg.work_root / 'downloads'}:/work/downloads",
@@ -156,7 +174,7 @@ def build_machine(cfg: Config, machine: Machine, log_path: Path,
 def _run_container(cfg: Config, machine: Machine, command: list[str],
                    log_path: Path) -> int:
     """Run command, a docker run of machine's container, into log_path."""
-    (cfg.tmp_root / f"tmp-{machine.machine}").mkdir(parents=True, exist_ok=True)
+    tmp_dir(cfg, machine).mkdir(parents=True, exist_ok=True)
     # Create the bind-mount target ourselves. Docker would create a missing
     # one too, but the daemon runs as root - and cli.py, running as the build
     # user, then cannot create builds/<machine>/conf next to the mount.
@@ -236,7 +254,7 @@ def cleanup_tmpdir(cfg: Config, machine: Machine) -> None:
     so a later rebuild of the same machine reuses it instead of starting
     over.
     """
-    shutil.rmtree(cfg.tmp_root / f"tmp-{machine.machine}", ignore_errors=True)
+    shutil.rmtree(tmp_dir(cfg, machine), ignore_errors=True)
 
 
 def free_gb(path: Path) -> int:

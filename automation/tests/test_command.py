@@ -16,7 +16,7 @@ import pytest
 from fakeline import FakeLine
 from feedhelpers import make_feed
 from tuxbox_release import runner
-from tuxbox_release.build import container_command, container_name
+from tuxbox_release.build import container_command, container_name, tmp_dir
 from tuxbox_release.config import Machine, load_config
 from tuxbox_release.feed import image_feed_url
 from tuxbox_release.feedguard import Finding, GuardResult, fingerprint
@@ -753,7 +753,7 @@ def test_renumber_drops_the_cached_objects_of_the_backwards_recipes(
     assert run[:-1] == build[:-1]
     assert f"LOCAL_FEED_BASE_URL={image_feed_url(cfg, 'hd51')}" in run
     assert docker.logs == [str(cfg.runs_dir / ID2 / "renumber-hd51.log")]
-    assert not (tmp_path / "ssd" / "tmp-hd51").exists()
+    assert not tmp_dir(cfg, Machine("hd51", "hd51")).exists()
     assert _entry(env, ID2)["renumbered"] == ["alpha", "zeta"]
     # Nothing goes online and the feed store stays as it was.
     assert line.uploads == uploads and line.pointer == pointer
@@ -861,7 +861,7 @@ def test_a_failed_cleaning_names_its_log_and_records_nothing(
                             f"ist gescheitert, siehe {log}\n")
     assert not captured.out
     assert docker.logs == [str(log)]
-    assert not (tmp_path / "ssd" / "tmp-hd51").exists()
+    assert not tmp_dir(_cfg(env), Machine("hd51", "hd51")).exists()
     assert "renumbered" not in _entry(env, ID2)
 
 

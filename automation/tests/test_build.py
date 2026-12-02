@@ -9,7 +9,8 @@ from tuxbox_release.build import (container_command, container_name,
                                   cleanup_tmpdir, build_machine,
                                   clean_recipes, mirror_is_usable,
                                   mounted_types, mounted_type,
-                                  keep_mirrored_objects, remove_container)
+                                  keep_mirrored_objects, remove_container,
+                                  tmp_dir)
 from tuxbox_release.config import Config, Machine
 
 
@@ -34,9 +35,11 @@ def test_command_is_a_throwaway_container():
 
 
 def test_machine_tmpdir_is_mounted_from_the_ssd():
-    cmd = container_command(make_config(), Machine("hd51", "mutant51"))
-    joined = " ".join(cmd)
-    assert "/mnt/build/tmp-hd51:/work/builds/hd51/tmp" in joined
+    cfg = make_config()
+    cmd = container_command(cfg, Machine("hd51", "mutant51"))
+    own = tmp_dir(cfg, Machine("hd51", "mutant51"))
+    assert own.parent == Path("/mnt/build")
+    assert cmd[cmd.index(f"{own}:/work/builds/hd51/tmp") - 1] == "-v"
 
 
 def test_caches_are_shared_across_machines():
@@ -82,11 +85,39 @@ def test_absent_mirrors_are_simply_left_out(monkeypatch):
 def test_cleanup_removes_only_this_machines_tmpdir(tmp_path):
     cfg = make_config()
     object.__setattr__(cfg, "tmp_root", tmp_path)
-    (tmp_path / "tmp-hd51" / "work").mkdir(parents=True)
-    (tmp_path / "tmp-hd60" / "work").mkdir(parents=True)
-    cleanup_tmpdir(cfg, Machine("hd51", "mutant51"))
-    assert not (tmp_path / "tmp-hd51").exists()
-    assert (tmp_path / "tmp-hd60").exists()
+    hd51, hd60 = Machine("hd51", "mutant51"), Machine("hd60", "ax60")
+    (tmp_dir(cfg, hd51) / "work").mkdir(parents=True)
+    (tmp_dir(cfg, hd60) / "work").mkdir(parents=True)
+    cleanup_tmpdir(cfg, hd51)
+    assert not tmp_dir(cfg, hd51).exists()
+    assert tmp_dir(cfg, hd60).exists()
+
+
+def test_two_work_roots_on_one_ssd_get_a_tmpdir_each():
+    # With their own container names two installations build at the same
+    # time; one directory would mix their builds, and the first to finish
+    # would delete the other's live TMPDIR.
+    cfg = make_config()
+    other = dataclasses.replace(cfg, work_root=Path("/srv/rehearsal"))
+    machine = Machine("hd51", "mutant51")
+    assert tmp_dir(cfg, machine) == Path(
+        f"/mnt/build/tmp-hd51-{_root_id(Path('/mnt/C/tuxbox-build'))}")
+    assert tmp_dir(other, machine) == Path(
+        f"/mnt/build/tmp-hd51-{_root_id(Path('/srv/rehearsal'))}")
+    assert tmp_dir(cfg, machine) != tmp_dir(other, machine)
+    assert tmp_dir(cfg, machine) == tmp_dir(cfg, machine)
+
+
+def test_cleanup_of_one_work_root_leaves_the_other_s_tmpdir(tmp_path):
+    cfg = _local_config(tmp_path)
+    other = dataclasses.replace(cfg, work_root=tmp_path / "rehearsal")
+    machine = Machine("hd51", "mutant51")
+    for config in (cfg, other):
+        (tmp_dir(config, machine) / "work").mkdir(parents=True)
+    assert tmp_dir(cfg, machine).parent == tmp_dir(other, machine).parent
+    cleanup_tmpdir(cfg, machine)
+    assert not tmp_dir(cfg, machine).exists()
+    assert (tmp_dir(other, machine) / "work").is_dir()
 
 
 def test_cleanup_is_harmless_when_nothing_is_there(tmp_path):
@@ -118,6 +149,7 @@ def test_the_mount_parent_exists_before_the_container_starts(tmp_path, monkeypat
 
     def fake_run(cmd, **kwargs):
         seen["exists"] = (cfg.checkout / "builds" / "hd60").is_dir()
+        seen["tmpdir"] = tmp_dir(cfg, Machine("hd60", "ax60")).is_dir()
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
@@ -125,6 +157,7 @@ def test_the_mount_parent_exists_before_the_container_starts(tmp_path, monkeypat
 
     assert seen["exists"], \
         "builds/hd60 did not exist, so docker would create it as root"
+    assert seen["tmpdir"], "the TMPDIR mount source did not exist"
 
 
 
@@ -505,7 +538,7 @@ def test_cleaning_runs_in_the_container_of_a_build(tmp_path, monkeypatch):
     assert calls[-1][:-1] == build[:-1]
     assert calls[-1][-1] == CLEAN_LINE
     assert (tmp_path / "runs" / "renumber-hd51.log").is_file()
-    assert not (cfg.tmp_root / "tmp-hd51").exists()
+    assert not tmp_dir(cfg, machine).exists()
 
 
 def test_a_failed_cleaning_returns_its_status_and_drops_the_tmpdir(
@@ -518,7 +551,7 @@ def test_a_failed_cleaning_returns_its_status_and_drops_the_tmpdir(
     monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
     assert clean_recipes(cfg, Machine("hd51", "mutant51"), ("alpha",),
                          tmp_path / "clean.log") == 3
-    assert not (cfg.tmp_root / "tmp-hd51").exists()
+    assert not tmp_dir(cfg, Machine("hd51", "mutant51")).exists()
 
 
 def test_an_interrupted_cleaning_takes_its_container_with_it(tmp_path,
@@ -529,7 +562,7 @@ def test_an_interrupted_cleaning_takes_its_container_with_it(tmp_path,
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
         if cmd[:2] == ["docker", "run"]:
-            assert (cfg.tmp_root / "tmp-hd51").is_dir()
+            assert tmp_dir(cfg, Machine("hd51", "mutant51")).is_dir()
             raise RuntimeError("SIGTERM erhalten, Lauf abgebrochen")
         return subprocess.CompletedProcess(cmd, 0, "", "")
     monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
@@ -539,4 +572,4 @@ def test_an_interrupted_cleaning_takes_its_container_with_it(tmp_path,
     assert [cmd[:2] for cmd in calls] == [["docker", "rm"], ["docker", "ps"],
                                           ["docker", "run"], ["docker", "rm"],
                                           ["docker", "ps"]]
-    assert not (cfg.tmp_root / "tmp-hd51").exists()
+    assert not tmp_dir(cfg, Machine("hd51", "mutant51")).exists()

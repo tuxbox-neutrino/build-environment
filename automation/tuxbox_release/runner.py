@@ -32,7 +32,7 @@ from .feedpublish import (GenerationExists, RecordUnreadable,
                           switch_pointer, upload_generation,
                           verify_generation_online, verify_line_online,
                           verify_pointer_online)
-from .feedstore import Feed, FeedStore
+from .feedstore import Feed, FeedStore, Pending
 from .notes import (fetch_appimage, package_diff, previous_package_list,
                     previous_package_sections, read_package_list,
                     render_notes, source_url, write_package_list,
@@ -783,10 +783,13 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     feed) or "held": every feed with findings is held, and after a
     rollback every feed has one until a held build is approved. The tree
     of a held feed stays where it is, so that release_held can publish
-    exactly it. Any RuntimeError leaves the pointer where it was.
+    exactly it. Any RuntimeError leaves the pointer where it was. An open
+    approval is resolved before anything is judged (_resolve_approval);
+    one that is still recorded after a release is obsolete and removed.
     """
-    feed = read_feed(source)
     store = FeedStore(cfg.feed_state_dir / machine)
+    _resolve_approval(cfg, machine, store)
+    feed = read_feed(source)
     result, table, served = _guard(cfg, machine, source, feed, store)
     if result.findings:
         return "held", result
@@ -800,6 +803,7 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     store.stage(source, feed, today, cfg.feed_keep_days)
     _publish_generation(cfg, machine, build_id, source, feed, today, store,
                         new_table, result.kernel_digest)
+    store.clear_pending()
     return "released", result
 
 
@@ -852,10 +856,11 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     <machine>, and the run's state must record that it held machine's
     feed; a fingerprint the state records for it must be the given one.
     A run the state records as spent is refused before the tree or the
-    line is read. When the store already records generation run, an
-    earlier attempt got as far as that record: the approval is resumed
-    (_resume_approval), nothing is uploaded and the tree is not judged
-    again.
+    line is read. Then the store's open approval is resolved
+    (_resolve_approval); when that settled the approval of run, the
+    approve is done. When the store records generation run, an earlier
+    attempt got as far as that record: with the approval of run still
+    open it is repeated (_repeat_approval), without one it is refused.
 
     Otherwise the guard decides on the tree again, as the release did,
     against the line as it is now: it is published only when it still
@@ -864,13 +869,16 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     other findings, none or ones that cannot be approved, can never be
     approved, nor can a run whose generation an earlier attempt uploaded
     without recording it: the run's state then records the machine as
-    spent first. Then the tree goes online as generation run. The tree is
-    published from a linked copy, so a failed attempt leaves it as built
-    for the next one. Raises RuntimeError with the reason when nothing is
-    published. The guard's state changes only once the pointer serves
-    run (_settle_guard): the approved vanished packages are marked gone
-    and a rollback hold ends. An attempt that stops before that leaves
-    the next run judged as if the approval had not been given.
+    spent first. Then the approval is recorded in the store (the table
+    and line record its generation publishes) and the tree goes online
+    as generation run. The tree is published from a linked copy, so a
+    failed attempt leaves it as built for the next one. Raises
+    RuntimeError with the reason when nothing is published; an attempt
+    that stops before the store records the generation removes the
+    approval's record, one after it keeps it for the next operation. The
+    guard's state changes only once the pointer serves run (_settle_guard):
+    the approved vanished packages are marked gone and a rollback hold
+    ends; then the record is removed.
 
     Once the pointer serves it, the run's state records the machine as
     released and approved; only after that record the tree is removed,
@@ -899,8 +907,15 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
                            f"zu Lauf {run} (dort {recorded}); nichts "
                            f"freigegeben")
     store = FeedStore(cfg.feed_state_dir / machine)
+    if _resolve_approval(cfg, machine, store, warn=warn) == run:
+        return
     if store.released_generation() == run:
-        _resume_approval(cfg, machine, run, tree, store)
+        approval = store.pending()
+        if approval is None or approval.run != run:
+            raise RuntimeError(f"Feed {machine}: zur Generation {run} gibt es "
+                               f"keine offene Freigabe; den naechsten Lauf "
+                               f"abwarten")
+        _repeat_approval(cfg, machine, run, tree, store, approval)
         _approved(cfg, machine, run, tree, warn)
         return
     if not tree.is_dir():
@@ -938,9 +953,21 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     source = _linked_copy(tree)
     try:
         store.stage(source, feed, today, cfg.feed_keep_days)
-        _publish_generation(cfg, machine, run, source, feed, today, store,
-                            new_table, result.kernel_digest,
-                            defer_guard=True)
+        records = _generation_records(store, run, new_table,
+                                      result.kernel_digest, "")
+        approval = Pending(run, records["highwater.json"],
+                           records["line.json"])
+        store.set_pending(approval.run, approval.table, approval.line)
+        try:
+            _publish_generation(cfg, machine, run, source, feed, today, store,
+                                new_table, result.kernel_digest,
+                                defer_guard=True)
+        except BaseException:
+            # Without the store's record of the generation nothing of the
+            # approval can be online.
+            if store.released_generation() != run:
+                store.clear_pending()
+            raise
     except GenerationExists:
         # An earlier attempt got as far as the upload; the run id cannot
         # be used again.
@@ -950,51 +977,123 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
                            f"Server; den naechsten Lauf abwarten") from None
     finally:
         shutil.rmtree(source, ignore_errors=True)
-    _settle_guard(store, new_table, "", result.kernel_digest)
+    _settle_guard(store, approval)
+    store.clear_pending()
     _approved(cfg, machine, run, tree, warn)
 
 
-def _settle_guard(store: FeedStore, table: dict[str, dict], rollback: str,
-                  kernel_baseline: str) -> None:
+def _settle_guard(store: FeedStore, approval: Pending) -> None:
     """Write the guard's state of an approval whose generation is live.
 
-    In the order _publish_generation writes it: the rollback hold ends
-    unless rollback names one, table is saved, and kernel_baseline
-    becomes the line's baseline when the store has none.
+    From the approval's record, in the order _publish_generation writes
+    it: the rollback hold ends unless its line record names one, its
+    table is saved, and its kernel baseline becomes the store's when the
+    store has none.
     """
-    if not rollback:
+    if not approval.line["rollback"]:
         store.clear_rollback()
-    store.save_highwater(table)
-    if kernel_baseline and not store.kernel_baseline():
-        store.set_kernel_baseline(kernel_baseline)
+    store.save_highwater(approval.table)
+    baseline = approval.line["kernel_baseline"]
+    if baseline and not store.kernel_baseline():
+        store.set_kernel_baseline(baseline)
 
 
-def _resume_approval(cfg: Config, machine: str, run: str, tree: Path,
-                     store: FeedStore) -> None:
-    """Bring the approval whose generation run the store records online.
+def _resolve_approval(cfg: Config, machine: str, store: FeedStore,
+                      rollback: bool = False, warn=None) -> str:
+    """Settle or drop the store's open approval before anything is judged.
+
+    Without a record nothing happens. With one for run P the line is
+    read. A line that serves P makes the approval live: for a release or
+    an approve the table the line serves must be the record's (a
+    rollback, the way out of a broken line, does not compare it); then
+    the guard's state is written from the record (_settle_guard), the
+    record is removed and P's run state and kept tree are finished as an
+    approve finishes them (_approved, its failures to warn). A line that
+    serves another generation leaves the record while the store names P,
+    since the approval can still be given again; with another generation
+    recorded it is obsolete and removed. A line that cannot be read (it
+    is missing, unusable or its read fails; an interruption apart) stops
+    a release or an approve; a rollback warns, takes the record's table
+    into the store's (the higher version wins, at an equal one the
+    record's entry) and removes the record. Returns P when its approval
+    was settled, "" otherwise.
+    """
+    approval = store.pending()
+    if approval is None:
+        return ""
+    run = approval.run
+    try:
+        line = published_line(cfg, machine)
+    except RunAborted:
+        raise
+    except RuntimeError:
+        line = None
+    if line is None:
+        if not rollback:
+            raise RuntimeError(f"Feed {machine}: die Freigabe des Laufs {run} "
+                               f"ist nicht abgeschlossen und die Linie laesst "
+                               f"sich nicht lesen")
+        if warn is not None:
+            warn(f"Warnung: Freigabe des Laufs {run} nicht abgeschlossen, "
+                 f"Linie nicht lesbar: Tabelle der Freigabe uebernommen")
+        store.save_highwater(_merged(
+            machine, approval.table, store.load_highwater(),
+            "hat lokal und in der Freigabe verschiedene Pruefsummen"))
+        store.clear_pending()
+        return ""
+    if line["generation"] != run:
+        if store.released_generation() != run:
+            store.clear_pending()
+        return ""
+    if not rollback:
+        try:
+            served = published_highwater(cfg, machine)
+        except RecordUnreadable:
+            served = None
+        if served != approval.table:
+            raise RuntimeError(f"Feed {machine}: die Tabelle der Generation "
+                               f"{run} auf dem Server weicht von der "
+                               f"freigegebenen ab")
+    _settle_guard(store, approval)
+    store.clear_pending()
+    _approved(cfg, machine, run, cfg.artifacts_dir / run / "feed" / machine,
+              warn)
+    return run
+
+
+def _repeat_approval(cfg: Config, machine: str, run: str, tree: Path,
+                     store: FeedStore, approval: Pending) -> None:
+    """Bring the open approval of run online that the store recorded.
 
     An earlier attempt uploaded, verified and recorded generation run and
-    stopped before it wrote the guard's state: in the switch, in the
-    check of the pointer or after it. A failed read of the line is raised
-    as it is. A line that serves an older generation, or none, is
-    switched to run; a switch that reports a failure counts as done only
-    when the line serves run then. A line that serves a newer generation
-    is left alone: switching it back would take it below what boxes may
-    have installed. The line must then name run and serve a table the
-    guard can use, and serve the indexes of the tree when it is still
-    there. The guard's state is taken from what the line serves
-    (_settle_guard): its table, the end of a rollback hold unless its
-    line.json names one, and its kernel baseline when the store has none.
-    The tree is not judged again, since its own generation being live
-    would leave it without findings.
+    stopped before the line served it; the line serves another
+    generation. The kept tree must still be there, and the line must not
+    serve a generation newer than run: switching back would take it below
+    what boxes may have installed. A linked copy of the tree gets the
+    record's table and line record as highwater.json and line.json, and
+    the generation is checked at its own address against it (indexes,
+    every package, both records) before the pointer is switched; a switch
+    that reports a failure counts as done only when the line serves run
+    then. Once the pointer is checked against the copy, the guard's state
+    is written from the record and the record removed. The copy goes in
+    any case; nothing is uploaded and the tree is not judged again.
     """
+    if not tree.is_dir():
+        raise _tree_gone(machine, run)
     line = published_line(cfg, machine)
     serving = line["generation"] if line else ""
     if serving > run:
         raise RuntimeError(f"Feed {machine}: die Linie bedient schon die "
                            f"neuere Generation {serving}; nichts freigegeben, "
                            f"den naechsten Lauf abwarten")
-    if serving != run:
+    copy = _linked_copy(tree)
+    try:
+        for name, data in (("highwater.json", approval.table),
+                           ("line.json", approval.line)):
+            # A link would write the record into the kept tree.
+            (copy / name).unlink(missing_ok=True)
+            _write_public_json(copy / name, data)
+        verify_generation_online(cfg, machine, run, copy)
         try:
             switch_pointer(cfg, machine, run)
         except RunAborted:
@@ -1002,20 +1101,11 @@ def _resume_approval(cfg: Config, machine: str, run: str, tree: Path,
         except RuntimeError:
             if not _line_serves(cfg, machine, run):
                 raise
-        line = published_line(cfg, machine)
-    if line is None or line["generation"] != run:
-        raise RuntimeError(f"Feed {machine}: die Linie bedient nicht die "
-                           f"Generation {run}")
-    try:
-        table = _served_table(cfg, machine)
-    except RecordUnreadable:
-        table = None
-    if table is None:
-        raise RuntimeError(f"Feed {machine}: die Tabelle der Generation {run} "
-                           f"ist auf dem Server nicht lesbar")
-    if tree.is_dir():
-        verify_pointer_online(cfg, machine, run, tree)
-    _settle_guard(store, table, line["rollback"], line["kernel_baseline"])
+        verify_pointer_online(cfg, machine, run, copy)
+    finally:
+        shutil.rmtree(copy, ignore_errors=True)
+    _settle_guard(store, approval)
+    store.clear_pending()
 
 
 def _approved(cfg: Config, machine: str, run: str, tree: Path,
@@ -1255,11 +1345,9 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
         raise RuntimeError(f"Generation {build_id} ist nicht neuer als "
                            f"{newest} (Uhr des Hosts pruefen)")
     require_new_generation(cfg, machine, build_id, feed.keys())
-    _write_public_json(source / "highwater.json", table)
-    _write_public_json(source / "line.json", {
-        "generation": build_id,
-        "kernel_baseline": store.kernel_baseline() or kernel_digest,
-        "rollback": rollback})
+    for name, data in _generation_records(store, build_id, table,
+                                          kernel_digest, rollback).items():
+        _write_public_json(source / name, data)
     upload_generation(cfg, machine, build_id, source, recorded or served)
     verify_generation_online(cfg, machine, build_id, source)
     store.record(build_id, source, feed, today)
@@ -1280,6 +1368,22 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
         if not _line_serves(cfg, machine, build_id):
             raise
     verify_pointer_online(cfg, machine, build_id, source)
+
+
+def _generation_records(store: FeedStore, build_id: str,
+                        table: dict[str, dict], kernel_digest: str,
+                        rollback: str) -> dict[str, dict]:
+    """highwater.json and line.json of generation build_id, by file name.
+
+    line.json names build_id, the line's kernel baseline (the store's, or
+    kernel_digest while it has none) and the generation a rollback holds
+    the line at ("" for a release).
+    """
+    return {"highwater.json": table,
+            "line.json": {"generation": build_id,
+                          "kernel_baseline": (store.kernel_baseline()
+                                              or kernel_digest),
+                          "rollback": rollback}}
 
 
 def _line_serves(cfg: Config, machine: str, build_id: str) -> bool:
@@ -1312,11 +1416,14 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     finds it. A rollback is the repair of a broken line: wherever it reads
     a record of the line that is missing, unusable or cannot be read (an
     interrupted read apart), it goes on with what the store holds, and
-    each such record is passed to warn once as one line of text.
+    each such record is passed to warn once as one line of text. An open
+    approval is resolved first (_resolve_approval, as a rollback); one
+    still recorded after the rollback is obsolete and removed.
     """
     store = FeedStore(cfg.feed_state_dir / machine)
     if store.generation_indexes(generation) is None:
         raise RuntimeError(f"Generation {generation} ist unbekannt")
+    _resolve_approval(cfg, machine, store, rollback=True, warn=warn)
     reported: set[str] = set()
 
     def lacks(missing: list[str]) -> None:
@@ -1343,6 +1450,7 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     _publish_generation(cfg, machine, build_id, source, feed,
                         today, store, table, kernel_digest="",
                         rollback=generation, lacks=lacks)
+    store.clear_pending()
     shutil.rmtree(root, ignore_errors=True)
     return build_id
 

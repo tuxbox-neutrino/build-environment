@@ -596,11 +596,11 @@ def test_the_fingerprint_base_is_the_served_generation_of_a_lost_store(
     assert result.fingerprint != fingerprint(result.findings, "")
 
 
-def test_an_approval_killed_between_record_and_table_is_held_again(
+def test_an_approval_killed_before_its_table_is_settled_by_the_next_run(
         tmp_path, line, monkeypatch):
-    # The record is there and the line serves it, the table with the gone
-    # mark is not saved: the next run must ask the operator again, not
-    # release on its own.
+    # The line serves the approved generation, the table with the gone
+    # mark is not saved: the approval stays recorded, and the next run
+    # saves its table before it is judged.
     _release(tmp_path, ID1, _spec())
     (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
     record, save = FeedStore.record, FeedStore.save_highwater
@@ -626,9 +626,11 @@ def test_an_approval_killed_between_record_and_table_is_held_again(
     assert store.released_generation() == ID2
     assert line.pointer == {"hd51": ID2}
     assert "gone" not in store.load_highwater()["b"]
+    assert store.pending().run == ID2
     (status, result), _ = _release(tmp_path, ID3, _spec(b=None))
-    assert status == "held"
-    assert [(f.kind, f.package) for f in result.findings] == [("vanished", "b")]
+    assert (status, result.findings) == ("unchanged", ())
+    assert store.load_highwater()["b"]["gone"] is True
+    assert store.pending() is None
     assert line.pointer == {"hd51": ID2}
 
 
@@ -763,7 +765,7 @@ def test_an_approved_release_with_a_failed_switch_is_asked_for_again(
     assert line.pointer == {"hd51": ID1}
 
 
-def test_a_resumed_approval_takes_the_kernel_baseline_the_line_serves(
+def test_a_repeated_approval_takes_the_kernel_baseline_it_recorded(
         tmp_path, line):
     _release(tmp_path, ID1, _spec())
     (_, held), _ = _release(tmp_path, ID2, _spec(b=None))

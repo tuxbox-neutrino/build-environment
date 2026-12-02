@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 from datetime import date, timedelta
 from pathlib import Path
@@ -126,6 +127,89 @@ def test_writes_reach_the_disk_before_and_after_the_rename(tmp_path,
     assert Path(synced[0]).parent == root
     assert Path(synced[0]).name.startswith(".rollback.")
     assert synced[1] == str(root)
+
+
+# --- the open approval ---------------------------------------------------------
+
+RUN = "20261102T060000Z"
+TABLE = {"b": {"version": "1.0-r0", "sha256": "ab" * 32, "gone": True,
+               "filename": _ipk("b", "1.0-r0"), "architecture": ARCH}}
+LINE = {"generation": RUN, "kernel_baseline": "cd" * 32, "rollback": ""}
+
+
+def test_an_open_approval_survives_a_new_store_until_it_is_cleared(tmp_path):
+    root = tmp_path / "state" / "hd51"
+    store = FeedStore(root)
+    assert store.pending() is None
+    store.set_pending(RUN, TABLE, LINE)
+
+    again = FeedStore(root).pending()
+    assert (again.run, again.table, again.line) == (RUN, TABLE, LINE)
+    assert sorted(p.name for p in root.iterdir()) == ["pending.json"]
+    store.clear_pending()
+    assert FeedStore(root).pending() is None
+    store.clear_pending()  # clearing twice is fine
+    assert not (root / "pending.json").exists()
+
+
+def test_an_open_approval_is_written_and_removed_durably(tmp_path,
+                                                         monkeypatch):
+    synced = []
+    real = os.fsync
+
+    def recording(fd):
+        synced.append(os.readlink(f"/proc/self/fd/{fd}"))
+        real(fd)
+    monkeypatch.setattr(feedstore.os, "fsync", recording)
+    root = tmp_path / "hd51"
+    store = FeedStore(root)
+    store.set_pending(RUN, TABLE, LINE)
+    assert len(synced) == 2
+    assert Path(synced[0]).name.startswith(".pending.json.")
+    assert synced[1] == str(root)
+    synced.clear()
+    store.clear_pending()
+    assert synced == [str(root)]
+
+
+NOT_A_RECORD = {
+    "not json": "{not json",
+    "not an object": "[]",
+    "not utf-8": b"\xff\xfe",
+    "empty": "{}",
+    "no line": json.dumps({"run": RUN, "table": TABLE}),
+    "another key": json.dumps({"run": RUN, "table": TABLE, "line": LINE,
+                               "more": 1}),
+    "run not a generation": json.dumps({"run": "../x", "table": TABLE,
+                                        "line": LINE}),
+    "table not a table": json.dumps({"run": RUN, "table": [], "line": LINE}),
+    "entry not an entry": json.dumps({"run": RUN, "table": {"b": "1.0"},
+                                      "line": LINE}),
+    "line of another run": json.dumps({"run": RUN, "table": TABLE, "line": {
+        **LINE, "generation": "20261103T060000Z"}}),
+    "kernel baseline not a digest": json.dumps({
+        "run": RUN, "table": TABLE, "line": {**LINE,
+                                             "kernel_baseline": "x"}}),
+    "rollback not a generation": json.dumps({
+        "run": RUN, "table": TABLE, "line": {**LINE, "rollback": "../x"}}),
+    "line without rollback": json.dumps({"run": RUN, "table": TABLE, "line": {
+        "generation": RUN, "kernel_baseline": ""}})}
+
+
+@pytest.mark.parametrize("content", list(NOT_A_RECORD.values()),
+                         ids=list(NOT_A_RECORD))
+def test_an_open_approval_that_is_not_one_is_a_damaged_store(tmp_path,
+                                                             content):
+    root = tmp_path / "hd51"
+    root.mkdir()
+    path = root / "pending.json"
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content)
+    with pytest.raises(RuntimeError, match=(
+            f"^{re.escape(f'Feed-Zustand {path} ist unlesbar')}$")):
+        FeedStore(root).pending()
 
 
 def test_stage_keeps_the_replaced_ipk_of_the_previous_generation(tmp_path):

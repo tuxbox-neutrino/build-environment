@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -740,6 +741,7 @@ def test_a_second_approve_finishes_one_whose_switch_failed(
     env = _env(tmp_path)
     run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
                                     monkeypatch, rolled_back)
+    record = _store(env).pending()
     uploads = list(line.uploads)
     capsys.readouterr()
 
@@ -750,6 +752,8 @@ def test_a_second_approve_finishes_one_whose_switch_failed(
     assert line.uploads == uploads
     assert line.pointer == {"hd51": run}
     store = _store(env)
+    assert store.pending() is None
+    assert store.load_highwater() == record.table
     assert store.load_highwater()["b"]["gone"] is True
     assert store.rollback() == ""
     entry = _entry(env, run)
@@ -786,55 +790,70 @@ def test_a_second_approve_switches_by_the_rule_of_the_first(
         assert _entry(env, run)["feed"] == "held"
 
 
-@pytest.mark.parametrize("error", [
-    RecordUnreadable("Feed hd51/line.json: keine gueltige Linienangabe"),
-    RuntimeError("Feed hd51/line.json: Antwort unvollstaendig")])
-def test_a_second_approve_waits_for_a_line_it_can_read(
-        tmp_path, cli, line, capsys, monkeypatch, error):
+@pytest.mark.parametrize("damage, says", [
+    ("package", "Feed hd51/all/a_1.0-r0_all.ipk: fehlt auf dem Server (404)"),
+    ("table", "Feed hd51/highwater.json: Inhalt weicht ab"),
+    ("line", "Feed hd51/line.json: Inhalt weicht ab")])
+def test_a_second_approve_checks_its_generation_before_it_switches(
+        tmp_path, cli, line, capsys, monkeypatch, damage, says):
+    # What the generation's own address serves must be what the approval
+    # recorded; otherwise the pointer stays where it is.
     env = _env(tmp_path)
     run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
                                     monkeypatch)
-    before = _guard_state(env)
-    capsys.readouterr()
-
-    def unread(cfg, machine):
-        raise error
-    with monkeypatch.context() as patched:
-        patched.setattr("tuxbox_release.runner.published_line", unread)
-        assert _approve(cli, env, run, held.fingerprint) == 1
-    assert capsys.readouterr().err == f"{error}\n"
-    assert "spent" not in _entry(env, run)
-    assert _guard_state(env) == before
-    assert line.pointer == {"hd51": ID1}
-
-    assert _approve(cli, env, run, held.fingerprint) == 0
-    assert line.pointer == {"hd51": run}
-    assert _entry(env, run)["approved"] is True
-
-
-@pytest.mark.parametrize("table", [None, "{not json", '{"b": {}}'])
-def test_a_second_approve_needs_the_table_its_generation_serves(
-        tmp_path, cli, line, capsys, monkeypatch, table):
-    env = _env(tmp_path)
-    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
-                                    monkeypatch)
-    before = _guard_state(env)
-    served = line.root / "hd51" / run / "highwater.json"
-    if table is None:
-        served.unlink()
+    before, record = _guard_state(env), _store(env).pending()
+    generation = line.root / "hd51" / run
+    if damage == "package":
+        (generation / "all" / "a_1.0-r0_all.ipk").unlink()
     else:
-        served.write_text(table)
+        name = "highwater.json" if damage == "table" else "line.json"
+        data = json.loads((generation / name).read_text())
+        if damage == "table":
+            del data["b"]["gone"]
+        else:
+            data["rollback"] = ID1
+        (generation / name).write_text(json.dumps(data, indent=2,
+                                                  sort_keys=True) + "\n")
+    switched = []
+    monkeypatch.setattr("tuxbox_release.runner.switch_pointer",
+                        lambda *args: switched.append(args))
     capsys.readouterr()
 
     assert _approve(cli, env, run, held.fingerprint) == 1
 
-    assert capsys.readouterr().err == (
-        f"Feed hd51: die Tabelle der Generation {run} ist auf dem Server "
-        f"nicht lesbar\n")
+    assert capsys.readouterr().err == f"{says}\n"
+    assert switched == [] and line.pointer == {"hd51": ID1}
     assert _guard_state(env) == before
+    assert _store(env).pending() == record
     assert _tree_of(env, run).is_dir()
     entry = _entry(env, run)
     assert entry["feed"] == "held" and "spent" not in entry
+
+
+def test_a_second_approve_needs_the_tree_it_approved(tmp_path, cli, line,
+                                                     capsys, monkeypatch):
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    shutil.rmtree(_tree_of(env, run))
+    _refused(cli, env, line, capsys, run, held.fingerprint,
+             f"Feed hd51: der angehaltene Stand des Laufs {run} liegt nicht "
+             f"mehr vor; den naechsten Lauf abwarten")
+    assert _store(env).pending().run == run
+
+
+def test_a_second_approve_leaves_no_copy_behind(tmp_path, cli, line, capsys,
+                                                monkeypatch):
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    feed_dir = _tree_of(env, run).parent
+    line.fail_switch.add("hd51")
+    assert _approve(cli, env, run, held.fingerprint) == 1
+    assert [p.name for p in feed_dir.iterdir()] == ["hd51"]
+    line.fail_switch.clear()
+    assert _approve(cli, env, run, held.fingerprint) == 0
+    assert not feed_dir.exists()
 
 
 def test_a_second_approve_leaves_a_line_that_serves_a_newer_generation(
@@ -860,6 +879,7 @@ def test_a_second_approve_leaves_a_line_that_serves_a_newer_generation(
         f"nichts freigegeben, den naechsten Lauf abwarten\n")
     assert line.pointer == {"hd51": ID3} and line.uploads == uploads
     assert _tree_of(env, run).is_dir()
+    assert _store(env).pending().run == run
 
 
 def test_an_approve_of_a_run_older_than_the_recorded_generation_is_refused(
@@ -926,13 +946,10 @@ def test_an_approve_that_is_live_already_is_finished_without_an_upload(
     env = _env(tmp_path)
     held = _held(tmp_path, env, b=False)
     _switched_then_failed(cli, env, line, monkeypatch, held.fingerprint)
+    record = _store(env).pending()
+    assert record.run == ID2
     uploads = list(line.uploads)
-    checked, switched = [], []
-
-    def check(cfg, machine, build_id, source):
-        checked.append((build_id, source))
-        line.verify_pointer_online(cfg, machine, build_id, source)
-    monkeypatch.setattr("tuxbox_release.runner.verify_pointer_online", check)
+    switched = []
     monkeypatch.setattr("tuxbox_release.runner.switch_pointer",
                         lambda *args: switched.append(args))
     capsys.readouterr()
@@ -943,8 +960,10 @@ def test_an_approve_that_is_live_already_is_finished_without_an_upload(
     assert captured.out == APPROVED.format(run=ID2)
     assert not captured.err
     assert line.uploads == uploads and switched == []
-    assert checked == [(ID2, _tree_of(env, ID2))]
-    assert _store(env).load_highwater()["b"]["gone"] is True
+    store = _store(env)
+    assert store.pending() is None
+    assert store.load_highwater() == record.table
+    assert store.load_highwater()["b"]["gone"] is True
     entry = _entry(env, ID2)
     assert (entry["feed"], entry["generation"], entry["approved"]) == (
         "released", ID2, True)
@@ -1114,6 +1133,410 @@ def test_a_file_named_approved_does_not_release_a_held_feed(tmp_path, line):
     status, again = _run(tmp_path, env, ID3, b=False)
     assert status == "held" and again.fingerprint == held.fingerprint
     assert line.pointer == {"hd51": ID1}
+
+
+# --- the open approval ---------------------------------------------------------
+
+UNSETTLED = ("Feed hd51: die Freigabe des Laufs {run} ist nicht abgeschlossen "
+             "und die Linie laesst sich nicht lesen")
+TAKEN_OVER = ("Warnung: Freigabe des Laufs {run} nicht abgeschlossen, Linie "
+              "nicht lesbar: Tabelle der Freigabe uebernommen\n")
+DIFFERS = ("Feed hd51: die Tabelle der Generation {run} auf dem Server weicht "
+           "von der freigegebenen ab")
+
+
+def _generation_records(line: FakeLine, run: str) -> tuple[dict, dict]:
+    """highwater.json and line.json at the address of generation run."""
+    generation = line.root / "hd51" / run
+    return (json.loads((generation / "highwater.json").read_text()),
+            json.loads((generation / "line.json").read_text()))
+
+
+def _feed(a: str, *names: str) -> list[dict]:
+    """Package a at version a and the named packages at 1.0-r0."""
+    return [{"name": "a", "version": a}] + [
+        {"name": name, "version": "1.0-r0"} for name in names]
+
+
+def _pointer_check_fails(cli, env: Path, run: str, fp: str,
+                         monkeypatch) -> None:
+    """An approve of run whose switch succeeds and whose pointer check
+    after it fails."""
+    def broken(cfg, machine, build_id, source):
+        raise RuntimeError(f"Feed {machine}: der Zeiger bedient nicht "
+                           f"{build_id}")
+    with monkeypatch.context() as patched:
+        patched.setattr("tuxbox_release.runner.verify_pointer_online", broken)
+        assert _approve(cli, env, run, fp) == 1
+
+
+@pytest.mark.parametrize("rolled_back", [False, True])
+def test_an_approve_keeps_its_record_until_the_guard_state_is_written(
+        tmp_path, cli, line, capsys, monkeypatch, rolled_back):
+    env = _env(tmp_path)
+    run, held = _held_without_b(tmp_path, cli, env, rolled_back)
+    before = _guard_state(env)
+    seen = {}
+
+    def upload(cfg, machine, build_id, source, previous):
+        seen["record"] = _store(env).pending()
+        seen["uploaded"] = (
+            json.loads((source / "highwater.json").read_text()),
+            json.loads((source / "line.json").read_text()))
+        line.upload_generation(cfg, machine, build_id, source, previous)
+
+    def check(cfg, machine, build_id, source):
+        line.verify_pointer_online(cfg, machine, build_id, source)
+        seen["checked"] = _guard_state(env)
+    monkeypatch.setattr("tuxbox_release.runner.upload_generation", upload)
+    monkeypatch.setattr("tuxbox_release.runner.verify_pointer_online", check)
+    capsys.readouterr()
+
+    assert _approve(cli, env, run, held.fingerprint) == 0
+
+    assert capsys.readouterr().out == APPROVED.format(run=run)
+    record = seen["record"]
+    assert (record.run, (record.table, record.line)) == (run,
+                                                        seen["uploaded"])
+    # Table and hold were as before while the pointer was checked.
+    assert seen["checked"] == before
+    store = _store(env)
+    assert store.pending() is None
+    assert not (store.root / "pending.json").exists()
+    assert store.load_highwater() == record.table
+    assert store.load_highwater()["b"]["gone"] is True
+    assert store.rollback() == ""
+
+
+@pytest.mark.parametrize("failure", ["upload", "exists"])
+def test_an_approve_that_records_nothing_leaves_no_record(
+        tmp_path, cli, line, capsys, monkeypatch, failure):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    before = _guard_state(env)
+    seen = []
+    probe = line.require_new_generation
+
+    def require(cfg, machine, build_id, architectures):
+        seen.append(_store(env).pending().run)
+        probe(cfg, machine, build_id, architectures)
+    monkeypatch.setattr("tuxbox_release.runner.require_new_generation",
+                        require)
+    if failure == "upload":
+        line.fail_upload.add("hd51")
+    else:
+        left = line.root / "hd51" / ID2 / "all"
+        left.mkdir(parents=True)
+        (left / "Packages.gz").write_bytes(b"index")
+    capsys.readouterr()
+
+    assert _approve(cli, env, ID2, held.fingerprint) == 1
+
+    assert seen == [ID2]  # recorded before the publication started
+    store = _store(env)
+    assert store.pending() is None
+    assert not (store.root / "pending.json").exists()
+    assert _guard_state(env) == before
+    assert store.released_generation() == ID1
+    assert line.pointer == {"hd51": ID1}
+
+
+@pytest.mark.parametrize("rolled_back", [False, True])
+def test_an_approve_whose_switch_fails_keeps_its_record(
+        tmp_path, cli, line, capsys, monkeypatch, rolled_back):
+    env = _env(tmp_path)
+    run, _ = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                 monkeypatch, rolled_back)
+    record = _store(env).pending()
+    assert (record.run, (record.table, record.line)) == (
+        run, _generation_records(line, run))
+    assert "gone" not in _store(env).load_highwater()["b"]
+    assert record.table["b"]["gone"] is True
+    capsys.readouterr()
+
+    assert cli.main(["status", "--env", str(env)]) == 0
+
+    hold = f", zurueckgedreht auf {ID1}" if rolled_back else ""
+    assert capsys.readouterr().out.endswith(
+        f"Feed-Linie 4.0\n  hd51       Generation {run}{hold}, Freigabe des "
+        f"Laufs {run} nicht abgeschlossen\n")
+
+
+def test_status_names_an_open_approval_only_while_it_is_recorded(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    capsys.readouterr()
+    assert cli.main(["status", "--env", str(env)]) == 0
+    assert capsys.readouterr().out.endswith(
+        f"  hd51       Generation {run}, Freigabe des Laufs {run} nicht "
+        f"abgeschlossen\n")
+
+    assert _approve(cli, env, run, held.fingerprint) == 0
+    capsys.readouterr()
+    assert cli.main(["status", "--env", str(env)]) == 0
+    assert capsys.readouterr().out.endswith(
+        f"Feed-Linie 4.0\n  hd51       Generation {run}\n")
+
+
+@pytest.mark.parametrize("rolled_back", [False, True])
+def test_a_run_settles_a_live_approval_before_it_is_judged(
+        tmp_path, cli, line, capsys, monkeypatch, rolled_back):
+    env = _env(tmp_path)
+    # An approval marks b gone.
+    assert _release_packages(env, ID1, _feed("1.0-r0", "b", "c"))[0] == (
+        "released")
+    status, first = _release_packages(env, ID2, _feed("1.0-r0", "c"))
+    assert status == "held"
+    assert _approve(cli, env, ID2, first.fingerprint) == 0
+    if rolled_back:
+        assert _rollback(cli, env, generation=ID2) == 0
+    # The next approved generation brings b back and drops c; its pointer
+    # check fails after the switch.
+    status, held = _release_packages(env, ID3, _feed("1.1-r0", "b"))
+    assert status == "held"
+    assert sorted((f.kind, f.package) for f in held.findings) == (
+        [("rolled-back", "")] if rolled_back else []) + [("vanished", "c")]
+    before = _guard_state(env)
+    assert before[0]["b"]["gone"] is True and "gone" not in before[0]["c"]
+    _pointer_check_fails(cli, env, ID3, held.fingerprint, monkeypatch)
+    assert line.pointer == {"hd51": ID3}
+    record = _store(env).pending()
+    assert record.run == ID3 and _guard_state(env) == before
+
+    # A run that drops b again is judged against the settled approval.
+    status, later = _release_packages(env, ID4, _feed("1.2-r0"))
+
+    assert status == "held"
+    assert [(f.kind, f.package) for f in later.findings] == [("vanished", "b")]
+    store = _store(env)
+    assert store.pending() is None
+    assert store.load_highwater() == record.table
+    assert store.rollback() == ""
+    entry = _entry(env, ID3)
+    assert (entry["feed"], entry["generation"], entry["approved"]) == (
+        "released", ID3, True)
+    assert not _tree_of(env, ID3).exists()
+    assert line.pointer == {"hd51": ID3}
+
+
+def test_a_live_approval_with_another_served_table_is_settled_by_a_rollback(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, a="1.1-r0", b=False)
+    _switched_then_failed(cli, env, line, monkeypatch, held.fingerprint)
+    record = _store(env).pending()
+    assert record.table["a"]["version"] == "1.1-r0"
+    (line.root / "hd51" / ID2 / "highwater.json").write_text("{}\n")
+    before, uploads = _guard_state(env), list(line.uploads)
+
+    with pytest.raises(RuntimeError, match=f"^{DIFFERS.format(run=ID2)}$"):
+        _release(tmp_path, env, ID3, "1.2-r0")
+    capsys.readouterr()
+    assert _approve(cli, env, ID2, held.fingerprint) == 1
+    assert capsys.readouterr().err == f"{DIFFERS.format(run=ID2)}\n"
+    assert _guard_state(env) == before
+    assert _store(env).pending() == record
+    assert line.uploads == uploads and line.pointer == {"hd51": ID2}
+
+    # The rollback settles the approval without comparing the table.
+    assert _rollback(cli, env) == 0
+
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+    store = _store(env)
+    assert store.pending() is None
+    assert store.load_highwater()["a"]["version"] == "1.1-r0"
+    assert _entry(env, ID2)["approved"] is True
+    status, later = _release(tmp_path, env, ID4, "1.0-r0")
+    assert status == "held"
+    assert ("backwards", "a") in [(f.kind, f.package) for f in later.findings]
+
+
+def test_a_live_approval_whose_table_cannot_be_fetched_waits(
+        tmp_path, cli, line, capsys, monkeypatch):
+    # A read of the served table that fails is no answer about the table:
+    # the error is raised as it is and nothing changes.
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    _switched_then_failed(cli, env, line, monkeypatch, held.fingerprint)
+    record, before = _store(env).pending(), _guard_state(env)
+    error = "Feed hd51/highwater.json: Antwort unvollstaendig"
+
+    def failing(cfg, machine):
+        raise RuntimeError(error)
+    with monkeypatch.context() as patched:
+        patched.setattr("tuxbox_release.runner.published_highwater", failing)
+        with pytest.raises(RuntimeError, match=f"^{error}$"):
+            _release(tmp_path, env, ID3, "1.1-r0")
+        capsys.readouterr()
+        assert _approve(cli, env, ID2, held.fingerprint) == 1
+        assert capsys.readouterr().err == f"{error}\n"
+    assert _guard_state(env) == before
+    assert _store(env).pending() == record
+    assert _entry(env, ID2)["feed"] == "held"
+
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+    assert _store(env).pending() is None
+
+
+@pytest.mark.parametrize("unreadable", ["missing", "garbage", "failing"])
+def test_an_open_approval_on_a_line_that_cannot_be_read(
+        tmp_path, cli, line, capsys, monkeypatch, unreadable):
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    record = _store(env).pending()
+    before, uploads = _guard_state(env), list(line.uploads)
+    served = line.root / "hd51" / ID1 / "line.json"
+    if unreadable == "missing":
+        served.unlink()
+    elif unreadable == "garbage":
+        served.write_text("{not json")
+    else:
+        def failing(cfg, machine):
+            raise RuntimeError("Feed hd51/line.json: Antwort unvollstaendig")
+        monkeypatch.setattr("tuxbox_release.runner.published_line", failing)
+    says = UNSETTLED.format(run=run)
+
+    with pytest.raises(RuntimeError, match=f"^{says}$"):
+        _release(tmp_path, env, ID3, "1.1-r0")
+    capsys.readouterr()
+    assert _approve(cli, env, run, held.fingerprint) == 1
+    assert capsys.readouterr().err == f"{says}\n"
+    assert _guard_state(env) == before
+    assert _store(env).pending() == record
+    assert line.uploads == uploads and line.pointer == {"hd51": ID1}
+    assert "spent" not in _entry(env, run)
+    # An entry the store knows besides the record's stays: a table only
+    # grows.
+    extra = {"version": "1.0-r0", "sha256": "0" * 64,
+             "filename": "z_1.0-r0_all.ipk", "architecture": "all"}
+    _store(env).save_highwater({**before[0], "z": extra})
+    during = []
+
+    def upload(cfg, machine, build_id, source, previous):
+        during.append(_store(env).pending())
+        line.upload_generation(cfg, machine, build_id, source, previous)
+    monkeypatch.setattr("tuxbox_release.runner.upload_generation", upload)
+
+    assert _rollback(cli, env) == 0
+
+    assert capsys.readouterr().err.startswith(TAKEN_OVER.format(run=run))
+    assert during == [None]  # removed before the rollback went on
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+    store = _store(env)
+    assert store.pending() is None
+    table = store.load_highwater()
+    assert table == {**record.table, "z": extra}
+    assert table["b"]["gone"] is True
+    assert store.rollback() == ID1
+
+
+def test_an_obsolete_open_approval_is_removed_by_the_next_operation(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    # A later run records its generation and fails in its switch as well.
+    line.fail_switch.add("hd51")
+    with pytest.raises(RuntimeError, match="Umschalten fehlgeschlagen"):
+        _release(tmp_path, env, ID3, "1.1-r0")
+    line.fail_switch.clear()
+    assert _store(env).released_generation() == ID3
+    assert _store(env).pending().run == run
+
+    _refused(cli, env, line, capsys, run, held.fingerprint,
+             f"Feed hd51: die Befunde des Laufs {run} sind nicht freigebbar")
+
+    assert _store(env).pending() is None
+    assert line.pointer == {"hd51": ID1}
+
+
+def test_an_approve_whose_generation_is_recorded_without_a_record_is_refused(
+        tmp_path, cli, line, capsys, monkeypatch):
+    # A store that names the run's generation but holds no open approval
+    # for it: what the line would serve cannot be checked against a record.
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    (_store(env).root / "pending.json").unlink()
+    _refused(cli, env, line, capsys, run, held.fingerprint,
+             f"Feed hd51: zur Generation {run} gibt es keine offene "
+             f"Freigabe; den naechsten Lauf abwarten")
+    assert _tree_of(env, run).is_dir()
+    assert "spent" not in _entry(env, run)
+
+
+def test_an_approve_of_a_newer_run_replaces_an_open_approval(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    run, _ = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                 monkeypatch)
+    # The approval of run is not live: the next run is held again.
+    status, later = _release(tmp_path, env, ID3, "1.1-r0", b=False)
+    assert status == "held"
+    assert _store(env).pending().run == run
+    seen = []
+
+    def upload(cfg, machine, build_id, source, previous):
+        seen.append(_store(env).pending().run)
+        line.upload_generation(cfg, machine, build_id, source, previous)
+    monkeypatch.setattr("tuxbox_release.runner.upload_generation", upload)
+
+    assert _approve(cli, env, ID3, later.fingerprint) == 0
+
+    assert seen == [ID3]
+    assert line.pointer == {"hd51": ID3}
+    store = _store(env)
+    assert store.pending() is None
+    assert store.load_highwater()["b"]["gone"] is True
+    assert _entry(env, run)["feed"] == "held"
+
+
+@pytest.mark.parametrize("operation", ["release", "rollback"])
+def test_a_release_or_a_rollback_removes_an_approval_that_is_not_live(
+        tmp_path, cli, line, capsys, monkeypatch, operation):
+    env = _env(tmp_path)
+    run, _ = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                 monkeypatch)
+    if operation == "release":
+        assert _release(tmp_path, env, ID3, "1.1-r0")[0] == "released"
+        assert line.pointer == {"hd51": ID3}
+    else:
+        assert _rollback(cli, env) == 0
+        assert line.pointer == {"hd51": ROLLBACK_ID}
+    store = _store(env)
+    assert store.pending() is None
+    assert "gone" not in store.load_highwater()["b"]
+    assert _entry(env, run)["feed"] == "held"
+
+
+@pytest.mark.parametrize("operation", ["run", "approve", "rollback"])
+def test_an_open_approval_that_cannot_be_read_stops_every_operation(
+        tmp_path, cli, line, capsys, operation):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    path = _store(env).root / "pending.json"
+    path.write_text(json.dumps({"run": ID2}))
+    uploads, pointer = list(line.uploads), dict(line.pointer)
+    before = _guard_state(env)
+    says = f"Feed-Zustand {path} ist unlesbar"
+    capsys.readouterr()
+
+    if operation == "run":
+        with pytest.raises(RuntimeError, match=f"^{re.escape(says)}$"):
+            _release(tmp_path, env, ID3, "1.1-r0")
+    else:
+        assert (_approve(cli, env, ID2, held.fingerprint)
+                if operation == "approve" else _rollback(cli, env)) == 1
+        assert capsys.readouterr().err == f"{says}\n"
+
+    assert line.uploads == uploads and line.pointer == pointer
+    assert _guard_state(env) == before
+    assert path.read_text() == json.dumps({"run": ID2})
+    assert cli.main(["status", "--env", str(env)]) == 0
+    assert f"  hd51       {says}\n" in capsys.readouterr().out
 
 
 # --- renumber ------------------------------------------------------------------
@@ -2071,10 +2494,11 @@ def test_an_approved_release_ends_the_hold_on_the_line(tmp_path, cli, line):
     assert served["rollback"] == ""
 
 
-def test_an_approval_killed_after_its_record_keeps_the_hold(
+def test_an_approval_killed_while_it_ends_the_hold_is_settled_next(
         tmp_path, cli, line, monkeypatch, capsys):
-    # The hold is cleared only after the record: an approval that stops
-    # before that leaves the line held, never released twice unasked.
+    # The hold ends only once the approved generation is live; an approval
+    # killed then leaves its record, and the next run ends the hold from it
+    # before it is judged.
     env = _env(tmp_path)
     _two_generations(tmp_path, env)
     assert _rollback(cli, env) == 0
@@ -2090,9 +2514,11 @@ def test_an_approval_killed_after_its_record_keeps_the_hold(
     line.install(monkeypatch)
     store = _store(env)
     assert store.released_generation() == ID3 and store.rollback() == ID1
+    assert line.pointer == {"hd51": ID3} and store.pending().run == ID3
     status, again = _release(tmp_path, env, ID4, "1.2-r0")
-    assert status == "held"
-    assert [f.kind for f in again.findings] == ["rolled-back"]
+    assert (status, again.findings) == ("unchanged", ())
+    assert store.rollback() == "" and store.pending() is None
+    assert _entry(env, ID3)["approved"] is True
 
 
 def test_the_held_issue_of_a_rollback_has_no_empty_package(tmp_path):

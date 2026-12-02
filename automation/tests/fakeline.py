@@ -62,8 +62,28 @@ class FakeLine:
                         dirs_exist_ok=True)
 
     def verify_generation_online(self, cfg, machine, build_id, source):
+        # As the production check: every index byte for byte, every ipk by
+        # its size, and both records where source has them.
         served = self.root / machine / build_id
+        for arch_dir in sorted(p for p in source.iterdir() if p.is_dir()):
+            arch = arch_dir.name
+            for path in [arch_dir / "Packages.gz",
+                         *sorted(arch_dir.glob("*.ipk"))]:
+                there = served / arch / path.name
+                if not there.is_file():
+                    raise RuntimeError(f"Feed {machine}/{arch}/{path.name}: "
+                                       f"fehlt auf dem Server (404)")
+                if (there.read_bytes() != path.read_bytes()
+                        if path.name == "Packages.gz"
+                        else there.stat().st_size != path.stat().st_size):
+                    raise RuntimeError(f"Feed {machine}/{arch}/{path.name}: "
+                                       f"Inhalt weicht ab")
         for name in ("highwater.json", "line.json"):
+            if not (source / name).is_file():
+                continue
+            if not (served / name).is_file():
+                raise RuntimeError(f"Feed {machine}/{name}: fehlt auf dem "
+                                   f"Server (404)")
             if (served / name).read_bytes() != (source / name).read_bytes():
                 raise RuntimeError(f"Feed {machine}/{name}: Inhalt weicht ab")
 

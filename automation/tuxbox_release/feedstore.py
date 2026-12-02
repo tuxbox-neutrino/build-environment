@@ -4,9 +4,10 @@ The build host keeps, per machine: the high-water table, the kernel
 baseline, the generation a rollback returned to (which holds the next
 release until it is approved), the tree of the last recorded
 generation (``released/``), the day each superseded ipk stopped being named
-by an index (``released.json``) and copies of the indexes of earlier
-generations (``generations/``) for a rollback. No network and no subprocess
-work.
+by an index (``released.json``), copies of the indexes of earlier
+generations (``generations/``) for a rollback and the approval whose
+generation may be online before the guard's state shows it
+(``pending.json``). No network and no subprocess work.
 
 ``released.d/current`` points at one complete state directory; it is
 what every read goes through. A record builds the next state directory
@@ -30,6 +31,7 @@ import os
 import re
 import shutil
 import tempfile
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -157,6 +159,34 @@ def _damaged(path: Path) -> RuntimeError:
     return RuntimeError(f"Feed-Zustand {path} ist beschaedigt")
 
 
+@dataclass
+class Pending:
+    """An open approval: the run whose generation it publishes and the
+    exact table and line record (generation, kernel_baseline, rollback)
+    it publishes as highwater.json and line.json. It stays recorded until
+    the guard's state shows the approval or the approval is obsolete."""
+    run: str
+    table: dict[str, dict]
+    line: dict[str, str]
+
+
+def _is_pending(data: dict) -> bool:
+    """True when data holds exactly the fields of a Pending record."""
+    run, table, line = data.get("run"), data.get("table"), data.get("line")
+    return (set(data) == {"run", "table", "line"} and
+            isinstance(run, str) and bool(_GENERATION.fullmatch(run)) and
+            isinstance(table, dict) and
+            all(isinstance(entry, dict) for entry in table.values()) and
+            isinstance(line, dict) and
+            set(line) == {"generation", "kernel_baseline", "rollback"} and
+            all(isinstance(value, str) for value in line.values()) and
+            line["generation"] == run and
+            (line["kernel_baseline"] == "" or
+             bool(_SHA256.fullmatch(line["kernel_baseline"]))) and
+            (line["rollback"] == "" or
+             bool(_GENERATION.fullmatch(line["rollback"]))))
+
+
 def _swap_symlink(link: Path, target: str) -> None:
     """Point link at target in one rename."""
     tmp = link.with_name(f".{link.name}.{os.getpid()}")
@@ -211,6 +241,40 @@ class FeedStore:
 
     def clear_rollback(self) -> None:
         (self.root / "rollback").unlink(missing_ok=True)
+
+    # -- the open approval ----------------------------------------------
+
+    def pending(self) -> Pending | None:
+        """The open approval; None when there is none.
+
+        A file that is not such a record makes the store damaged.
+        """
+        path = self.root / "pending.json"
+        try:
+            data = _read_json(path)
+        except ValueError:  # bytes that are not UTF-8
+            data = {}
+        if data is None:
+            return None
+        if not _is_pending(data):
+            raise RuntimeError(f"Feed-Zustand {path} ist unlesbar")
+        return Pending(data["run"], data["table"], data["line"])
+
+    def set_pending(self, run: str, table: dict[str, dict],
+                    line: dict[str, str]) -> None:
+        """Record the approval of run: the table and line record it
+        publishes as highwater.json and line.json."""
+        _check_generation(run)
+        _write_json(self.root / "pending.json",
+                    {"run": run, "table": table, "line": line})
+
+    def clear_pending(self) -> None:
+        path = self.root / "pending.json"
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return
+        _sync_dir(self.root)
 
     # -- released state -------------------------------------------------
 

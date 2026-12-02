@@ -141,7 +141,8 @@ def _machine_line(machine: str, info: dict, build_id: str) -> str:
 
 
 def _feed_store_lines(cfg: Config) -> list[str]:
-    """What the feed store of each configured machine holds.
+    """What the feed store of each configured machine holds: the recorded
+    generation, a rollback and an approval that is not settled yet.
 
     Shown as soon as a line is configured, whatever the other feed
     settings say; nothing for a machine whose store does not exist yet.
@@ -157,6 +158,9 @@ def _feed_store_lines(cfg: Config) -> list[str]:
             parts = [f"Generation {store.released_generation() or '-'}"]
             if rolled_back := store.rollback():
                 parts.append(f"zurueckgedreht auf {rolled_back}")
+            if approval := store.pending():
+                parts.append(f"Freigabe des Laufs {approval.run} nicht "
+                             f"abgeschlossen")
             text = ", ".join(parts)
         except (RuntimeError, OSError, ValueError) as exc:
             text = str(exc)

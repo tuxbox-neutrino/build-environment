@@ -1,13 +1,15 @@
+import dataclasses
+import hashlib
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from tuxbox_release.build import (container_command, cleanup_tmpdir,
-                                  build_machine, clean_recipes,
-                                  mirror_is_usable, mounted_types,
-                                  mounted_type, keep_mirrored_objects,
-                                  remove_container)
+from tuxbox_release.build import (container_command, container_name,
+                                  cleanup_tmpdir, build_machine,
+                                  clean_recipes, mirror_is_usable,
+                                  mounted_types, mounted_type,
+                                  keep_mirrored_objects, remove_container)
 from tuxbox_release.config import Config, Machine
 
 
@@ -178,8 +180,42 @@ def test_a_mount_stacked_on_its_trigger_counts_as_mounted():
 def test_the_container_gets_a_predictable_name():
     # Without a name docker invents one, and an abandoned container can
     # only be found by guessing. The name is what makes cleanup possible.
-    cmd = container_command(make_config(), Machine("hd51", "mutant51"))
-    assert "--name" in cmd and "tuxbox-build-hd51" in cmd
+    cfg = make_config()
+    cmd = container_command(cfg, Machine("hd51", "mutant51"))
+    assert cmd[cmd.index("--name") + 1] == container_name(
+        cfg, Machine("hd51", "mutant51"))
+
+
+def _root_id(path: Path) -> str:
+    return hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:8]
+
+
+def test_the_container_name_carries_the_work_root():
+    # Two installations on one host each remove their machines' leftover
+    # containers before a run; one name per work root keeps them apart.
+    cfg = make_config()
+    other = dataclasses.replace(cfg, work_root=Path("/srv/rehearsal"))
+    machine = Machine("hd51", "mutant51")
+    assert container_name(cfg, machine) == (
+        f"tuxbox-build-hd51-{_root_id(Path('/mnt/C/tuxbox-build'))}")
+    assert container_name(other, machine) == (
+        f"tuxbox-build-hd51-{_root_id(Path('/srv/rehearsal'))}")
+    assert container_name(cfg, machine) != container_name(other, machine)
+
+
+def test_the_same_work_root_gives_the_same_name_every_time(tmp_path):
+    (tmp_path / "work").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "work")
+    cfg = _local_config(tmp_path)
+    machine = Machine("hd51", "mutant51")
+    first = container_name(cfg, machine)
+    assert container_name(cfg, machine) == first
+    assert container_name(dataclasses.replace(cfg, tmp_root=tmp_path / "x"),
+                          machine) == first
+    # The resolved path counts, not its spelling.
+    assert container_name(dataclasses.replace(
+        cfg, work_root=tmp_path / "link"), machine) == first
+    assert container_name(cfg, Machine("hd60", "ax60")) != first
 
 
 def test_an_aborted_build_takes_its_container_with_it(tmp_path, monkeypatch):
@@ -202,7 +238,8 @@ def test_an_aborted_build_takes_its_container_with_it(tmp_path, monkeypatch):
         pass
 
     removed = [c for c in calls if c[:3] == ["docker", "rm", "-f"]]
-    assert any("tuxbox-build-hd51" in c for c in removed), \
+    name = container_name(cfg, Machine("hd51", "mutant51"))
+    assert any(name in c for c in removed), \
         f"the container was left running: {calls}"
 
 
@@ -222,24 +259,27 @@ def _docker(monkeypatch, left: str, ps_rc: int = 0) -> list:
 def test_a_container_that_is_gone_after_removal_counts_as_removed(
         monkeypatch):
     calls = _docker(monkeypatch, left="")
-    assert remove_container(Machine("hd51", "mutant51")) is True
-    assert calls == [["docker", "rm", "-f", "tuxbox-build-hd51"],
-                     ["docker", "ps", "-aq", "--filter",
-                      "name=^/tuxbox-build-hd51$"]]
+    cfg = make_config()
+    assert remove_container(cfg, Machine("hd51", "mutant51")) is True
+    name = container_name(cfg, Machine("hd51", "mutant51"))
+    assert calls == [["docker", "rm", "-f", name],
+                     ["docker", "ps", "-aq", "--filter", f"name=^/{name}$"]]
 
 
 @pytest.mark.parametrize("left, ps_rc", [("3f2a1b\n", 0), ("", 1)])
 def test_a_container_still_there_or_unknown_is_not_removed(monkeypatch, left,
                                                            ps_rc):
     _docker(monkeypatch, left=left, ps_rc=ps_rc)
-    assert remove_container(Machine("hd51", "mutant51")) is False
+    assert remove_container(make_config(),
+                            Machine("hd51", "mutant51")) is False
 
 
 def test_a_missing_docker_cannot_say_and_is_not_removed(monkeypatch):
     def no_docker(cmd, **kwargs):
         raise FileNotFoundError(2, "No such file or directory", "docker")
     monkeypatch.setattr("tuxbox_release.build.subprocess.run", no_docker)
-    assert remove_container(Machine("hd51", "mutant51")) is False
+    assert remove_container(make_config(),
+                            Machine("hd51", "mutant51")) is False
 
 
 def test_a_build_starts_its_container_without_removing_first(tmp_path,

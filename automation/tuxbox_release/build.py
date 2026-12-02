@@ -1,6 +1,7 @@
 """Run one Yocto build per machine inside a throwaway container."""
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -59,14 +60,20 @@ def mirror_is_usable(path: Path, deadline: int = 20) -> bool:
     return mounted_type(path) not in (None, "autofs")
 
 
-def container_name(machine: Machine) -> str:
-    """One predictable name per machine.
+def container_name(cfg: Config, machine: Machine) -> str:
+    """One predictable name per machine and work root.
 
     Without it docker invents a name and an abandoned container can only
     be found by guessing - which is how a Yocto build kept running
-    unattended after a stopped run on 2026-09-24.
+    unattended after a stopped run on 2026-09-24. The name ends in the
+    first eight hex digits of the SHA-256 of the resolved work root: a
+    run removes the leftover containers of its machines, and two
+    installations on one host, each with its own work root, must not
+    remove each other's running container.
     """
-    return f"tuxbox-build-{machine.machine}"
+    root = str(cfg.work_root.resolve()).encode("utf-8")
+    return (f"tuxbox-build-{machine.machine}-"
+            f"{hashlib.sha256(root).hexdigest()[:8]}")
 
 
 def container_command(cfg: Config, machine: Machine, feed_url: str = "") -> list[str]:
@@ -126,7 +133,8 @@ def _container(cfg: Config, machine: Machine, inner: str,
     if cfg.pr_authority:
         mounts.append(f"{cfg.persist_dir}:/work/persist")
 
-    command = ["docker", "run", "--rm", "--name", container_name(machine)]
+    command = ["docker", "run", "--rm", "--name",
+               container_name(cfg, machine)]
     for mount in mounts:
         command += ["-v", mount]
     if feed_url:
@@ -166,7 +174,7 @@ def _run_container(cfg: Config, machine: Machine, command: list[str],
         # The container belongs to the docker daemon, not to this process:
         # abandoning it would leave a Yocto build running unattended,
         # writing to the SSD that the next run wants to use.
-        remove_container(machine)
+        remove_container(cfg, machine)
         raise
     return process.returncode
 
@@ -188,9 +196,9 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
     if not (cfg.checkout / "builds" / name / "conf" / "local.conf").is_file():
         raise RuntimeError(f"Feed {name}: fuer diese Maschine gibt es noch "
                            f"keine Baukonfiguration")
-    if not remove_container(machine):
-        raise RuntimeError(f"Container {container_name(machine)} laeuft noch "
-                           f"und liess sich nicht entfernen")
+    if not remove_container(cfg, machine):
+        raise RuntimeError(f"Container {container_name(cfg, machine)} laeuft "
+                           f"noch und liess sich nicht entfernen")
     inner = (f"cd /work && source poky/oe-init-build-env /work/builds/{name} "
              f"> /dev/null && bitbake -c cleansstate {' '.join(recipes)}")
     command = _container(cfg, machine, inner, image_feed_url(cfg, name))
@@ -200,14 +208,14 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
         cleanup_tmpdir(cfg, machine)
 
 
-def remove_container(machine: Machine) -> bool:
+def remove_container(cfg: Config, machine: Machine) -> bool:
     """Force-remove this machine's container; True once none is left.
 
     "There was none" and "removed" both give True. False when a container
     of that name is still listed afterwards, or when docker cannot say:
     then it may still be building in the machine's TMPDIR.
     """
-    name = container_name(machine)
+    name = container_name(cfg, machine)
     try:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True,
                        check=False)

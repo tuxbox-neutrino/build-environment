@@ -252,10 +252,10 @@ def _remove_containers(cfg: Config, state: BuildState, unreported: list[str],
     """
     stuck = []
     for machine in cfg.machines:
-        if remove_container(machine):
+        if remove_container(cfg, machine):
             continue
         stuck.append(machine)
-        reason = (f"Container {container_name(machine)} laeuft noch und "
+        reason = (f"Container {container_name(cfg, machine)} laeuft noch und "
                   f"liess sich nicht entfernen")
         state.machine_result(machine.machine, "failed", reason=reason)
         _report_issue(cfg, state, unreported, machine.machine,

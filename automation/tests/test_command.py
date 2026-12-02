@@ -16,7 +16,7 @@ import pytest
 from fakeline import FakeLine
 from feedhelpers import make_feed
 from tuxbox_release import runner
-from tuxbox_release.build import container_command
+from tuxbox_release.build import container_command, container_name
 from tuxbox_release.config import Machine, load_config
 from tuxbox_release.feed import image_feed_url
 from tuxbox_release.feedguard import Finding, GuardResult, fingerprint
@@ -843,9 +843,11 @@ def test_renumber_refuses_while_a_leftover_container_stays(
     env = _renumber_env(tmp_path)
     _backwards(env)
     docker.left = "3f2a1b\n"
+    name = container_name(_cfg(env), Machine("hd51", "hd51"))
+    assert name.startswith("tuxbox-build-hd51-")
     _renumber_refused(cli, env, docker, capsys, ID2,
-                      "Container tuxbox-build-hd51 laeuft noch und liess "
-                      "sich nicht entfernen")
+                      f"Container {name} laeuft noch und liess sich nicht "
+                      f"entfernen")
 
 
 def test_renumber_waits_for_a_running_build(tmp_path, cli, line, docker,

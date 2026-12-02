@@ -13,6 +13,7 @@ from tuxbox_release import runner as runner_module
 from tuxbox_release.runner import (should_power_off, preflight, PHASES,
                                    MIN_FREE_GB, commit_is_published, run,
                                    install_signal_handlers, release_feed)
+from tuxbox_release.build import container_name
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.feedguard import fingerprint
 from tuxbox_release.feedstore import FeedStore
@@ -147,7 +148,7 @@ def _prepared_config(tmp_path: Path, monkeypatch) -> Config:
     monkeypatch.setattr("tuxbox_release.runner.free_gb", lambda path: 500)
     # No docker in tests: there is never a leftover container.
     monkeypatch.setattr("tuxbox_release.runner.remove_container",
-                        lambda machine: True)
+                        lambda cfg, machine: True)
     monkeypatch.setattr("tuxbox_release.runner._update",
                         lambda cfg, run_dir: "deadbeef")
     monkeypatch.setattr("tuxbox_release.runner.backup_pr_database",
@@ -1557,7 +1558,7 @@ def test_leftover_containers_go_before_any_space_check(tmp_path,
     lr = LineRun(tmp_path, monkeypatch)
     events = []
     monkeypatch.setattr("tuxbox_release.runner.remove_container",
-                        lambda machine: events.append(
+                        lambda cfg, machine: events.append(
                             ("remove", machine.machine)) or True)
     monkeypatch.setattr("tuxbox_release.runner.free_gb",
                         lambda path: events.append(("space", path)) or 500)
@@ -1572,7 +1573,7 @@ def test_a_leftover_container_that_fills_the_disk_is_removed_first(
     lr = LineRun(tmp_path, monkeypatch)
     removed = []
     monkeypatch.setattr("tuxbox_release.runner.remove_container",
-                        lambda machine: removed.append(machine.machine)
+                        lambda cfg, machine: removed.append(machine.machine)
                         or True)
     monkeypatch.setattr("tuxbox_release.runner.free_gb",
                         lambda path: 500 if len(removed) == 2
@@ -1586,7 +1587,7 @@ def test_a_container_that_stays_is_reported_when_space_stops_the_run(
         tmp_path, monkeypatch):
     lr = LineRun(tmp_path, monkeypatch)
     monkeypatch.setattr("tuxbox_release.runner.remove_container",
-                        lambda machine: machine.machine != "hd51")
+                        lambda cfg, machine: machine.machine != "hd51")
     monkeypatch.setattr("tuxbox_release.runner.free_gb",
                         lambda path: MIN_FREE_GB - 1)
 
@@ -1603,7 +1604,7 @@ def test_a_container_that_stays_is_reported_when_space_stops_the_run(
 def test_a_dry_run_leaves_containers_alone(tmp_path, monkeypatch):
     lr = LineRun(tmp_path, monkeypatch)
     monkeypatch.setattr("tuxbox_release.runner.remove_container",
-                        lambda machine: pytest.fail("container removed"))
+                        lambda cfg, machine: pytest.fail("container removed"))
     assert lr.run(ID1, dry_run=True) == 0
 
 
@@ -1612,19 +1613,51 @@ def test_a_container_that_stays_fails_its_machine_and_keeps_its_tmpdir(
     lr = LineRun(tmp_path, monkeypatch)
     cleaned = []
     monkeypatch.setattr("tuxbox_release.runner.remove_container",
-                        lambda machine: machine.machine != "hd51")
+                        lambda cfg, machine: machine.machine != "hd51")
     monkeypatch.setattr("tuxbox_release.runner.cleanup_tmpdir",
                         lambda cfg, machine: cleaned.append(machine.machine))
     assert lr.run(ID1) == 2
     entry = lr.machines(ID1)["hd51"]
     assert entry["status"] == "failed"
-    assert entry["reason"] == ("Container tuxbox-build-hd51 laeuft noch und "
-                               "liess sich nicht entfernen")
+    name = container_name(lr.cfg, Machine("hd51", "hd51"))
+    assert name.startswith("tuxbox-build-hd51-")
+    assert entry["reason"] == (f"Container {name} laeuft noch und liess sich "
+                               f"nicht entfernen")
     assert cleaned == ["hd60"]
     assert ("build", "hd51") not in lr.events
     assert lr.line.pointer == {"hd60": ID1}
     [(title, body, _)] = lr.issues
     assert title == "[build] hd51 fehlgeschlagen" and ID1 in body
+
+
+def test_the_docker_calls_of_a_run_name_the_container_of_its_work_root(
+        tmp_path, monkeypatch):
+    from tuxbox_release import build
+    lr = LineRun(tmp_path, monkeypatch)
+    calls = []
+
+    def docker(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr("tuxbox_release.build.subprocess.run", docker)
+    monkeypatch.setattr("tuxbox_release.runner.remove_container",
+                        build.remove_container)
+    monkeypatch.setattr("tuxbox_release.runner.build_machine",
+                        build.build_machine)
+    assert lr.run(ID1) == 0
+    for machine in lr.cfg.machines:
+        name = container_name(lr.cfg, machine)
+        assert name.startswith(f"tuxbox-build-{machine.machine}-")
+        mine = [cmd for cmd in calls if name in cmd
+                or f"name=^/{name}$" in cmd]
+        assert [cmd[:2] for cmd in mine] == [["docker", "rm"],
+                                             ["docker", "ps"],
+                                             ["docker", "run"]]
+        assert mine[0] == ["docker", "rm", "-f", name]
+        assert mine[1] == ["docker", "ps", "-aq", "--filter",
+                           f"name=^/{name}$"]
+        assert mine[2][mine[2].index("--name") + 1] == name
+    assert len(calls) == 6
 
 
 # --- published releases stay whole ---------------------------------------------

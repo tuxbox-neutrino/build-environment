@@ -24,6 +24,11 @@ APPROVABLE = frozenset({"vanished", "kernel-bound-changed", "too-many-changes",
 META_PACKAGE = "tuxbox-image-content"
 #: Member of META_PACKAGE with one package name per line.
 REMOVAL_LIST = "usr/share/tuxbox/removed-packages"
+#: Packages a recipe splits off beside its main package. They leave the
+#: feed together with it, so a listed name stands for them as well.
+REMOVAL_COMPANION_SUFFIXES = ("-dbg", "-dev", "-doc", "-staticdev", "-src",
+                              "-ptest", "-lic")
+_LOCALE = "-locale-"
 
 _KERNEL_IMAGE = "kernel-image"
 #: Where kernel modules live, with and without a merged /usr.
@@ -61,7 +66,9 @@ class GuardResult:
     findings: tuple[Finding, ...]
     changes: tuple[Change, ...]
     kernel_digest: str  # "" when the feed has no kernel-image package
-    removed: frozenset[str]  # left the feed and are on the removal list
+    #: Left the feed and are on the removal list or companions of a name
+    #: on it (is_removed).
+    removed: frozenset[str]
     #: Set by the release: what an approval of these findings must name.
     fingerprint: str = ""
 
@@ -146,6 +153,21 @@ def removal_list(feed_dir: Path, feed) -> frozenset[str]:
             f"{package.filename}: {REMOVAL_LIST} ist kein UTF-8") from None
     names = (line.split("#", 1)[0].strip() for line in text.splitlines())
     return frozenset(name for name in names if name)
+
+
+def is_removed(name: str, listed: frozenset[str]) -> bool:
+    """True when name is on the removal list or a companion of a listed name.
+
+    A companion is a listed name followed by one of
+    REMOVAL_COMPANION_SUFFIXES, or a name that starts with a listed name
+    followed by "-locale-".
+    """
+    if name in listed:
+        return True
+    for suffix in REMOVAL_COMPANION_SUFFIXES:
+        if name.endswith(suffix) and name[:-len(suffix)] in listed:
+            return True
+    return any(name.startswith(base + _LOCALE) for base in listed)
 
 
 def _valid_entry(entry) -> bool:
@@ -266,7 +288,7 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
     for name, entry in sorted(table.items()):
         if entry.get("gone") or name in located:
             continue
-        if name in listed:
+        if is_removed(name, listed):
             removed.add(name)
         else:
             findings.append(Finding("vanished", name, entry["version"]))

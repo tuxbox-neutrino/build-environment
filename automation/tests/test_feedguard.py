@@ -8,10 +8,11 @@ import pytest
 from feedhelpers import make_feed, make_ipk, write_indexes
 
 from tuxbox_release.feedguard import (APPROVABLE, META_PACKAGE, REMOVAL_LIST,
-                                      Change, Finding, evaluate, fingerprint,
+                                      REMOVAL_COMPANION_SUFFIXES, Change,
+                                      Finding, evaluate, fingerprint,
                                       is_approvable, is_fingerprint,
-                                      kernel_image_digest, merge_highwater,
-                                      removal_list)
+                                      is_removed, kernel_image_digest,
+                                      merge_highwater, removal_list)
 from tuxbox_release.feedindex import read_feed
 
 ARCH = "cortexa15hf-neon-vfpv4"
@@ -141,6 +142,67 @@ def test_a_vanished_package_on_the_removal_list_is_removed(tmp_path):
     assert result.findings == ()
     assert result.removed == frozenset({"libc6"})
     assert result.changes == (Change(META_PACKAGE, "", "1.0-r0"),)
+
+
+COMPANIONS = ["foo-dbg", "foo-dev", "foo-doc", "foo-staticdev", "foo-src",
+              "foo-ptest", "foo-lic", "foo-locale-de"]
+
+
+def _dropping(tmp_path: Path, before: list[str], after: list[str],
+              listed: bytes):
+    """Evaluate a feed of after against the table of before; the meta
+    package of the new feed lists listed."""
+    old = make_feed(tmp_path / "old", {ARCH: [
+        {"name": name, "version": "1.0-r0"} for name in before]})
+    new = make_feed(tmp_path / "new", {
+        ARCH: [{"name": name, "version": "1.0-r0"} for name in after],
+        MACHINE: [{"name": META_PACKAGE, "version": "1.0-r0",
+                   "files": {REMOVAL_LIST: listed}}]})
+    return _evaluate(new, _table(old))
+
+
+def test_the_companion_suffixes_are_the_package_splits_of_a_recipe():
+    assert REMOVAL_COMPANION_SUFFIXES == ("-dbg", "-dev", "-doc",
+                                          "-staticdev", "-src", "-ptest",
+                                          "-lic")
+
+
+def test_the_companions_of_a_listed_package_count_as_removed(tmp_path):
+    result = _dropping(tmp_path, ["libc6", "foo", *COMPANIONS], ["libc6"],
+                       b"foo\n")
+    assert result.findings == ()
+    assert result.removed == frozenset({"foo", *COMPANIONS})
+
+
+def test_a_companion_of_an_unlisted_package_vanishes(tmp_path):
+    result = _dropping(tmp_path, ["libc6", "foo", "foo-dbg"], ["libc6", "foo"],
+                       b"bar\n")
+    assert result.findings == (Finding("vanished", "foo-dbg", "1.0-r0"),)
+    assert result.removed == frozenset()
+
+
+def test_a_name_that_only_starts_like_a_listed_one_vanishes(tmp_path):
+    result = _dropping(tmp_path, ["foo", "foobar", "foo-tools"], [], b"foo\n")
+    assert _kinds(result) == [("vanished", "foo-tools"),
+                              ("vanished", "foobar")]
+    assert result.removed == frozenset({"foo"})
+
+
+def test_a_companion_of_a_listed_package_still_in_the_feed_is_removed(
+        tmp_path):
+    result = _dropping(tmp_path, ["foo", "foo-dbg"], ["foo"], b"foo\n")
+    assert result.findings == ()
+    assert result.removed == frozenset({"foo-dbg"})
+
+
+@pytest.mark.parametrize("name, removed", [
+    ("foo", True), ("foo-dbg", True), ("foo-lic", True),
+    ("foo-locale-de", True), ("foo-locale-pt-br", True),
+    ("foo-dbg-dbg", False), ("foo-locale", False), ("foobar", False),
+    ("foo-tools", False), ("bar-dbg", False), ("-dbg", False),
+    ("xfoo-dev", False), ("libfoo-locale-de", False)])
+def test_is_removed_takes_the_list_and_its_companions(name, removed):
+    assert is_removed(name, frozenset({"foo"})) is removed
 
 
 def test_an_entry_marked_gone_is_not_reported(tmp_path):

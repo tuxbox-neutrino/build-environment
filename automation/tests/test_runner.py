@@ -520,6 +520,24 @@ def test_a_vanished_package_is_released_once_approved(tmp_path, line):
     assert status == "unchanged"
 
 
+def test_the_companions_of_a_removed_package_are_marked_gone(tmp_path, line):
+    from tuxbox_release.feedguard import META_PACKAGE, REMOVAL_LIST
+    tools = [{"name": name, "version": "1.0-r0"}
+             for name in ("exfat-utils", "exfat-utils-dbg",
+                          "exfat-utils-dev")]
+    _release(tmp_path, ID1, _spec(extra=tools))
+    meta = {"name": META_PACKAGE, "version": "1.0-r0",
+            "files": {REMOVAL_LIST: b"exfat-utils\n"}}
+    (status, result), _ = _release(tmp_path, ID2, _spec(extra=[meta]))
+    assert status == "released" and result.findings == ()
+    table = _store(tmp_path).load_highwater()
+    for name in ("exfat-utils", "exfat-utils-dbg", "exfat-utils-dev"):
+        assert table[name]["gone"] is True, name
+    assert "gone" not in table["a"]
+    served = json.loads((line.served("hd51") / "highwater.json").read_text())
+    assert served == table
+
+
 def test_an_approval_whose_upload_failed_can_be_given_again(tmp_path, line):
     # The held tree stays as it was built; the next attempt judges it again.
     _release(tmp_path, ID1, _spec())

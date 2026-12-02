@@ -185,6 +185,15 @@ NOT_A_RECORD = {
     "table not a table": json.dumps({"run": RUN, "table": [], "line": LINE}),
     "entry not an entry": json.dumps({"run": RUN, "table": {"b": "1.0"},
                                       "line": LINE}),
+    "gone mark not a boolean": json.dumps({
+        "run": RUN, "table": {"b": {**TABLE["b"], "gone": 1}}, "line": LINE}),
+    "entry without a checksum": json.dumps({
+        "run": RUN, "table": {"b": {"version": "1.0-r0"}}, "line": LINE}),
+    "line field not a string": json.dumps({
+        "run": RUN, "table": TABLE, "line": {**LINE, "rollback": None}}),
+    "generation not a generation id": json.dumps({
+        "run": "../x", "table": TABLE, "line": {**LINE,
+                                                "generation": "../x"}}),
     "line of another run": json.dumps({"run": RUN, "table": TABLE, "line": {
         **LINE, "generation": "20261103T060000Z"}}),
     "kernel baseline not a digest": json.dumps({

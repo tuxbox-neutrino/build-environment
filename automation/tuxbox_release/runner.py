@@ -875,17 +875,16 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     failed attempt leaves it as built for the next one. Raises
     RuntimeError with the reason when nothing is published; an attempt
     that stops before the store records the generation removes the
-    approval's record, one after it keeps it for the next operation. The
-    guard's state changes only once the pointer serves run (_settle_guard):
-    the approved vanished packages are marked gone and a rollback hold
-    ends; then the record is removed.
+    approval's record, one after it keeps it for the next operation.
 
-    Once the pointer serves it, the run's state records the machine as
-    released and approved; only after that record the tree is removed,
-    and so are the feed directory and the run's directory above it as far
-    as they are empty. The feed is online then: a failure of the record
-    or of removing the tree goes to warn as one line of text instead of
-    being raised.
+    The approval is settled only once the pointer serves run (_approved),
+    in this order: the guard's state (_settle_guard: the approved vanished
+    packages are marked gone and a rollback hold ends), the run's state,
+    which records the machine as released and approved, the record, and
+    then the tree with the feed directory and the run's directory above
+    it as far as they are empty. The feed is online then: a failure of
+    the run's state or of removing the tree goes to warn as one line of
+    text instead of being raised.
     """
     if not is_build_id(run):
         raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
@@ -916,7 +915,7 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
                                f"keine offene Freigabe; den naechsten Lauf "
                                f"abwarten")
         _repeat_approval(cfg, machine, run, tree, store, approval)
-        _approved(cfg, machine, run, tree, warn)
+        _approved(cfg, machine, store, approval, tree, warn)
         return
     if not tree.is_dir():
         raise _tree_gone(machine, run)
@@ -977,9 +976,7 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
                            f"Server; den naechsten Lauf abwarten") from None
     finally:
         shutil.rmtree(source, ignore_errors=True)
-    _settle_guard(store, approval)
-    store.clear_pending()
-    _approved(cfg, machine, run, tree, warn)
+    _approved(cfg, machine, store, approval, tree, warn)
 
 
 def _settle_guard(store: FeedStore, approval: Pending) -> None:
@@ -1004,19 +1001,21 @@ def _resolve_approval(cfg: Config, machine: str, store: FeedStore,
 
     Without a record nothing happens. With one for run P the line is
     read. A line that serves P makes the approval live: for a release or
-    an approve the table the line serves must be the record's (a
-    rollback, the way out of a broken line, does not compare it); then
-    the guard's state is written from the record (_settle_guard), the
-    record is removed and P's run state and kept tree are finished as an
-    approve finishes them (_approved, its failures to warn). A line that
-    serves another generation leaves the record while the store names P,
-    since the approval can still be given again; with another generation
-    recorded it is obsolete and removed. A line that cannot be read (it
-    is missing, unusable or its read fails; an interruption apart) stops
-    a release or an approve; a rollback warns, takes the record's table
-    into the store's (the higher version wins, at an equal one the
-    record's entry) and removes the record. Returns P when its approval
-    was settled, "" otherwise.
+    an approve the table the line serves must pass the guard's check of
+    table entries and be the record's, and while P's kept tree is there
+    the pointer is checked against a copy of it with the record's table
+    and line record (_approval_copy), so the indexes the line serves are
+    the tree's; a failed check is raised as it is and nothing is settled.
+    A rollback, the way out of a broken line, checks neither. Then the
+    approval is settled as an approve settles it (_approved, its failures
+    to warn). A line that serves another generation leaves the record
+    while the store names P, since the approval can still be given again;
+    with another generation recorded it is obsolete and removed. A line
+    that cannot be read (it is missing, unusable or its read fails; an
+    interruption apart) stops a release or an approve; a rollback warns,
+    takes the record's table into the store's (the higher version wins,
+    at an equal one the record's entry) and removes the record. Returns P
+    when its approval was settled, "" otherwise.
     """
     approval = store.pending()
     if approval is None:
@@ -1045,20 +1044,40 @@ def _resolve_approval(cfg: Config, machine: str, store: FeedStore,
         if store.released_generation() != run:
             store.clear_pending()
         return ""
+    tree = cfg.artifacts_dir / run / "feed" / machine
     if not rollback:
         try:
-            served = published_highwater(cfg, machine)
+            served = _served_table(cfg, machine)
         except RecordUnreadable:
             served = None
         if served != approval.table:
             raise RuntimeError(f"Feed {machine}: die Tabelle der Generation "
                                f"{run} auf dem Server weicht von der "
                                f"freigegebenen ab")
-    _settle_guard(store, approval)
-    store.clear_pending()
-    _approved(cfg, machine, run, cfg.artifacts_dir / run / "feed" / machine,
-              warn)
+        if tree.is_dir():
+            copy = _approval_copy(tree, approval)
+            try:
+                verify_pointer_online(cfg, machine, run, copy)
+            finally:
+                shutil.rmtree(copy, ignore_errors=True)
+    _approved(cfg, machine, store, approval, tree, warn)
     return run
+
+
+def _approval_copy(tree: Path, approval: Pending) -> Path:
+    """A linked copy of tree with the approval's table and line record as
+    highwater.json and line.json: what generation approval.run serves."""
+    copy = _linked_copy(tree)
+    try:
+        for name, data in (("highwater.json", approval.table),
+                           ("line.json", approval.line)):
+            # A link would write the record into the kept tree.
+            (copy / name).unlink(missing_ok=True)
+            _write_public_json(copy / name, data)
+    except BaseException:
+        shutil.rmtree(copy, ignore_errors=True)
+        raise
+    return copy
 
 
 def _repeat_approval(cfg: Config, machine: str, run: str, tree: Path,
@@ -1069,14 +1088,14 @@ def _repeat_approval(cfg: Config, machine: str, run: str, tree: Path,
     stopped before the line served it; the line serves another
     generation. The kept tree must still be there, and the line must not
     serve a generation newer than run: switching back would take it below
-    what boxes may have installed. A linked copy of the tree gets the
-    record's table and line record as highwater.json and line.json, and
-    the generation is checked at its own address against it (indexes,
-    every package, both records) before the pointer is switched; a switch
-    that reports a failure counts as done only when the line serves run
-    then. Once the pointer is checked against the copy, the guard's state
-    is written from the record and the record removed. The copy goes in
-    any case; nothing is uploaded and the tree is not judged again.
+    what boxes may have installed. A copy of the tree with the record's
+    table and line record (_approval_copy) is checked at the generation's
+    own address (indexes, every package, both records) before the pointer
+    is switched; a switch that reports a failure counts as done only when
+    the line serves run then, and the pointer is checked against the copy
+    after it. The copy goes in any case; nothing is uploaded, the tree is
+    not judged again and nothing is settled: the caller settles the
+    approval (_approved).
     """
     if not tree.is_dir():
         raise _tree_gone(machine, run)
@@ -1086,13 +1105,8 @@ def _repeat_approval(cfg: Config, machine: str, run: str, tree: Path,
         raise RuntimeError(f"Feed {machine}: die Linie bedient schon die "
                            f"neuere Generation {serving}; nichts freigegeben, "
                            f"den naechsten Lauf abwarten")
-    copy = _linked_copy(tree)
+    copy = _approval_copy(tree, approval)
     try:
-        for name, data in (("highwater.json", approval.table),
-                           ("line.json", approval.line)):
-            # A link would write the record into the kept tree.
-            (copy / name).unlink(missing_ok=True)
-            _write_public_json(copy / name, data)
         verify_generation_online(cfg, machine, run, copy)
         try:
             switch_pointer(cfg, machine, run)
@@ -1104,23 +1118,29 @@ def _repeat_approval(cfg: Config, machine: str, run: str, tree: Path,
         verify_pointer_online(cfg, machine, run, copy)
     finally:
         shutil.rmtree(copy, ignore_errors=True)
-    _settle_guard(store, approval)
-    store.clear_pending()
 
 
-def _approved(cfg: Config, machine: str, run: str, tree: Path,
-              warn=None) -> None:
-    """Finish an approval of run that is online: record it, then tidy up.
+def _approved(cfg: Config, machine: str, store: FeedStore,
+              approval: Pending, tree: Path, warn=None) -> None:
+    """Settle an approval whose generation the line serves, then tidy up.
 
-    The run's state records machine as released and approved; only once
-    that succeeded the kept tree is removed, then the feed directory and
-    the run's directory as far as they are empty. A failure goes to warn
-    as one line of text; a tree whose record failed stays.
+    In this order: the guard's state is written from the record
+    (_settle_guard), the run's state records machine as released and
+    approved, the record is removed, and only then the kept tree goes,
+    then the feed directory and the run's directory as far as they are
+    empty. Each step gives the same result when it is repeated, so an
+    operation that finds the record still there settles again. A failure
+    of the run's state or of the tree's removal goes to warn as one line
+    of text; a failed run's state leaves the record and the tree for the
+    next operation.
     """
+    run = approval.run
+
     def failed(what: str, exc: Exception) -> None:
         if warn is not None:
             warn(f"Warnung: Feed von {machine} ist online, aber {what} ist "
                  f"fehlgeschlagen: {exc}")
+    _settle_guard(store, approval)
     try:
         update_run(cfg.state_dir, run, machine, feed="released",
                    generation=run, approved=True)
@@ -1129,6 +1149,7 @@ def _approved(cfg: Config, machine: str, run: str, tree: Path,
     except (KeyError, TypeError, ValueError, OSError) as exc:
         failed("das Vermerken im Laufzustand", exc)
         return
+    store.clear_pending()
     try:
         _remove(tree)
     except RunAborted:

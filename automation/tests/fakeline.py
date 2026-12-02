@@ -96,15 +96,26 @@ class FakeLine:
                                f"Verbindung abgebrochen")
 
     def verify_pointer_online(self, cfg, machine, build_id, source):
+        # As the production check: every architecture's index byte for
+        # byte, the table where source has one, line.json naming build_id.
+        served = self.served(machine)
+        for arch_dir in sorted(p for p in source.iterdir() if p.is_dir()):
+            where = f"{machine}/{arch_dir.name}/Packages.gz"
+            there = (served / arch_dir.name / "Packages.gz"
+                     if served is not None else None)
+            if there is None or not there.is_file():
+                raise RuntimeError(f"Feed {where}: fehlt auf dem Server (404)")
+            if there.read_bytes() != (arch_dir / "Packages.gz").read_bytes():
+                raise RuntimeError(f"Feed {where}: Inhalt weicht ab")
+        table = source / "highwater.json"
+        if table.is_file() and (served / table.name
+                                ).read_bytes() != table.read_bytes():
+            raise RuntimeError(f"Feed {machine}/highwater.json: Inhalt "
+                               f"weicht ab")
         line = self.published_line(cfg, machine)
         if line is None or line["generation"] != build_id:
             raise RuntimeError(f"Feed {machine}: der Zeiger bedient nicht "
                                f"{build_id}")
-        table = source / "highwater.json"
-        if table.is_file() and (self.served(machine) / table.name
-                                ).read_bytes() != table.read_bytes():
-            raise RuntimeError(f"Feed {machine}/highwater.json: Inhalt "
-                               f"weicht ab")
 
     def verify_line_online(self, cfg, machine, feed):
         served = self.served(machine)

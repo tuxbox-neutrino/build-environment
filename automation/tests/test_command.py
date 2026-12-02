@@ -613,6 +613,8 @@ def test_an_approve_whose_tree_cannot_be_removed_still_succeeds(
     entry = json.loads((_cfg(env).state_dir / f"{ID2}.json").read_text()
                        )["machines"]["hd51"]
     assert entry["feed"] == "released" and entry["approved"] is True
+    # The record goes before the tree.
+    assert _store(env).pending() is None
 
 
 def test_an_approve_whose_pointer_check_fails_is_an_error(
@@ -1537,6 +1539,310 @@ def test_an_open_approval_that_cannot_be_read_stops_every_operation(
     assert path.read_text() == json.dumps({"run": ID2})
     assert cli.main(["status", "--env", str(env)]) == 0
     assert f"  hd51       {says}\n" in capsys.readouterr().out
+
+
+# --- settling an open approval -------------------------------------------------
+
+INDEX_DIFFERS = "Feed hd51/all/Packages.gz: Inhalt weicht ab"
+
+
+def _live_approval(tmp_path: Path, cli, env: Path, line: FakeLine,
+                   monkeypatch):
+    """ID2 held for the vanished b and approved; the pointer serves ID2,
+    the check after the switch failed. Returns the guard result of ID2
+    and the open approval's record."""
+    held = _held(tmp_path, env, b=False)
+    _switched_then_failed(cli, env, line, monkeypatch, held.fingerprint)
+    record = _store(env).pending()
+    assert record.run == ID2
+    return held, record
+
+
+def _damage_served_index(line: FakeLine) -> dict[str, bytes]:
+    """Let the index the line serves for hd51's architecture all differ
+    from the kept tree's, readable as before; returns the originals."""
+    served = line.root / "hd51" / ID2 / "all"
+    original = {name: (served / name).read_bytes()
+                for name in ("Packages", "Packages.gz")}
+    text = original["Packages"].replace(b"Test package a",
+                                        b"Test package A")
+    (served / "Packages").write_bytes(text)
+    (served / "Packages.gz").write_bytes(gzip.compress(text, mtime=0))
+    return original
+
+
+@pytest.mark.parametrize("operation", ["run", "approve"])
+def test_a_live_approval_is_settled_only_after_its_indexes_are_checked(
+        tmp_path, cli, line, capsys, monkeypatch, operation):
+    env = _env(tmp_path)
+    held, record = _live_approval(tmp_path, cli, env, line, monkeypatch)
+    tree = _tree_of(env, ID2)
+    original = _damage_served_index(line)
+    before, uploads = _guard_state(env), list(line.uploads)
+    capsys.readouterr()
+
+    if operation == "run":
+        with pytest.raises(RuntimeError, match=f"^{INDEX_DIFFERS}$"):
+            _release(tmp_path, env, ID3, "1.1-r0", b=False)
+    else:
+        assert _approve(cli, env, ID2, held.fingerprint) == 1
+        assert capsys.readouterr().err == f"{INDEX_DIFFERS}\n"
+
+    assert _store(env).pending() == record
+    assert _guard_state(env) == before
+    entry = _entry(env, ID2)
+    assert entry["feed"] == "held" and "approved" not in entry
+    assert [p.name for p in tree.parent.iterdir()] == ["hd51"]  # no copy
+    assert line.uploads == uploads and line.pointer == {"hd51": ID2}
+
+    # With the index intact the same operation settles the approval; the
+    # pointer is checked against the kept tree with the record's table and
+    # line record.
+    for name, data in original.items():
+        (line.root / "hd51" / ID2 / "all" / name).write_bytes(data)
+    checked = []
+
+    def check(cfg, machine, build_id, source):
+        if build_id == ID2:
+            records = {name: json.loads((source / name).read_text())
+                       for name in ("highwater.json", "line.json")}
+            files = {name: data for name, data in _files(source).items()
+                     if name not in records}
+            checked.append((source != tree, files == _files(tree), records))
+        line.verify_pointer_online(cfg, machine, build_id, source)
+    monkeypatch.setattr("tuxbox_release.runner.verify_pointer_online", check)
+    capsys.readouterr()
+
+    if operation == "run":
+        assert _release(tmp_path, env, ID4, "1.1-r0", b=False)[0] == (
+            "released")
+    else:
+        assert _approve(cli, env, ID2, held.fingerprint) == 0
+        assert capsys.readouterr().out == APPROVED.format(run=ID2)
+
+    assert checked == [(True, True, {"highwater.json": record.table,
+                                     "line.json": record.line})]
+    store = _store(env)
+    assert store.pending() is None
+    assert store.load_highwater()["b"]["gone"] is True
+    if operation == "approve":
+        assert store.load_highwater() == record.table
+    entry = _entry(env, ID2)
+    assert (entry["feed"], entry["approved"]) == ("released", True)
+    assert not tree.parent.exists()
+
+
+@pytest.mark.parametrize("operation", ["run", "approve"])
+def test_a_live_approval_without_its_kept_tree_is_settled_on_its_table(
+        tmp_path, cli, line, capsys, monkeypatch, operation):
+    env = _env(tmp_path)
+    held, record = _live_approval(tmp_path, cli, env, line, monkeypatch)
+    _damage_served_index(line)
+    shutil.rmtree(_tree_of(env, ID2))
+    checked = []
+
+    def check(cfg, machine, build_id, source):
+        checked.append(build_id)
+        line.verify_pointer_online(cfg, machine, build_id, source)
+    monkeypatch.setattr("tuxbox_release.runner.verify_pointer_online", check)
+
+    if operation == "run":
+        assert _release(tmp_path, env, ID3, "1.1-r0", b=False)[0] == (
+            "released")
+    else:
+        assert _approve(cli, env, ID2, held.fingerprint) == 0
+
+    assert ID2 not in checked
+    store = _store(env)
+    assert store.pending() is None
+    assert store.load_highwater()["b"]["gone"] is True
+    if operation == "approve":
+        assert store.load_highwater() == record.table
+    entry = _entry(env, ID2)
+    assert (entry["feed"], entry["approved"]) == ("released", True)
+
+
+def test_a_rollback_settles_a_live_approval_without_checking_its_indexes(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    _, record = _live_approval(tmp_path, cli, env, line, monkeypatch)
+    _damage_served_index(line)
+    capsys.readouterr()
+
+    assert _rollback(cli, env) == 0
+
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+    store = _store(env)
+    assert store.pending() is None
+    assert store.load_highwater() == record.table
+    assert store.rollback() == ID1
+    entry = _entry(env, ID2)
+    assert (entry["feed"], entry["approved"]) == ("released", True)
+    assert not _tree_of(env, ID2).exists()
+
+
+@pytest.mark.parametrize("operation", ["run", "approve", "rollback"])
+def test_an_open_approval_with_an_unusable_table_entry_stops_every_operation(
+        tmp_path, cli, line, capsys, monkeypatch, operation):
+    env = _env(tmp_path)
+    held, _ = _live_approval(tmp_path, cli, env, line, monkeypatch)
+    path = _store(env).root / "pending.json"
+    data = json.loads(path.read_text())
+    data["table"]["b"]["gone"] = 1
+    path.write_text(json.dumps(data))
+    content, before = path.read_bytes(), _guard_state(env)
+    uploads = list(line.uploads)
+    says = f"Feed-Zustand {path} ist unlesbar"
+    capsys.readouterr()
+
+    if operation == "run":
+        with pytest.raises(RuntimeError, match=f"^{re.escape(says)}$"):
+            _release(tmp_path, env, ID3, "1.1-r0", b=False)
+    else:
+        assert (_approve(cli, env, ID2, held.fingerprint)
+                if operation == "approve" else _rollback(cli, env)) == 1
+        assert capsys.readouterr().err == f"{says}\n"
+
+    assert path.read_bytes() == content
+    assert _guard_state(env) == before
+    assert _entry(env, ID2)["feed"] == "held"
+    assert _tree_of(env, ID2).is_dir()
+    assert line.uploads == uploads and line.pointer == {"hd51": ID2}
+
+
+@pytest.mark.parametrize("operation", ["run", "approve"])
+def test_a_served_table_with_an_unusable_entry_differs_from_the_approval(
+        tmp_path, cli, line, capsys, monkeypatch, operation):
+    # The gone mark 1 equals True in a plain comparison; the served table
+    # is checked as the guard checks a table before it is compared.
+    env = _env(tmp_path)
+    held, record = _live_approval(tmp_path, cli, env, line, monkeypatch)
+    served = line.root / "hd51" / ID2 / "highwater.json"
+    table = json.loads(served.read_text())
+    table["b"]["gone"] = 1
+    served.write_text(json.dumps(table, indent=2, sort_keys=True) + "\n")
+    before = _guard_state(env)
+    says = DIFFERS.format(run=ID2)
+    capsys.readouterr()
+
+    if operation == "run":
+        with pytest.raises(RuntimeError, match=f"^{says}$"):
+            _release(tmp_path, env, ID3, "1.1-r0", b=False)
+    else:
+        assert _approve(cli, env, ID2, held.fingerprint) == 1
+        assert capsys.readouterr().err == f"{says}\n"
+
+    assert _store(env).pending() == record
+    assert _guard_state(env) == before
+    assert _entry(env, ID2)["feed"] == "held"
+
+
+def _outcome(env: Path, line: FakeLine, run: str) -> tuple:
+    """What the approval of run left: the guard's state, the record, the
+    store's generation, the line, run's entry and its kept tree."""
+    store = _store(env)
+    entry = {key: value for key, value in _entry(env, run).items()
+             if key != "recorded"}
+    return (_guard_state(env), store.pending(), store.released_generation(),
+            dict(line.pointer), list(line.uploads),
+            _files(line.root / "hd51" / run), entry,
+            _tree_of(env, run).exists())
+
+
+def _undisturbed_approve(tmp_path: Path, cli, monkeypatch) -> tuple:
+    """The outcome of an approve of ID2, held for the vanished b, that
+    nothing disturbs; in an installation and on a line of its own."""
+    root = tmp_path / "undisturbed"
+    root.mkdir()
+    with monkeypatch.context() as patched:
+        other = FakeLine(root / "server")
+        other.install(patched)
+        env = _env(root)
+        held = _held(root, env, b=False)
+        assert _approve(cli, env, ID2, held.fingerprint) == 0
+        return _outcome(env, other, ID2)
+
+
+FAILURES = {"error": OSError(28, "No space left on device"),
+            "interruption": runner.RunAborted("SIGTERM erhalten, Lauf "
+                                              "abgebrochen")}
+
+
+@pytest.mark.parametrize("failure", list(FAILURES))
+@pytest.mark.parametrize("place", ["publication", "repeat", "live"])
+def test_an_approval_keeps_its_record_until_the_run_state_is_written(
+        tmp_path, cli, line, capsys, monkeypatch, place, failure):
+    expected = _undisturbed_approve(tmp_path, cli, monkeypatch)
+    env = _env(tmp_path)
+    if place == "publication":
+        held = _held(tmp_path, env, b=False)
+    elif place == "repeat":
+        _, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                      monkeypatch)
+    else:
+        held, _ = _live_approval(tmp_path, cli, env, line, monkeypatch)
+    capsys.readouterr()
+
+    def broken(*args, **kwargs):
+        raise FAILURES[failure]
+    with monkeypatch.context() as patched:
+        patched.setattr("tuxbox_release.runner.update_run", broken)
+        assert _approve(cli, env, ID2, held.fingerprint) == (
+            0 if failure == "error" else 1)
+
+    assert capsys.readouterr().err == (
+        "Warnung: Feed von hd51 ist online, aber das Vermerken im "
+        "Laufzustand ist fehlgeschlagen: [Errno 28] No space left on device\n"
+        if failure == "error" else "SIGTERM erhalten, Lauf abgebrochen\n")
+    store = _store(env)
+    assert line.pointer == {"hd51": ID2}
+    assert store.pending().run == ID2
+    assert store.load_highwater() == store.pending().table
+    assert _entry(env, ID2)["feed"] == "held"
+    assert _tree_of(env, ID2).is_dir()
+
+    # The next approve settles again and finishes.
+    assert _approve(cli, env, ID2, held.fingerprint) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == APPROVED.format(run=ID2) and not captured.err
+    assert _outcome(env, line, ID2) == expected
+
+
+def test_a_rollback_stops_at_a_conflicting_served_table_until_it_is_removed(
+        tmp_path, cli, line, capsys):
+    # A well-formed served table whose entry has another checksum than the
+    # store's at the same version: the rollback refuses it; without the
+    # file the rollback takes what the store has.
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    served = line.root / "hd51" / ID2 / "highwater.json"
+    table = json.loads(served.read_text())
+    table["a"]["sha256"] = "f" * 64
+    served.write_text(json.dumps(table, indent=2, sort_keys=True) + "\n")
+    before, uploads = _guard_state(env), list(line.uploads)
+    capsys.readouterr()
+
+    assert _rollback(cli, env) == 1
+
+    assert capsys.readouterr().err == (
+        "Feed hd51: a 1.1-r0 hat lokal und auf dem Server verschiedene "
+        "Pruefsummen\n")
+    assert _guard_state(env) == before
+    assert line.uploads == uploads and line.pointer == {"hd51": ID2}
+
+    served.unlink()
+
+    assert _rollback(cli, env) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err == (
+        "Warnung: der Linie von hd51 fehlen Angaben (highwater.json fehlt); "
+        "die Rueckdrehung nimmt, was der Feed-Zustand hat\n")
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+    store = _store(env)
+    assert store.load_highwater() == before[0]
+    assert store.rollback() == ID1
 
 
 # --- renumber ------------------------------------------------------------------

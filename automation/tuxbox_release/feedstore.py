@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from .feedguard import merge_highwater
 from .feedindex import Package, read_feed
 
 _INDEXES = ("Packages", "Packages.gz")
@@ -170,13 +171,24 @@ class Pending:
     line: dict[str, str]
 
 
+def _is_table(table) -> bool:
+    """True when every entry of table is one the guard accepts."""
+    if not isinstance(table, dict):
+        return False
+    try:
+        merge_highwater(table, {})
+    except RuntimeError:
+        return False
+    return True
+
+
 def _is_pending(data: dict) -> bool:
-    """True when data holds exactly the fields of a Pending record."""
+    """True when data holds exactly the fields of a Pending record and its
+    table passes the guard's check of table entries."""
     run, table, line = data.get("run"), data.get("table"), data.get("line")
     return (set(data) == {"run", "table", "line"} and
             isinstance(run, str) and bool(_GENERATION.fullmatch(run)) and
-            isinstance(table, dict) and
-            all(isinstance(entry, dict) for entry in table.values()) and
+            _is_table(table) and
             isinstance(line, dict) and
             set(line) == {"generation", "kernel_baseline", "rollback"} and
             all(isinstance(value, str) for value in line.values()) and
@@ -247,7 +259,8 @@ class FeedStore:
     def pending(self) -> Pending | None:
         """The open approval; None when there is none.
 
-        A file that is not such a record makes the store damaged.
+        A file that is not such a record, one with a table entry the
+        guard refuses included, makes the store damaged.
         """
         path = self.root / "pending.json"
         try:

@@ -96,7 +96,8 @@ def test_an_index_is_parsed_into_packages():
         filename="kernel-image-zimage-4.10.12_4.10.12-3r0_hd51.ipk",
         size=4796136,
         sha256="b99cd4a4c9ca08ffb95efbd78f6b8f876485987c25bd26dce662eb5228149275",
-        depends=())
+        depends=(), recipe="linux-gfutures")
+    assert packages["libc6"].recipe == ""
     assert packages["libc6"].depends == ()
     assert packages["kernel-module-foo"].depends == ("kernel-4.10.12", "libc6")
 

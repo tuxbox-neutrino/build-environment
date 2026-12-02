@@ -128,6 +128,8 @@ def write_indexes(arch_dir: Path) -> None:
             ("Filename", ipk.name),
             ("Description", f"Test package {control['Package']}"),
         ]
+        if "OE" in control:  # the index carries the recipe, as Yocto's does
+            fields.append(("OE", control["OE"]))
         stanzas.append("".join(f"{key}: {value}\n" for key, value in fields))
     text = "\n".join(stanzas)
     (arch_dir / "Packages").write_text(text)

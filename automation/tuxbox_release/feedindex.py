@@ -46,6 +46,7 @@ class Package:
     sha256: str
     depends: tuple[str, ...] = ()  # package names only, constraints stripped
     pre_depends: tuple[str, ...] = ()  # the same for Pre-Depends
+    recipe: str = ""  # the recipe the field OE names; "" without one
 
 
 def _depends_names(value: str) -> tuple[str, ...]:
@@ -99,7 +100,8 @@ def _stanza_to_package(fields: dict[str, str], doubled: set[str]) -> Package:
                    filename=fields["Filename"], size=int(fields["Size"]),
                    sha256=fields["SHA256sum"],
                    depends=_depends_names(fields.get("Depends", "")),
-                   pre_depends=_depends_names(fields.get("Pre-Depends", "")))
+                   pre_depends=_depends_names(fields.get("Pre-Depends", "")),
+                   recipe=fields.get("OE", ""))
 
 
 def parse_index(text: str) -> dict[str, Package]:

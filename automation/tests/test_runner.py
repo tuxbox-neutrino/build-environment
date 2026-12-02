@@ -523,7 +523,8 @@ def test_a_vanished_package_is_released_once_approved(tmp_path, line):
 
 def test_the_companions_of_a_removed_package_are_marked_gone(tmp_path, line):
     from tuxbox_release.feedguard import META_PACKAGE, REMOVAL_LIST
-    tools = [{"name": name, "version": "1.0-r0"}
+    # One recipe splits all three; the released index names it for each.
+    tools = [{"name": name, "version": "1.0-r0", "oe": "exfat-utils"}
              for name in ("exfat-utils", "exfat-utils-dbg",
                           "exfat-utils-dev")]
     _release(tmp_path, ID1, _spec(extra=tools))

@@ -150,16 +150,24 @@ COMPANIONS = ["foo-dbg", "foo-dev", "foo-doc", "foo-staticdev", "foo-src",
 
 
 def _dropping(tmp_path: Path, before: list[str], after: list[str],
-              listed: bytes):
+              listed: bytes, recipes: dict[str, str], released: bool = True):
     """Evaluate a feed of after against the table of before; the meta
-    package of the new feed lists listed."""
+    package of the new feed lists listed. recipes names the recipe of each
+    package of before (none when absent); with released the released
+    state is the feed of before."""
     old = make_feed(tmp_path / "old", {ARCH: [
-        {"name": name, "version": "1.0-r0"} for name in before]})
+        {"name": name, "version": "1.0-r0", "oe": recipes.get(name, "")}
+        for name in before]})
     new = make_feed(tmp_path / "new", {
-        ARCH: [{"name": name, "version": "1.0-r0"} for name in after],
+        ARCH: [{"name": name, "version": "1.0-r0",
+                "oe": recipes.get(name, "")} for name in after],
         MACHINE: [{"name": META_PACKAGE, "version": "1.0-r0",
                    "files": {REMOVAL_LIST: listed}}]})
-    return _evaluate(new, _table(old))
+    return _evaluate(new, _table(old), released_dir=old if released else None)
+
+
+#: The recipe foo splits into foo and its companions.
+FOO = {name: "foo" for name in ["foo", *COMPANIONS]}
 
 
 def test_the_companion_suffixes_are_the_package_splits_of_a_recipe():
@@ -170,20 +178,21 @@ def test_the_companion_suffixes_are_the_package_splits_of_a_recipe():
 
 def test_the_companions_of_a_listed_package_count_as_removed(tmp_path):
     result = _dropping(tmp_path, ["libc6", "foo", *COMPANIONS], ["libc6"],
-                       b"foo\n")
+                       b"foo\n", {**FOO, "libc6": "glibc"})
     assert result.findings == ()
     assert result.removed == frozenset({"foo", *COMPANIONS})
 
 
 def test_a_companion_of_an_unlisted_package_vanishes(tmp_path):
     result = _dropping(tmp_path, ["libc6", "foo", "foo-dbg"], ["libc6", "foo"],
-                       b"bar\n")
+                       b"bar\n", {**FOO, "libc6": "glibc"})
     assert result.findings == (Finding("vanished", "foo-dbg", "1.0-r0"),)
     assert result.removed == frozenset()
 
 
 def test_a_name_that_only_starts_like_a_listed_one_vanishes(tmp_path):
-    result = _dropping(tmp_path, ["foo", "foobar", "foo-tools"], [], b"foo\n")
+    result = _dropping(tmp_path, ["foo", "foobar", "foo-tools"], [], b"foo\n",
+                       {"foo": "foo", "foobar": "foo", "foo-tools": "foo"})
     assert _kinds(result) == [("vanished", "foo-tools"),
                               ("vanished", "foobar")]
     assert result.removed == frozenset({"foo"})
@@ -191,9 +200,40 @@ def test_a_name_that_only_starts_like_a_listed_one_vanishes(tmp_path):
 
 def test_a_companion_of_a_listed_package_still_in_the_feed_is_removed(
         tmp_path):
-    result = _dropping(tmp_path, ["foo", "foo-dbg"], ["foo"], b"foo\n")
+    result = _dropping(tmp_path, ["foo", "foo-dbg"], ["foo"], b"foo\n", FOO)
     assert result.findings == ()
     assert result.removed == frozenset({"foo-dbg"})
+
+
+def test_a_companion_of_another_recipe_vanishes(tmp_path):
+    # foo-dev of the recipe libfoo vanished on its own, not with foo.
+    result = _dropping(tmp_path, ["foo", "foo-dbg", "foo-dev"], [], b"foo\n",
+                       {**FOO, "foo-dev": "libfoo"})
+    assert result.findings == (Finding("vanished", "foo-dev", "1.0-r0"),)
+    assert result.removed == frozenset({"foo", "foo-dbg"})
+
+
+def test_without_a_released_state_a_companion_vanishes(tmp_path):
+    result = _dropping(tmp_path, ["foo", "foo-dbg"], [], b"foo\n", FOO,
+                       released=False)
+    assert result.findings == (Finding("vanished", "foo-dbg", "1.0-r0"),)
+    assert result.removed == frozenset({"foo"})
+
+
+def test_a_companion_of_a_package_the_released_index_lacks_vanishes(
+        tmp_path):
+    result = _dropping(tmp_path, ["foo-dbg"], [], b"foo\n", FOO)
+    assert result.findings == (Finding("vanished", "foo-dbg", "1.0-r0"),)
+    assert result.removed == frozenset()
+
+
+@pytest.mark.parametrize("without", ["foo", "foo-dbg"])
+def test_a_companion_whose_recipe_is_not_named_vanishes(tmp_path, without):
+    recipes = {name: recipe for name, recipe in FOO.items()
+               if name != without}
+    result = _dropping(tmp_path, ["foo", "foo-dbg"], [], b"foo\n", recipes)
+    assert result.findings == (Finding("vanished", "foo-dbg", "1.0-r0"),)
+    assert result.removed == frozenset({"foo"})
 
 
 @pytest.mark.parametrize("name, removed", [

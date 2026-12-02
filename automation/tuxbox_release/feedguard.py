@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Iterable
 
 from .feedindex import (Package, compare_versions, epoch_in_range, flatten,
-                        ipk_links, ipk_manifest, ipk_members, ipk_read)
+                        ipk_links, ipk_manifest, ipk_members, ipk_read,
+                        read_feed)
 
 #: Finding kinds the operator may approve for one run.
 APPROVABLE = frozenset({"vanished", "kernel-bound-changed", "too-many-changes",
@@ -66,8 +67,8 @@ class GuardResult:
     findings: tuple[Finding, ...]
     changes: tuple[Change, ...]
     kernel_digest: str  # "" when the feed has no kernel-image package
-    #: Left the feed and are on the removal list or companions of a name
-    #: on it (is_removed).
+    #: Left the feed and are on the removal list, or companions of a name
+    #: on it that the released index names with the same recipe.
     removed: frozenset[str]
     #: Set by the release: what an approval of these findings must name.
     fingerprint: str = ""
@@ -193,19 +194,37 @@ def removal_list(feed_dir: Path, feed) -> frozenset[str]:
     return frozenset(name for name in names if name)
 
 
-def is_removed(name: str, listed: frozenset[str]) -> bool:
-    """True when name is on the removal list or a companion of a listed name.
+def _companion_of(name: str, listed: frozenset[str]) -> list[str]:
+    """The listed names that name is a companion of, by name alone.
 
     A companion is a listed name followed by one of
     REMOVAL_COMPANION_SUFFIXES, or a name that starts with a listed name
     followed by "-locale-".
     """
-    if name in listed:
-        return True
-    for suffix in REMOVAL_COMPANION_SUFFIXES:
-        if name.endswith(suffix) and name[:-len(suffix)] in listed:
-            return True
-    return any(name.startswith(base + _LOCALE) for base in listed)
+    bases = [name[:-len(suffix)] for suffix in REMOVAL_COMPANION_SUFFIXES
+             if name.endswith(suffix) and name[:-len(suffix)] in listed]
+    return bases + sorted(base for base in listed
+                          if name.startswith(base + _LOCALE))
+
+
+def is_removed(name: str, listed: frozenset[str]) -> bool:
+    """True when name is on the removal list or a companion of a listed name.
+
+    The test by name alone (see _companion_of); evaluate counts a
+    companion only when the released index names one recipe for both.
+    """
+    return name in listed or bool(_companion_of(name, listed))
+
+
+def _released_recipes(released_dir: Path | None) -> dict[str, str]:
+    """The recipe the released index names for each package; {} without one.
+
+    A package whose index entry has no OE field maps to "".
+    """
+    if released_dir is None:
+        return {}
+    return {name: package.recipe
+            for name, package in flatten(read_feed(released_dir)).items()}
 
 
 def _valid_entry(entry) -> bool:
@@ -261,11 +280,15 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
              change_limit: int) -> GuardResult:
     """Compare a staged feed with the high-water table and the released files.
 
-    Raises RuntimeError when a file does not match its index entry in
-    size or SHA-256, a changed package's control data names another
-    package, version or architecture than its stanza, an ipk is not in
-    the index or an archive cannot be read; everything else is reported
-    as a Finding.
+    A package that left the feed is removed when the removal list names
+    it, or when it is a companion of a listed name (is_removed) and the
+    index of released_dir names the same, non-empty recipe for both;
+    otherwise it vanished. Raises RuntimeError when a file does not
+    match its index entry in size or SHA-256, a changed package's
+    control data names another package, version or architecture than
+    its stanza, an ipk is not in the index, an archive cannot be read or
+    the released index, needed for a companion, cannot be read;
+    everything else is reported as a Finding.
     """
     table = _checked_table(highwater)
     first_release = not table
@@ -319,13 +342,25 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
 
     listed = removal_list(feed_dir, feed)
     removed = set()
+    recipes: dict[str, str] | None = None  # read once, when needed
     for name, entry in sorted(table.items()):
         if entry.get("gone") or name in located:
             continue
-        if is_removed(name, listed):
+        if name in listed:
             removed.add(name)
-        else:
-            findings.append(Finding("vanished", name, entry["version"]))
+            continue
+        # A companion by name leaves with the listed package only when the
+        # released index names the same recipe for both; a package of
+        # another recipe with a matching name vanished on its own.
+        bases = _companion_of(name, listed)
+        if bases:
+            if recipes is None:
+                recipes = _released_recipes(released_dir)
+            recipe = recipes.get(name, "")
+            if recipe and any(recipes.get(base) == recipe for base in bases):
+                removed.add(name)
+                continue
+        findings.append(Finding("vanished", name, entry["version"]))
 
     digest = kernel_image_digest(feed_dir, feed)
     if not first_release:

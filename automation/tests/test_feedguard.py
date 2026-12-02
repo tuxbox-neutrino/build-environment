@@ -14,7 +14,7 @@ from tuxbox_release.feedguard import (APPROVABLE, META_PACKAGE, REMOVAL_LIST,
                                       is_kernel_image, is_removed,
                                       kernel_image_digest, merge_highwater,
                                       removal_list)
-from tuxbox_release.feedindex import read_feed
+from tuxbox_release.feedindex import flatten, read_feed
 
 ARCH = "cortexa15hf-neon-vfpv4"
 MACHINE = "hd51"
@@ -150,20 +150,26 @@ COMPANIONS = ["foo-dbg", "foo-dev", "foo-doc", "foo-staticdev", "foo-src",
 
 
 def _dropping(tmp_path: Path, before: list[str], after: list[str],
-              listed: bytes, recipes: dict[str, str], released: bool = True):
+              listed: bytes, recipes: dict[str, str], served: bool = True,
+              local: dict[str, str] | None = None):
     """Evaluate a feed of after against the table of before; the meta
     package of the new feed lists listed. recipes names the recipe of each
-    package of before (none when absent); with released the released
-    state is the feed of before."""
-    old = make_feed(tmp_path / "old", {ARCH: [
-        {"name": name, "version": "1.0-r0", "oe": recipes.get(name, "")}
-        for name in before]})
+    package of before (none when absent) as the index the line serves
+    names it; without served the line serves no index. local, when given,
+    names the recipes of the store's local copy of the released state;
+    without it the store has no such copy."""
+    def packages(names: list[str], recipe_of: dict[str, str]) -> list[dict]:
+        return [{"name": name, "version": "1.0-r0",
+                 "oe": recipe_of.get(name, "")} for name in names]
+    old = make_feed(tmp_path / "old", {ARCH: packages(before, recipes)})
+    released = (make_feed(tmp_path / "local", {ARCH: packages(before, local)})
+                if local is not None else None)
     new = make_feed(tmp_path / "new", {
-        ARCH: [{"name": name, "version": "1.0-r0",
-                "oe": recipes.get(name, "")} for name in after],
+        ARCH: packages(after, recipes),
         MACHINE: [{"name": META_PACKAGE, "version": "1.0-r0",
                    "files": {REMOVAL_LIST: listed}}]})
-    return _evaluate(new, _table(old), released_dir=old if released else None)
+    return evaluate(new, read_feed(new), _table(old), released, "", 0,
+                    previous=flatten(read_feed(old)) if served else None)
 
 
 #: The recipe foo splits into foo and its companions.
@@ -213,14 +219,31 @@ def test_a_companion_of_another_recipe_vanishes(tmp_path):
     assert result.removed == frozenset({"foo", "foo-dbg"})
 
 
-def test_without_a_released_state_a_companion_vanishes(tmp_path):
+def test_without_a_served_index_a_companion_vanishes(tmp_path):
+    # The store's local copy names the same recipe, but it may belong to a
+    # generation that was recorded and never served.
     result = _dropping(tmp_path, ["foo", "foo-dbg"], [], b"foo\n", FOO,
-                       released=False)
+                       served=False, local=FOO)
     assert result.findings == (Finding("vanished", "foo-dbg", "1.0-r0"),)
     assert result.removed == frozenset({"foo"})
 
 
-def test_a_companion_of_a_package_the_released_index_lacks_vanishes(
+def test_a_companion_is_judged_by_the_served_index_not_the_local_copy(
+        tmp_path):
+    result = _dropping(tmp_path, ["foo", "foo-dev"], [], b"foo\n",
+                       {**FOO, "foo-dev": "libfoo"}, local=FOO)
+    assert result.findings == (Finding("vanished", "foo-dev", "1.0-r0"),)
+    assert result.removed == frozenset({"foo"})
+
+
+def test_a_companion_named_by_the_served_index_needs_no_local_copy(tmp_path):
+    result = _dropping(tmp_path, ["foo", "foo-dev"], [], b"foo\n", FOO,
+                       local=None)
+    assert result.findings == ()
+    assert result.removed == frozenset({"foo", "foo-dev"})
+
+
+def test_a_companion_of_a_package_the_served_index_lacks_vanishes(
         tmp_path):
     result = _dropping(tmp_path, ["foo-dbg"], [], b"foo\n", FOO)
     assert result.findings == (Finding("vanished", "foo-dbg", "1.0-r0"),)

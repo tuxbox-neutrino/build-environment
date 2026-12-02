@@ -25,7 +25,7 @@ from .feed import (collect_feed, feed_config_problem, feed_dest_path,
 from .feedguard import (APPROVABLE, Finding, GuardResult, evaluate,
                         fingerprint, indexed_control, is_approvable,
                         is_kernel_image, merge_highwater)
-from .feedindex import Package, compare_versions, read_feed
+from .feedindex import Package, compare_versions, flatten, read_feed
 from .feedpublish import (GenerationExists, RecordUnreadable,
                           published_feed, published_highwater,
                           published_line, require_new_generation,
@@ -732,8 +732,9 @@ def _guard(cfg: Config, machine: str, source: Path, feed: Feed,
     """The guard's decision on the staged tree source of machine.
 
     Reconciles the store with the line, evaluates the tree against the
-    table and the released files and adds the rolled-back finding while
-    a rollback holds the line. The fingerprint an approval must name
+    table, the released files and the indexes the line serves (the
+    evidence for a companion's recipe) and adds the rolled-back finding
+    while a rollback holds the line. The fingerprint an approval must name
     covers the findings together with the newer of the generation the
     store had recorded and the one the line serves. Returns the result,
     the reconciled table and the indexes the line serves.
@@ -743,7 +744,8 @@ def _guard(cfg: Config, machine: str, source: Path, feed: Feed,
     table, served = _reconcile(cfg, machine, store, feed.keys(), view)
     released = store.released_dir if store.released_dir.is_dir() else None
     result = evaluate(source, feed, table, released, store.kernel_baseline(),
-                      cfg.feed_change_limit)
+                      cfg.feed_change_limit,
+                      previous=flatten(served) if served else None)
     rolled_back = store.rollback()
     if rolled_back:
         result = replace(result, findings=result.findings + (

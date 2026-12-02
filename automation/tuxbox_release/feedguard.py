@@ -15,8 +15,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .feedindex import (Package, compare_versions, epoch_in_range, flatten,
-                        ipk_links, ipk_manifest, ipk_members, ipk_read,
-                        read_feed)
+                        ipk_links, ipk_manifest, ipk_members, ipk_read)
 
 #: Finding kinds the operator may approve for one run.
 APPROVABLE = frozenset({"vanished", "kernel-bound-changed", "too-many-changes",
@@ -68,7 +67,7 @@ class GuardResult:
     changes: tuple[Change, ...]
     kernel_digest: str  # "" when the feed has no kernel-image package
     #: Left the feed and are on the removal list, or companions of a name
-    #: on it that the released index names with the same recipe.
+    #: on it that the served index names with the same recipe.
     removed: frozenset[str]
     #: Set by the release: what an approval of these findings must name.
     fingerprint: str = ""
@@ -216,17 +215,6 @@ def is_removed(name: str, listed: frozenset[str]) -> bool:
     return name in listed or bool(_companion_of(name, listed))
 
 
-def _released_recipes(released_dir: Path | None) -> dict[str, str]:
-    """The recipe the released index names for each package; {} without one.
-
-    A package whose index entry has no OE field maps to "".
-    """
-    if released_dir is None:
-        return {}
-    return {name: package.recipe
-            for name, package in flatten(read_feed(released_dir)).items()}
-
-
 def _valid_entry(entry) -> bool:
     """A table entry: a version opkg can compare, a SHA-256, a real mark."""
     return (isinstance(entry, dict) and
@@ -277,18 +265,23 @@ def _unindexed(feed_dir: Path, feed) -> None:
 
 def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
              released_dir: Path | None, kernel_baseline: str,
-             change_limit: int) -> GuardResult:
+             change_limit: int,
+             previous: dict[str, Package] | None = None) -> GuardResult:
     """Compare a staged feed with the high-water table and the released files.
 
-    A package that left the feed is removed when the removal list names
-    it, or when it is a companion of a listed name (is_removed) and the
-    index of released_dir names the same, non-empty recipe for both;
-    otherwise it vanished. Raises RuntimeError when a file does not
-    match its index entry in size or SHA-256, a changed package's
-    control data names another package, version or architecture than
-    its stanza, an ipk is not in the index, an archive cannot be read or
-    the released index, needed for a companion, cannot be read;
-    everything else is reported as a Finding.
+    released_dir is the store's copy of the released state, the source
+    of the file comparisons; previous holds the packages of the indexes
+    the line serves, by name, None when it serves none. A package that
+    left the feed is removed when the removal list names it, or when it
+    is a companion of a listed name (is_removed) and previous names the
+    same, non-empty recipe for both; otherwise it vanished. The store's
+    copy can belong to a generation that was recorded and never served,
+    so it is no evidence for a recipe; without previous only listed names
+    count. Raises RuntimeError when a file does not match its index entry
+    in size or SHA-256, a changed package's control data names another
+    package, version or architecture than its stanza, an ipk is not in
+    the index or an archive cannot be read; everything else is reported
+    as a Finding.
     """
     table = _checked_table(highwater)
     first_release = not table
@@ -342,7 +335,8 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
 
     listed = removal_list(feed_dir, feed)
     removed = set()
-    recipes: dict[str, str] | None = None  # read once, when needed
+    recipes = {name: package.recipe
+               for name, package in (previous or {}).items()}
     for name, entry in sorted(table.items()):
         if entry.get("gone") or name in located:
             continue
@@ -350,16 +344,13 @@ def evaluate(feed_dir: Path, feed, highwater: dict[str, dict],
             removed.add(name)
             continue
         # A companion by name leaves with the listed package only when the
-        # released index names the same recipe for both; a package of
+        # served index names the same recipe for both; a package of
         # another recipe with a matching name vanished on its own.
-        bases = _companion_of(name, listed)
-        if bases:
-            if recipes is None:
-                recipes = _released_recipes(released_dir)
-            recipe = recipes.get(name, "")
-            if recipe and any(recipes.get(base) == recipe for base in bases):
-                removed.add(name)
-                continue
+        recipe = recipes.get(name, "")
+        if recipe and any(recipes.get(base) == recipe
+                          for base in _companion_of(name, listed)):
+            removed.add(name)
+            continue
         findings.append(Finding("vanished", name, entry["version"]))
 
     digest = kernel_image_digest(feed_dir, feed)

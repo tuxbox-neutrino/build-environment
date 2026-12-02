@@ -540,6 +540,33 @@ def test_the_companions_of_a_removed_package_are_marked_gone(tmp_path, line):
     assert served == table
 
 
+def test_a_companion_is_judged_by_what_the_line_serves(tmp_path, line):
+    # ID2 is recorded but never served: its tree in the store says that
+    # exfat-utils-dev comes from exfat-utils, the line still says it does
+    # not.
+    from tuxbox_release.feedguard import META_PACKAGE, REMOVAL_LIST
+
+    def tools(dev: str, recipe: str) -> list[dict]:
+        return [{"name": "exfat-utils", "version": "1.0-r0",
+                 "oe": "exfat-utils"},
+                {"name": "exfat-utils-dev", "version": dev, "oe": recipe}]
+    _release(tmp_path, ID1, _spec(extra=tools("1.0-r0", "exfat-headers")))
+    line.fail_switch.add("hd51")
+    with pytest.raises(RuntimeError, match="Umschalten"):
+        _release(tmp_path, ID2, _spec(extra=tools("1.1-r0", "exfat-utils")))
+    line.fail_switch.clear()
+    assert _store(tmp_path).released_generation() == ID2
+    assert line.pointer == {"hd51": ID1}
+
+    meta = {"name": META_PACKAGE, "version": "1.0-r0",
+            "files": {REMOVAL_LIST: b"exfat-utils\n"}}
+    (status, result), _ = _release(tmp_path, ID3, _spec(extra=[meta]))
+    assert status == "held"
+    assert [(f.kind, f.package) for f in result.findings] == [
+        ("vanished", "exfat-utils-dev")]
+    assert result.removed == frozenset({"exfat-utils"})
+
+
 def test_an_approval_whose_upload_failed_can_be_given_again(tmp_path, line):
     # The held tree stays as it was built; the next attempt judges it again.
     _release(tmp_path, ID1, _spec())

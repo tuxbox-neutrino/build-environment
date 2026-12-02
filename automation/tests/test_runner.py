@@ -1015,6 +1015,8 @@ def test_a_held_machine_gets_no_image_release(tmp_path, monkeypatch):
     assert title == "[feed] hd51 angehalten"
     assert "backwards" in body and "9.0-r0" in body and "1.0-r0" in body
     assert "nicht freigebbar" in body and "tuxbox-release approve" not in body
+    assert (f"    tuxbox-release renumber --machine hd51 --run {ID1}"
+            in body.splitlines())
     machines = lr.machines(ID1)
     assert machines["hd51"]["feed"] == "held"
     held_fp = machines["hd51"]["fingerprint"]

@@ -69,10 +69,15 @@ def make_ipk(directory: Path, name: str, version: str, arch: str,
              files: Entries | None = None, depends: str = "",
              compression: str = "xz", pre_depends: str = "",
              links: dict[str, str] | None = None,
-             hardlinks: dict[str, str] | None = None) -> Path:
-    """Write <name>_<version without epoch>_<arch>.ipk and return its path."""
+             hardlinks: dict[str, str] | None = None, oe: str = "") -> Path:
+    """Write <name>_<version without epoch>_<arch>.ipk and return its path.
+
+    oe is the recipe the control data names in its OE field; none if "".
+    """
     directory.mkdir(parents=True, exist_ok=True)
     control = f"Package: {name}\nVersion: {version}\nArchitecture: {arch}\n"
+    if oe:
+        control += f"OE: {oe}\n"
     if depends:
         control += f"Depends: {depends}\n"
     if pre_depends:
@@ -141,6 +146,7 @@ def make_feed(root: Path, packages: dict[str, list[dict]]) -> Path:
                      compression=entry.get("compression", "xz"),
                      pre_depends=entry.get("pre_depends", ""),
                      links=entry.get("links"),
-                     hardlinks=entry.get("hardlinks"))
+                     hardlinks=entry.get("hardlinks"),
+                     oe=entry.get("oe", ""))
         write_indexes(arch_dir)
     return root

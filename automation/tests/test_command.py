@@ -9,17 +9,20 @@ import sys
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from fakeline import FakeLine
 from feedhelpers import make_feed
 from tuxbox_release import runner
-from tuxbox_release.config import load_config
-from tuxbox_release.feedguard import Finding, fingerprint
+from tuxbox_release.build import container_command
+from tuxbox_release.config import Machine, load_config
+from tuxbox_release.feed import image_feed_url
+from tuxbox_release.feedguard import Finding, GuardResult, fingerprint
 from tuxbox_release.feedpublish import RecordUnreadable
 from tuxbox_release.feedstore import FeedStore
-from tuxbox_release.state import BuildState, acquire_lock
+from tuxbox_release.state import BuildState, acquire_lock, update_run
 
 SCRIPT = Path(__file__).resolve().parent.parent / "tuxbox-release"
 ID1, ID2 = "20261101T060000Z", "20261102T060000Z"
@@ -100,6 +103,12 @@ def _release(tmp_path: Path, env: Path, build_id: str, a: str,
     packages = [{"name": "a", "version": a}]
     packages += [{"name": name, "version": "1.0-r0"}
                  for name, there in (("b", b), ("c", c)) if there]
+    return _release_packages(env, build_id, packages)
+
+
+def _release_packages(env: Path, build_id: str, packages: list[dict]):
+    """Stage packages as the feed of hd51 where the run build_id stages
+    it, release it and record the outcome in the run's state."""
     source = make_feed(_tree_of(env, build_id), {"all": packages})
     status, result = runner.release_feed(_cfg(env), "hd51", build_id, source,
                                          DAY)
@@ -148,7 +157,8 @@ def test_the_script_is_executable_and_lists_its_commands():
     assert os.access(SCRIPT, os.X_OK)
     result = subprocess.run([sys.executable, str(SCRIPT), "--help"],
                             capture_output=True, text=True, check=True)
-    for command in ("run", "status", "deadman", "approve", "feed-rollback"):
+    for command in ("run", "status", "deadman", "approve", "renumber",
+                    "feed-rollback"):
         assert command in result.stdout
 
 
@@ -559,6 +569,353 @@ def test_a_file_named_approved_does_not_release_a_held_feed(tmp_path, line):
     assert line.pointer == {"hd51": ID1}
 
 
+# --- renumber ------------------------------------------------------------------
+
+#: The recipe each package of the backwards run comes from.
+RECIPES = {"a": "zeta", "b": "alpha", "c": "zeta"}
+CLEANSSTATE = ("cd /work && source poky/oe-init-build-env /work/builds/hd51 "
+               "> /dev/null && bitbake -c cleansstate alpha zeta")
+
+
+@pytest.fixture
+def docker(monkeypatch):
+    """docker as the build module calls it: run_rc is what docker run
+    returns, left what docker ps still lists; calls and the log files of
+    docker run are recorded."""
+    fake = SimpleNamespace(calls=[], logs=[], run_rc=0, left="")
+
+    def fake_run(cmd, **kwargs):
+        fake.calls.append(cmd)
+        if cmd[:2] == ["docker", "run"]:
+            fake.logs.append(kwargs["stdout"].name)
+            return subprocess.CompletedProcess(cmd, fake.run_rc)
+        out = fake.left if cmd[:2] == ["docker", "ps"] else ""
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+    monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
+    return fake
+
+
+def _renumber_env(tmp_path: Path, configured: bool = True) -> Path:
+    """An environment whose TMPDIRs lie below tmp_path; with configured,
+    hd51 has a build configuration on the host."""
+    env = _env(tmp_path, TUXBOX_TMP_ROOT=str(tmp_path / "ssd"))
+    if configured:
+        conf = _cfg(env).checkout / "builds" / "hd51" / "conf"
+        conf.mkdir(parents=True)
+        (conf / "local.conf").write_text("")
+    return env
+
+
+def _backwards(env: Path, recipes: dict | None = None) -> GuardResult:
+    """ID1 releases a, b and c at 2.0-r0; ID2 builds them at 1.0-r0 and is
+    held for three backwards packages of two recipes (RECIPES, changed by
+    recipes; "" leaves the OE field out)."""
+    recipes = {**RECIPES, **(recipes or {})}
+
+    def packages(version: str) -> list[dict]:
+        return [{"name": name, "version": version, "oe": recipes[name]}
+                for name in ("a", "b", "c")]
+    assert _release_packages(env, ID1, packages("2.0-r0"))[0] == "released"
+    status, result = _release_packages(env, ID2, packages("1.0-r0"))
+    assert status == "held"
+    assert [(f.kind, f.package) for f in result.findings] == [
+        ("backwards", "a"), ("backwards", "b"), ("backwards", "c")]
+    return result
+
+
+def _renumber(cli, env: Path, run: str, machine: str = "hd51") -> int:
+    return cli.main(["renumber", "--env", str(env), "--machine", machine,
+                     "--run", run])
+
+
+def _entry(env: Path, run: str, machine: str = "hd51") -> dict:
+    return json.loads((_cfg(env).state_dir / f"{run}.json").read_text()
+                      )["machines"][machine]
+
+
+def test_renumber_help_names_its_options():
+    listing = subprocess.run([sys.executable, str(SCRIPT), "--help"],
+                             capture_output=True, text=True, check=True)
+    assert ("renumber build and number the packages again that a held run "
+            "brought back with a lower revision") in " ".join(
+                listing.stdout.split())
+    result = subprocess.run([sys.executable, str(SCRIPT), "renumber",
+                             "--help"],
+                            capture_output=True, text=True, check=True)
+    for option in ("--machine", "--run", "--env"):
+        assert option in result.stdout
+
+
+def test_renumber_drops_the_cached_objects_of_the_backwards_recipes(
+        tmp_path, cli, line, docker, signals, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    cfg = _cfg(env)
+    store, uploads, pointer = (_files(_store(env).root), list(line.uploads),
+                               dict(line.pointer))
+    capsys.readouterr()
+
+    assert _renumber(cli, env, ID2) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == ("Fuer hd51 werden beim naechsten Lauf neu gebaut "
+                            "und neu nummeriert: alpha, zeta\n")
+    assert not captured.err
+    assert signals == ["installed"]
+    [run] = [cmd for cmd in docker.calls if cmd[:2] == ["docker", "run"]]
+    assert run[-1].endswith(" && bitbake -c cleansstate alpha zeta")
+    assert run[-1] == CLEANSSTATE
+    # Mounts, environment, name and image are those of hd51's build.
+    build = container_command(cfg, Machine("hd51", "hd51"),
+                              feed_url=image_feed_url(cfg, "hd51"))
+    assert run[:-1] == build[:-1]
+    assert f"LOCAL_FEED_BASE_URL={image_feed_url(cfg, 'hd51')}" in run
+    assert docker.logs == [str(cfg.runs_dir / ID2 / "renumber-hd51.log")]
+    assert not (tmp_path / "ssd" / "tmp-hd51").exists()
+    assert _entry(env, ID2)["renumbered"] == ["alpha", "zeta"]
+    # Nothing goes online and the feed store stays as it was.
+    assert line.uploads == uploads and line.pointer == pointer
+    assert _files(_store(env).root) == store
+    assert _tree_of(env, ID2).is_dir()
+
+
+def _renumber_refused(cli, env: Path, docker, capsys, run: str,
+                      says: str) -> None:
+    """renumber returns 1 with says on stderr; no container is started."""
+    capsys.readouterr()
+    assert _renumber(cli, env, run) == 1
+    captured = capsys.readouterr()
+    assert captured.err == f"{says}\n" and not captured.out
+    assert not [cmd for cmd in docker.calls if cmd[:2] == ["docker", "run"]]
+    state = _cfg(env).state_dir / f"{run}.json"
+    if state.is_file():
+        assert "renumbered" not in _entry(env, run)
+
+
+def test_renumber_refuses_a_run_that_is_not_recorded(tmp_path, cli, line,
+                                                     docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    _renumber_refused(cli, env, docker, capsys, ID5,
+                      f"Lauf {ID5} ist nicht aufgezeichnet")
+    assert docker.calls == []
+
+
+def test_renumber_refuses_a_run_that_did_not_hold_the_machine(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    _renumber_refused(cli, env, docker, capsys, ID1,
+                      f"Feed hd51: der Lauf {ID1} hat ihn nicht angehalten")
+    assert docker.calls == []
+
+
+def test_renumber_refuses_a_hold_without_backwards_packages(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _held(tmp_path, env, b=False)
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      f'Feed hd51: der Lauf {ID2} hat keinen Befund '
+                      f'"backwards"; eine neue Nummer hilft hier nicht')
+    assert docker.calls == []
+
+
+def test_renumber_refuses_a_run_whose_tree_is_gone(tmp_path, cli, line,
+                                                   docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    shutil.rmtree(_tree_of(env, ID2))
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      f"Feed hd51: der angehaltene Stand des Laufs {ID2} "
+                      f"liegt nicht mehr vor; den naechsten Lauf abwarten")
+    assert docker.calls == []
+
+
+def test_renumber_refuses_a_package_the_tree_does_not_hold(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    findings = _entry(env, ID2)["findings"] + [
+        {"kind": "backwards", "package": "x", "old": "2.0-r0",
+         "new": "1.0-r0", "detail": ""}]
+    update_run(_cfg(env).state_dir, ID2, "hd51", findings=findings)
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      "Feed hd51: zu Paket x laesst sich kein Rezept "
+                      "bestimmen")
+    assert docker.calls == []
+
+
+@pytest.mark.parametrize("oe", ["", "al pha", "alpha;reboot"])
+def test_renumber_refuses_a_package_without_a_usable_recipe(
+        tmp_path, cli, line, docker, capsys, oe):
+    env = _renumber_env(tmp_path)
+    _backwards(env, {"b": oe})
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      "Feed hd51: zu Paket b laesst sich kein Rezept "
+                      "bestimmen")
+    assert docker.calls == []
+
+
+def test_renumber_refuses_a_machine_without_a_build_configuration(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path, configured=False)
+    _backwards(env)
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      "Feed hd51: fuer diese Maschine gibt es noch keine "
+                      "Baukonfiguration")
+    assert docker.calls == []
+
+
+def test_a_failed_cleaning_names_its_log_and_records_nothing(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    docker.run_rc = 3
+    log = _cfg(env).runs_dir / ID2 / "renumber-hd51.log"
+    capsys.readouterr()
+    assert _renumber(cli, env, ID2) == 1
+    captured = capsys.readouterr()
+    assert captured.err == (f"Feed hd51: das Verwerfen der gebauten Staende "
+                            f"ist gescheitert, siehe {log}\n")
+    assert not captured.out
+    assert docker.logs == [str(log)]
+    assert not (tmp_path / "ssd" / "tmp-hd51").exists()
+    assert "renumbered" not in _entry(env, ID2)
+
+
+def test_renumber_refuses_while_a_leftover_container_stays(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    docker.left = "3f2a1b\n"
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      "Container tuxbox-build-hd51 laeuft noch und liess "
+                      "sich nicht entfernen")
+
+
+def test_renumber_waits_for_a_running_build(tmp_path, cli, line, docker,
+                                            capsys):
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    capsys.readouterr()
+    with acquire_lock(_cfg(env).state_dir) as lock:
+        assert _renumber(cli, env, ID2) == 1
+        assert lock.read_text() == f"{os.getpid()}\n"
+    assert "Build" in capsys.readouterr().err
+    assert docker.calls == []
+    assert "renumbered" not in _entry(env, ID2)
+
+
+@pytest.mark.parametrize("machine, run", [
+    ("hd52", ID2), ("hd51", "2026-11-02"), ("hd51", f"../{ID2}"),
+    ("hd51", "")])
+def test_renumber_refuses_bad_input_and_writes_nothing(
+        tmp_path, cli, docker, capsys, signals, machine, run):
+    env = _env(tmp_path)
+    assert _renumber(cli, env, run, machine) == 2
+    assert not (tmp_path / "work").exists()
+    captured = capsys.readouterr()
+    assert captured.err and not captured.out
+    assert signals == [] and docker.calls == []
+
+
+def test_renumber_refuses_an_incomplete_feed_configuration(tmp_path, cli,
+                                                           docker, capsys):
+    env = _env(tmp_path, feed=False)
+    assert _renumber(cli, env, ID2) == 1
+    assert not (tmp_path / "work").exists()
+    assert "TUXBOX_FEED_BASE_URL" in capsys.readouterr().err
+    assert docker.calls == []
+
+
+def _held_with(*kinds: str) -> GuardResult:
+    findings = tuple(Finding(kind, f"p{n}", "2.0-r0", "1.0-r0")
+                     for n, kind in enumerate(kinds))
+    return GuardResult(findings=findings, changes=(), kernel_digest="",
+                       removed=frozenset(), fingerprint=FP)
+
+
+RENUMBER_ISSUE = (f"Die Befunde sind nicht freigebbar (Fingerabdruck `{FP}`): "
+                  f"die Pakete kommen mit einer niedrigeren Revision aus dem "
+                  f"Zwischenspeicher zurueck. Auf dem Build-Host neu bauen "
+                  f"und neu nummerieren lassen; der naechste Lauf prueft den "
+                  f"Stand dann neu:")
+FIX_ISSUE = (f"Die Befunde sind nicht freigebbar (Fingerabdruck `{FP}`): erst "
+             f"die Pakete korrigieren, dann neu bauen.")
+
+
+@pytest.mark.parametrize("kinds", [("backwards",),
+                                   ("backwards", "vanished", "backwards")])
+def test_the_held_issue_names_renumber_when_only_backwards_blocks(kinds):
+    body = runner._held_issue("hd51", ID3, _held_with(*kinds), packages=True)
+    lines = body.splitlines()
+    at = lines.index(RENUMBER_ISSUE)
+    assert lines[at + 1:] == [
+        "", f"    tuxbox-release renumber --machine hd51 --run {ID3}"]
+    assert FIX_ISSUE not in lines and "approve" not in body
+
+
+def test_the_held_issue_keeps_its_sentence_for_other_unapprovable_kinds():
+    body = runner._held_issue("hd51", ID3,
+                              _held_with("backwards", "same-version-changed"),
+                              packages=True)
+    assert body.splitlines()[-1] == FIX_ISSUE
+    assert "renumber" not in body
+
+
+def _held_state(env: Path, kinds, **extra) -> None:
+    state = _run_state(env)
+    state.machine_result("hd51", "ok")
+    state.update_machine("hd51", feed="held", generation=ID2, changes=0,
+                         fingerprint=FP,
+                         findings=[{"kind": kind, "package": f"p{n}",
+                                    "old": "2.0-r0", "new": "1.0-r0",
+                                    "detail": ""}
+                                   for n, kind in enumerate(kinds)],
+                         **extra)
+
+
+@pytest.mark.parametrize("kinds, second", [
+    (["backwards"], f"neu nummerieren: tuxbox-release renumber --machine "
+                    f"hd51 --run {ID3}"),
+    (["backwards", "vanished"], f"neu nummerieren: tuxbox-release renumber "
+                                f"--machine hd51 --run {ID3}"),
+    (["backwards", "same-version-changed"], "nicht freigebbar")])
+def test_status_names_renumber_when_only_backwards_blocks(tmp_path, cli,
+                                                          capsys, kinds,
+                                                          second):
+    env = _env(tmp_path)
+    _held_state(env, kinds)
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert (f"  hd51       ok, Feed held, Generation {ID2}, Fingerabdruck "
+            f"{FP}\n             {second}\n") in out
+
+
+def test_status_says_a_renumbered_run_waits_for_the_next(tmp_path, cli,
+                                                         capsys):
+    env = _env(tmp_path)
+    _held_state(env, ["backwards", "backwards"],
+                renumbered=["alpha", "zeta"])
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert (f"Fingerabdruck {FP}\n             neu nummeriert (2 Rezepte), "
+            f"naechsten Lauf abwarten\n") in out
+    assert "renumber --machine" not in out
+
+
+def test_status_after_renumber_names_the_recipes_cleaned(tmp_path, cli, line,
+                                                         docker, capsys):
+    env = _renumber_env(tmp_path)
+    held = _backwards(env)
+    assert _renumber(cli, env, ID2) == 0
+    capsys.readouterr()
+    assert cli.main(["status", "--env", str(env)]) == 0
+    assert (f"Fingerabdruck {held.fingerprint}\n             neu nummeriert "
+            f"(2 Rezepte), naechsten Lauf abwarten\n"
+            ) in capsys.readouterr().out
+
+
 # --- feed-rollback -------------------------------------------------------------
 
 def test_feed_rollback_publishes_the_old_indexes_with_the_new_table(
@@ -956,7 +1313,12 @@ def test_status_names_the_run_and_fingerprint_to_approve(tmp_path, cli,
 def test_status_says_when_a_hold_cannot_be_approved(tmp_path, cli, line,
                                                     capsys):
     env = _env(tmp_path)
-    held = _held(tmp_path, env, a="0.9-r0")
+    assert _run(tmp_path, env, ID1)[0] == "released"
+    status, held = _release_packages(env, ID2, [
+        {"name": "a", "version": "1.0-r0", "files": {"x": b"rebuilt"}},
+        {"name": "b", "version": "1.0-r0"}])
+    assert status == "held"
+    assert [f.kind for f in held.findings] == ["same-version-changed"]
     capsys.readouterr()
     assert cli.main(["status", "--env", str(env)]) == 0
     out = capsys.readouterr().out
@@ -964,6 +1326,7 @@ def test_status_says_when_a_hold_cannot_be_approved(tmp_path, cli, line,
             f"{held.fingerprint}\n"
             f"             nicht freigebbar\n") in out
     assert "tuxbox-release approve" not in out
+    assert "tuxbox-release renumber" not in out
 
 
 def test_status_shows_what_each_feed_store_holds(tmp_path, cli, line,

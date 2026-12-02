@@ -14,16 +14,17 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
-from .build import (build_machine, cleanup_tmpdir, container_name, free_gb,
-                    keep_mirrored_objects, remove_container)
+from .build import (build_machine, clean_recipes, cleanup_tmpdir,
+                    container_name, free_gb, keep_mirrored_objects,
+                    remove_container)
 from .collect import (MachineArtifacts, archive_release, collect_machine,
                       scan_build_log, write_sha256sums)
 from .config import Config, Machine
 from .feed import (collect_feed, feed_config_problem, feed_dest_path,
                    image_feed_url, verify_image_feed)
-from .feedguard import (Finding, GuardResult, evaluate, fingerprint,
-                        is_approvable, merge_highwater)
-from .feedindex import compare_versions, read_feed
+from .feedguard import (APPROVABLE, Finding, GuardResult, evaluate,
+                        fingerprint, is_approvable, merge_highwater)
+from .feedindex import compare_versions, ipk_manifest, read_feed
 from .feedpublish import (GenerationExists, RecordUnreadable,
                           published_feed, published_highwater,
                           published_line, require_new_generation,
@@ -794,16 +795,27 @@ def _linked_copy(tree: Path) -> Path:
     return copy
 
 
-def _held_by(cfg: Config, run: str, machine: str) -> bool:
-    """True when the state of run records that it held machine's feed."""
+def _held_entry(cfg: Config, run: str, machine: str) -> dict | None:
+    """machine's entry in the state of run when it records a held feed.
+
+    None when the state is missing, unreadable or records anything else.
+    """
     try:
         data = json.loads((cfg.state_dir / f"{run}.json")
                           .read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
     machines = data.get("machines") if isinstance(data, dict) else None
     entry = machines.get(machine) if isinstance(machines, dict) else None
-    return isinstance(entry, dict) and entry.get("feed") == "held"
+    if isinstance(entry, dict) and entry.get("feed") == "held":
+        return entry
+    return None
+
+
+def _tree_gone(machine: str, run: str) -> RuntimeError:
+    return RuntimeError(f"Feed {machine}: der angehaltene Stand des Laufs "
+                        f"{run} liegt nicht mehr vor; den naechsten Lauf "
+                        f"abwarten")
 
 
 def release_held(cfg: Config, machine: str, run: str, given: str,
@@ -829,10 +841,8 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
         raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
     tree = cfg.artifacts_dir / run / "feed" / machine
     if not tree.is_dir():
-        raise RuntimeError(f"Feed {machine}: der angehaltene Stand des Laufs "
-                           f"{run} liegt nicht mehr vor; den naechsten Lauf "
-                           f"abwarten")
-    if not _held_by(cfg, run, machine):
+        raise _tree_gone(machine, run)
+    if _held_entry(cfg, run, machine) is None:
         raise RuntimeError(f"Feed {machine}: der Lauf {run} hat den Feed "
                            f"dieser Maschine nicht angehalten")
     feed = read_feed(tree)
@@ -889,6 +899,87 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
         tree.parent.rmdir()
     except OSError:
         pass  # other machines' trees are still there
+
+
+#: An OE field that names a recipe bitbake can take on a shell line.
+_RECIPE = re.compile(r"[a-z0-9][a-z0-9+._-]*")
+
+
+def renumber_helps(kinds) -> bool:
+    """True when backwards is the only kind among kinds that is not approvable.
+
+    Such a hold waits for the packages to be built and numbered again.
+    """
+    return set(kinds) - APPROVABLE == {"backwards"}
+
+
+def renumber_held(cfg: Config, machine: str, run: str) -> tuple[str, ...]:
+    """Have the recipes whose packages run brought back lower built again.
+
+    A layer state that is taken back makes recipes' task hashes equal to
+    an earlier build's; the shared-state cache then hands out that
+    build's packages with their lower revision, and every run is held for
+    them as backwards. Dropping the recipes' cached objects makes the
+    next run build them again, and the PR service numbers that build
+    above every earlier one.
+
+    The state of run must record machine's feed as held with backwards
+    findings, and the tree the run kept must still be there: the recipe
+    of each backwards package is the OE field of its control data in that
+    tree. Nothing is uploaded and the feed store is not touched; the
+    run's state records the recipes as renumbered. Returns the recipes
+    sorted. Raises RuntimeError with the reason; nothing is started
+    unless every recipe is known.
+    """
+    if not is_build_id(run):
+        raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
+    target = next((m for m in cfg.machines if m.machine == machine), None)
+    if target is None:
+        raise RuntimeError(f"Maschine {machine} ist nicht konfiguriert")
+    if not (cfg.state_dir / f"{run}.json").is_file():
+        raise RuntimeError(f"Lauf {run} ist nicht aufgezeichnet")
+    entry = _held_entry(cfg, run, machine)
+    if entry is None:
+        raise RuntimeError(f"Feed {machine}: der Lauf {run} hat ihn nicht "
+                           f"angehalten")
+    findings = entry.get("findings")
+    if not isinstance(findings, list):
+        findings = []
+    packages = sorted({str(f.get("package", "")) for f in findings
+                       if isinstance(f, dict)
+                       and f.get("kind") == "backwards"})
+    if not packages:
+        raise RuntimeError(f'Feed {machine}: der Lauf {run} hat keinen Befund '
+                           f'"backwards"; eine neue Nummer hilft hier nicht')
+    tree = cfg.artifacts_dir / run / "feed" / machine
+    if not tree.is_dir():
+        raise _tree_gone(machine, run)
+    files = {name: tree / arch / package.filename
+             for arch, indexed in read_feed(tree).items()
+             for name, package in indexed.items()}
+    recipes = set()
+    for package in packages:
+        recipe = _recipe(files.get(package))
+        if not recipe:
+            raise RuntimeError(f"Feed {machine}: zu Paket {package} laesst "
+                               f"sich kein Rezept bestimmen")
+        recipes.add(recipe)
+    names = tuple(sorted(recipes))
+    log_path = cfg.runs_dir / run / f"renumber-{machine}.log"
+    if clean_recipes(cfg, target, names, log_path) != 0:
+        raise RuntimeError(f"Feed {machine}: das Verwerfen der gebauten "
+                           f"Staende ist gescheitert, siehe {log_path}")
+    update_run(cfg.state_dir, run, machine, renumbered=list(names))
+    return names
+
+
+def _recipe(path: Path | None) -> str:
+    """The recipe the OE field of the ipk at path names; "" if none."""
+    if path is None or not path.is_file():
+        return ""
+    control, _ = ipk_manifest(path, with_members=False)
+    recipe = control.get("OE", "")
+    return recipe if _RECIPE.fullmatch(recipe) else ""
 
 
 def _publish_generation(cfg: Config, machine: str, build_id: str,
@@ -1042,6 +1133,15 @@ def _held_issue(machine: str, build_id: str, result: GuardResult,
         lines.append(line)
     held_fp = result.fingerprint
     lines.append("")
+    if renumber_helps(f.kind for f in result.findings):
+        lines += [f"Die Befunde sind nicht freigebbar (Fingerabdruck "
+                  f"`{held_fp}`): die Pakete kommen mit einer niedrigeren "
+                  f"Revision aus dem Zwischenspeicher zurueck. Auf dem "
+                  f"Build-Host neu bauen und neu nummerieren lassen; der "
+                  f"naechste Lauf prueft den Stand dann neu:", "",
+                  f"    tuxbox-release renumber --machine {machine} "
+                  f"--run {build_id}"]
+        return "\n".join(lines)
     if not is_approvable(result.findings):
         lines.append(f"Die Befunde sind nicht freigebbar (Fingerabdruck "
                      f"`{held_fp}`): erst die Pakete korrigieren, dann neu "

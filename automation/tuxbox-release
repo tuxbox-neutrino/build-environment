@@ -14,6 +14,7 @@ from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import (deadman_message, mail_subject,
                                    send_mail)
 from tuxbox_release.runner import (install_signal_handlers, release_held,
+                                   renumber_held, renumber_helps,
                                    rollback_feed, run)
 from tuxbox_release.state import acquire_lock, is_build_id, last_state
 
@@ -68,6 +69,15 @@ def _parser() -> argparse.ArgumentParser:
                          help="the fingerprint the issue of the held feed "
                               "names")
 
+    renumber = commands.add_parser(
+        "renumber", parents=[common],
+        help="build and number the packages again that a held run brought "
+             "back with a lower revision")
+    renumber.add_argument("--machine", required=True)
+    renumber.add_argument("--run", required=True,
+                          help="build id of the run that held the feed, as "
+                               "its issue names it")
+
     rollback = commands.add_parser(
         "feed-rollback", parents=[common],
         help="publish an earlier generation of a machine's feed again")
@@ -88,8 +98,10 @@ def _unknown_machine(cfg: Config, machine: str) -> str:
 def _machine_line(machine: str, info: dict, build_id: str) -> str:
     """A machine of the newest run: build status, feed status, a hold.
 
-    A held machine gets a second line: the command that approves it, or
-    that its findings cannot be approved.
+    A held machine gets a second line: the command that approves it; when
+    backwards is the only kind that cannot be approved, the command that
+    has its packages built and numbered again, or that this was done;
+    otherwise that its findings cannot be approved.
     """
     line = f"  {machine:<10} {info.get('status', '?')}"
     if "feed" in info:
@@ -105,11 +117,18 @@ def _machine_line(machine: str, info: dict, build_id: str) -> str:
         kinds = {finding.get("kind") for finding in info.get("findings", [])
                  if isinstance(finding, dict)}
         if kinds <= APPROVABLE:
-            line += (f"\n{'':13}freigeben: tuxbox-release approve --machine "
-                     f"{machine} --run {build_id} --fingerprint "
-                     f"{info['fingerprint']}")
+            second = (f"freigeben: tuxbox-release approve --machine "
+                      f"{machine} --run {build_id} --fingerprint "
+                      f"{info['fingerprint']}")
+        elif isinstance(info.get("renumbered"), list):
+            second = (f"neu nummeriert ({len(info['renumbered'])} Rezepte), "
+                      f"naechsten Lauf abwarten")
+        elif renumber_helps(kinds):
+            second = (f"neu nummerieren: tuxbox-release renumber --machine "
+                      f"{machine} --run {build_id}")
         else:
-            line += f"\n{'':13}nicht freigebbar"
+            second = "nicht freigebbar"
+        line += f"\n{'':13}{second}"
     return line
 
 
@@ -154,13 +173,19 @@ def _status(cfg: Config) -> int:
     return 1 if state is None else 0
 
 
-def _approve(cfg: Config, machine: str, run: str, given: str) -> int:
-    """Publish the held tree of run for machine under the run lock."""
-    fingerprint = given.lower()
+def _held_run_problem(cfg: Config, machine: str, run: str) -> str:
+    """Error text when machine or the run that held it is wrong, else ""."""
     problem = _unknown_machine(cfg, machine)
     if not problem and not is_build_id(run):
         problem = (f"Lauf {run!r} ist keine Build-Kennung wie "
                    f"20261202T030000Z")
+    return problem
+
+
+def _approve(cfg: Config, machine: str, run: str, given: str) -> int:
+    """Publish the held tree of run for machine under the run lock."""
+    fingerprint = given.lower()
+    problem = _held_run_problem(cfg, machine, run)
     if not problem and not is_fingerprint(fingerprint):
         problem = f"Fingerabdruck {given!r} hat nicht 12 Hex-Zeichen"
     if problem:
@@ -180,6 +205,28 @@ def _approve(cfg: Config, machine: str, run: str, given: str) -> int:
         return 1
     print(f"Feed von {machine} freigegeben: der Stand des Laufs {run} ist "
           f"online.")
+    return 0
+
+
+def _renumber(cfg: Config, machine: str, run: str) -> int:
+    """Have the packages run held as backwards built again, under the lock."""
+    problem = _held_run_problem(cfg, machine, run)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    problem = feed_config_problem(cfg)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 1
+    install_signal_handlers()
+    try:
+        with acquire_lock(cfg.state_dir):
+            recipes = renumber_held(cfg, machine, run)
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(f"Fuer {machine} werden beim naechsten Lauf neu gebaut und neu "
+          f"nummeriert: {', '.join(recipes)}")
     return 0
 
 
@@ -238,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
         return _status(cfg)
     if args.command == "approve":
         return _approve(cfg, args.machine, args.run, args.fingerprint)
+    if args.command == "renumber":
+        return _renumber(cfg, args.machine, args.run)
     if args.command == "feed-rollback":
         return _feed_rollback(cfg, args.machine, args.generation)
     return _deadman(cfg)

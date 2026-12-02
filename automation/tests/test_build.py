@@ -4,9 +4,10 @@ from pathlib import Path
 import pytest
 
 from tuxbox_release.build import (container_command, cleanup_tmpdir,
-                                  build_machine, mirror_is_usable,
-                                  mounted_types, mounted_type,
-                                  keep_mirrored_objects, remove_container)
+                                  build_machine, clean_recipes,
+                                  mirror_is_usable, mounted_types,
+                                  mounted_type, keep_mirrored_objects,
+                                  remove_container)
 from tuxbox_release.config import Config, Machine
 
 
@@ -430,3 +431,72 @@ def test_persist_dir_exists_before_docker_starts(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     build_machine(cfg, Machine("hd51", "mutant51"), tmp_path / "hd51.log")
     assert seen["persist_existed"]
+
+
+# --- dropping the cached objects of recipes --------------------------------
+
+FEED_URL = "https://feed.example.org/ipk/4.0/hd51"
+CLEAN_LINE = ("cd /work && source poky/oe-init-build-env /work/builds/hd51 "
+              "> /dev/null && bitbake -c cleansstate alpha zeta")
+
+
+def _cleaning_config(tmp_path: Path) -> Config:
+    """A configuration whose hd51 has a build configuration on the host."""
+    import dataclasses
+    cfg = dataclasses.replace(_local_config(tmp_path),
+                              feed_base_url="https://feed.example.org/ipk",
+                              feed_line="4.0", pr_authority="a1")
+    conf = cfg.checkout / "builds" / "hd51" / "conf"
+    conf.mkdir(parents=True)
+    (conf / "local.conf").write_text("")
+    return cfg
+
+
+def test_cleaning_runs_in_the_container_of_a_build(tmp_path, monkeypatch):
+    cfg = _cleaning_config(tmp_path)
+    machine = Machine("hd51", "mutant51")
+    calls = _docker(monkeypatch, left="")
+    assert clean_recipes(cfg, machine, ("alpha", "zeta"),
+                         tmp_path / "runs" / "renumber-hd51.log") == 0
+    # A leftover container goes first, as before a build.
+    assert [cmd[:2] for cmd in calls] == [["docker", "rm"], ["docker", "ps"],
+                                          ["docker", "run"]]
+    build = container_command(cfg, machine, feed_url=FEED_URL)
+    assert calls[-1][:-1] == build[:-1]
+    assert calls[-1][-1] == CLEAN_LINE
+    assert (tmp_path / "runs" / "renumber-hd51.log").is_file()
+    assert not (cfg.tmp_root / "tmp-hd51").exists()
+
+
+def test_a_failed_cleaning_returns_its_status_and_drops_the_tmpdir(
+        tmp_path, monkeypatch):
+    cfg = _cleaning_config(tmp_path)
+
+    def fake_run(cmd, **kwargs):
+        rc = 3 if cmd[:2] == ["docker", "run"] else 0
+        return subprocess.CompletedProcess(cmd, rc, "", "")
+    monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
+    assert clean_recipes(cfg, Machine("hd51", "mutant51"), ("alpha",),
+                         tmp_path / "clean.log") == 3
+    assert not (cfg.tmp_root / "tmp-hd51").exists()
+
+
+def test_an_interrupted_cleaning_takes_its_container_with_it(tmp_path,
+                                                             monkeypatch):
+    cfg = _cleaning_config(tmp_path)
+    calls: list = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "run"]:
+            assert (cfg.tmp_root / "tmp-hd51").is_dir()
+            raise RuntimeError("SIGTERM erhalten, Lauf abgebrochen")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
+    with pytest.raises(RuntimeError, match="SIGTERM"):
+        clean_recipes(cfg, Machine("hd51", "mutant51"), ("alpha",),
+                      tmp_path / "clean.log")
+    assert [cmd[:2] for cmd in calls] == [["docker", "rm"], ["docker", "ps"],
+                                          ["docker", "run"], ["docker", "rm"],
+                                          ["docker", "ps"]]
+    assert not (cfg.tmp_root / "tmp-hd51").exists()

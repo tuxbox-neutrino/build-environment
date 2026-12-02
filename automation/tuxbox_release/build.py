@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 
 from .config import Config, Machine
+from .feed import image_feed_url
+
 
 def mounted_types(proc_mounts: str) -> dict[str, str]:
     """Mount point -> filesystem type, as /proc/mounts spells it."""
@@ -84,7 +86,6 @@ def container_command(cfg: Config, machine: Machine, feed_url: str = "") -> list
     cli.py bakes in its own address, which inside the container is the
     container's.
     """
-    tmpdir = cfg.tmp_root / f"tmp-{machine.machine}"
     distro_type = "release" if cfg.channel == "release" else "development"
     inner = (
         "./cli.py build "
@@ -93,7 +94,17 @@ def container_command(cfg: Config, machine: Machine, feed_url: str = "") -> list
         "--distro tuxbox "
         f"--distro-type {distro_type}"
     )
+    return _container(cfg, machine, inner, feed_url)
 
+
+def _container(cfg: Config, machine: Machine, inner: str,
+               feed_url: str) -> list[str]:
+    """docker run of the shell line inner in machine's build container.
+
+    Mounts, environment, name and image are those of the machine's build,
+    whatever inner does.
+    """
+    tmpdir = cfg.tmp_root / f"tmp-{machine.machine}"
     mounts = [
         f"{cfg.checkout}:/work",
         f"{cfg.work_root / 'downloads'}:/work/downloads",
@@ -130,6 +141,13 @@ def container_command(cfg: Config, machine: Machine, feed_url: str = "") -> list
 def build_machine(cfg: Config, machine: Machine, log_path: Path,
                   feed_url: str = "") -> int:
     """Build one machine, streaming everything into log_path."""
+    return _run_container(cfg, machine,
+                          container_command(cfg, machine, feed_url), log_path)
+
+
+def _run_container(cfg: Config, machine: Machine, command: list[str],
+                   log_path: Path) -> int:
+    """Run command, a docker run of machine's container, into log_path."""
     (cfg.tmp_root / f"tmp-{machine.machine}").mkdir(parents=True, exist_ok=True)
     # Create the bind-mount target ourselves. Docker would create a missing
     # one too, but the daemon runs as root - and cli.py, running as the build
@@ -142,8 +160,7 @@ def build_machine(cfg: Config, machine: Machine, log_path: Path,
     try:
         with log_path.open("wb") as log:
             process = subprocess.run(
-                container_command(cfg, machine, feed_url),
-                stdout=log, stderr=subprocess.STDOUT, check=False,
+                command, stdout=log, stderr=subprocess.STDOUT, check=False,
             )
     except BaseException:
         # The container belongs to the docker daemon, not to this process:
@@ -152,6 +169,35 @@ def build_machine(cfg: Config, machine: Machine, log_path: Path,
         remove_container(machine)
         raise
     return process.returncode
+
+
+def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
+                  ) -> int:
+    """Drop the shared-state objects of recipes for machine; bitbake's status.
+
+    "bitbake -c cleansstate" runs in the machine's build container, with
+    the mounts and environment of its build, against the build
+    configuration the host already has: regenerating it here could change
+    what the next run builds. Without that configuration, or while a
+    leftover container of the machine stays, RuntimeError is raised and
+    nothing is started. The container is removed when the call is
+    interrupted, and the machine's TMPDIR is dropped afterwards in any
+    case. Each recipe must be safe on a shell line.
+    """
+    name = machine.machine
+    if not (cfg.checkout / "builds" / name / "conf" / "local.conf").is_file():
+        raise RuntimeError(f"Feed {name}: fuer diese Maschine gibt es noch "
+                           f"keine Baukonfiguration")
+    if not remove_container(machine):
+        raise RuntimeError(f"Container {container_name(machine)} laeuft noch "
+                           f"und liess sich nicht entfernen")
+    inner = (f"cd /work && source poky/oe-init-build-env /work/builds/{name} "
+             f"> /dev/null && bitbake -c cleansstate {' '.join(recipes)}")
+    command = _container(cfg, machine, inner, image_feed_url(cfg, name))
+    try:
+        return _run_container(cfg, machine, command, log_path)
+    finally:
+        cleanup_tmpdir(cfg, machine)
 
 
 def remove_container(machine: Machine) -> bool:

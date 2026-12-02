@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 from .config import Config, Machine
 from .feed import image_feed_url
+
+#: A recipe name that bitbake takes and a shell line cannot misread.
+RECIPE = re.compile(r"[a-z0-9][a-z0-9+._-]*")
 
 
 def mounted_types(proc_mounts: str) -> dict[str, str]:
@@ -167,13 +171,21 @@ def _container(cfg: Config, machine: Machine, inner: str,
 def build_machine(cfg: Config, machine: Machine, log_path: Path,
                   feed_url: str = "") -> int:
     """Build one machine, streaming everything into log_path."""
-    return _run_container(cfg, machine,
-                          container_command(cfg, machine, feed_url), log_path)
+    _prepare_mounts(cfg, machine, log_path)
+    try:
+        return _run_logged(container_command(cfg, machine, feed_url),
+                           log_path)
+    except BaseException:
+        # The container belongs to the docker daemon, not to this process:
+        # abandoning it would leave a Yocto build running unattended,
+        # writing to the SSD that the next run wants to use.
+        remove_container(cfg, machine)
+        raise
 
 
-def _run_container(cfg: Config, machine: Machine, command: list[str],
-                   log_path: Path) -> int:
-    """Run command, a docker run of machine's container, into log_path."""
+def _prepare_mounts(cfg: Config, machine: Machine, log_path: Path) -> None:
+    """Create the mount sources of machine's container and log_path's
+    directory."""
     tmp_dir(cfg, machine).mkdir(parents=True, exist_ok=True)
     # Create the bind-mount target ourselves. Docker would create a missing
     # one too, but the daemon runs as root - and cli.py, running as the build
@@ -183,17 +195,14 @@ def _run_container(cfg: Config, machine: Machine, command: list[str],
         # Same reason: docker would create a missing source as root.
         cfg.persist_dir.mkdir(parents=True, exist_ok=True)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with log_path.open("wb") as log:
-            process = subprocess.run(
-                command, stdout=log, stderr=subprocess.STDOUT, check=False,
-            )
-    except BaseException:
-        # The container belongs to the docker daemon, not to this process:
-        # abandoning it would leave a Yocto build running unattended,
-        # writing to the SSD that the next run wants to use.
-        remove_container(cfg, machine)
-        raise
+
+
+def _run_logged(command: list[str], log_path: Path) -> int:
+    """Run command with its output in log_path; its exit status."""
+    with log_path.open("wb") as log:
+        process = subprocess.run(
+            command, stdout=log, stderr=subprocess.STDOUT, check=False,
+        )
     return process.returncode
 
 
@@ -204,13 +213,22 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
     "bitbake -c cleansstate" runs in the machine's build container, with
     the mounts and environment of its build, against the build
     configuration the host already has: regenerating it here could change
-    what the next run builds. Without that configuration, or while a
-    leftover container of the machine stays, RuntimeError is raised and
-    nothing is started. The container is removed when the call is
-    interrupted, and the machine's TMPDIR is dropped afterwards in any
-    case. Each recipe must be safe on a shell line.
+    what the next run builds. Without recipes, with one that RECIPE does
+    not take, without that configuration, or while a leftover container
+    of the machine stays, RuntimeError is raised and nothing is started.
+    The machine's TMPDIR is dropped once the call returns, whatever its
+    status. An interrupted call removes the container, and drops the
+    TMPDIR only when the container is gone, as a run does.
     """
     name = machine.machine
+    recipes = tuple(recipes)
+    if not recipes:
+        raise RuntimeError(f"Feed {name}: keine Rezepte zum Verwerfen "
+                           f"angegeben")
+    for recipe in recipes:
+        if not (isinstance(recipe, str) and RECIPE.fullmatch(recipe)):
+            raise RuntimeError(f"Feed {name}: Rezeptname {recipe!r} ist "
+                               f"ungueltig")
     if not (cfg.checkout / "builds" / name / "conf" / "local.conf").is_file():
         raise RuntimeError(f"Feed {name}: fuer diese Maschine gibt es noch "
                            f"keine Baukonfiguration")
@@ -220,10 +238,16 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
     inner = (f"cd /work && source poky/oe-init-build-env /work/builds/{name} "
              f"> /dev/null && bitbake -c cleansstate {' '.join(recipes)}")
     command = _container(cfg, machine, inner, image_feed_url(cfg, name))
+    _prepare_mounts(cfg, machine, log_path)
     try:
-        return _run_container(cfg, machine, command, log_path)
-    finally:
-        cleanup_tmpdir(cfg, machine)
+        status = _run_logged(command, log_path)
+    except BaseException:
+        # A container that stays may still work in the TMPDIR.
+        if remove_container(cfg, machine):
+            cleanup_tmpdir(cfg, machine)
+        raise
+    cleanup_tmpdir(cfg, machine)
+    return status
 
 
 def remove_container(cfg: Config, machine: Machine) -> bool:

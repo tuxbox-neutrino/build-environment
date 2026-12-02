@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
-from .build import (build_machine, clean_recipes, cleanup_tmpdir,
+from .build import (RECIPE, build_machine, clean_recipes, cleanup_tmpdir,
                     container_name, free_gb, keep_mirrored_objects,
                     remove_container)
 from .collect import (MachineArtifacts, archive_release, collect_machine,
@@ -23,7 +23,8 @@ from .config import Config, Machine
 from .feed import (collect_feed, feed_config_problem, feed_dest_path,
                    image_feed_url, verify_image_feed)
 from .feedguard import (APPROVABLE, Finding, GuardResult, evaluate,
-                        fingerprint, is_approvable, merge_highwater)
+                        fingerprint, is_approvable, is_kernel_image,
+                        merge_highwater)
 from .feedindex import compare_versions, ipk_manifest, read_feed
 from .feedpublish import (GenerationExists, RecordUnreadable,
                           published_feed, published_highwater,
@@ -833,8 +834,9 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     packages marked gone and a rollback hold ended. The tree is published
     from a linked copy, so a failed attempt leaves it as built for the
     next one. Raises RuntimeError with the reason when nothing is
-    published; when an earlier attempt already uploaded generation run,
-    the run's state records the machine as spent first.
+    published. When the run can never be approved, because its findings
+    changed or an earlier attempt already uploaded generation run, the
+    run's state records the machine as spent first.
 
     Once the pointer serves it, the run's state records the machine as
     released and approved, the tree is removed, and so are the feed
@@ -871,6 +873,7 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
     if result.fingerprint != given and isinstance(recorded, str) and recorded:
         # The run's issue named other findings than the guard finds now;
         # the operator has to see the new ones, which the next run reports.
+        _mark_spent(cfg, run, machine)
         raise RuntimeError(f"Feed {machine}: die Befunde haben sich seit dem "
                            f"Lauf {run} geaendert; nichts freigegeben, den "
                            f"naechsten Lauf abwarten")
@@ -889,11 +892,8 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
                             new_table, result.kernel_digest)
     except GenerationExists:
         # An earlier attempt got as far as the upload; the run id cannot
-        # be used again, which status shows from now on.
-        try:
-            update_run(cfg.state_dir, run, machine, spent=True)
-        except (KeyError, TypeError, ValueError, OSError):
-            pass  # the refusal below says it as well
+        # be used again.
+        _mark_spent(cfg, run, machine)
         raise RuntimeError(f"Feed {machine}: die Generation {run} liegt nach "
                            f"einem abgebrochenen Versuch schon auf dem "
                            f"Server; den naechsten Lauf abwarten") from None
@@ -925,8 +925,16 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
             return  # other machines' trees or the run's images are there
 
 
-#: An OE field that names a recipe bitbake can take on a shell line.
-_RECIPE = re.compile(r"[a-z0-9][a-z0-9+._-]*")
+def _mark_spent(cfg: Config, run: str, machine: str) -> None:
+    """Record in the state of run that machine's hold can no longer be
+    approved, so status stops naming the command.
+
+    Best effort: the refusal that follows says the same.
+    """
+    try:
+        update_run(cfg.state_dir, run, machine, spent=True)
+    except (KeyError, TypeError, ValueError, OSError):
+        pass
 
 
 def renumber_helps(kinds) -> bool:
@@ -937,7 +945,8 @@ def renumber_helps(kinds) -> bool:
     return set(kinds) - APPROVABLE == {"backwards"}
 
 
-def renumber_held(cfg: Config, machine: str, run: str) -> tuple[str, ...]:
+def renumber_held(cfg: Config, machine: str, run: str,
+                  allow_kernel: bool = False) -> tuple[str, ...]:
     """Have the recipes whose packages run brought back lower built again.
 
     A layer state that is taken back makes recipes' task hashes equal to
@@ -950,10 +959,14 @@ def renumber_held(cfg: Config, machine: str, run: str) -> tuple[str, ...]:
     The state of run must record machine's feed as held with backwards
     findings, and the tree the run kept must still be there: the recipe
     of each backwards package is the OE field of its control data in that
-    tree. Nothing is uploaded and the feed store is not touched; the
-    run's state records the recipes as renumbered. Returns the recipes
-    sorted. Raises RuntimeError with the reason; nothing is started
-    unless every recipe is known.
+    tree. A recipe that ships the kernel image is cleaned only with
+    allow_kernel: its new build may differ from the image the line
+    started with, and the guard would then hold every later run for a
+    changed kernel image, which cannot be approved in this line. Nothing
+    is uploaded and the feed store is not touched; the run's state
+    records the recipes as renumbered. Returns the recipes sorted. Raises
+    RuntimeError with the reason; nothing is started unless every recipe
+    is known and allowed.
     """
     if not is_build_id(run):
         raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
@@ -981,14 +994,22 @@ def renumber_held(cfg: Config, machine: str, run: str) -> tuple[str, ...]:
     files = {name: tree / arch / package.filename
              for arch, indexed in read_feed(tree).items()
              for name, package in indexed.items()}
-    recipes = set()
+    recipes = {}
     for package in packages:
         recipe = _recipe(files.get(package))
         if not recipe:
             raise RuntimeError(f"Feed {machine}: zu Paket {package} laesst "
                                f"sich kein Rezept bestimmen")
-        recipes.add(recipe)
-    names = tuple(sorted(recipes))
+        recipes[package] = recipe
+    kernel = [recipes[package] for package in packages
+              if is_kernel_image(package)]
+    if kernel and not allow_kernel:
+        raise RuntimeError(f"Feed {machine}: {kernel[0]} liefert das "
+                           f"Kernel-Abbild; ein neuer Bau kann von dem der "
+                           f"Linie abweichen und waere dann in dieser Linie "
+                           f"nicht veroeffentlichbar. Mit --allow-kernel "
+                           f"trotzdem neu bauen lassen")
+    names = tuple(sorted(set(recipes.values())))
     log_path = cfg.runs_dir / run / f"renumber-{machine}.log"
     if clean_recipes(cfg, target, names, log_path) != 0:
         raise RuntimeError(f"Feed {machine}: das Verwerfen der gebauten "
@@ -1003,7 +1024,7 @@ def _recipe(path: Path | None) -> str:
         return ""
     control, _ = ipk_manifest(path, with_members=False)
     recipe = control.get("OE", "")
-    return recipe if _RECIPE.fullmatch(recipe) else ""
+    return recipe if RECIPE.fullmatch(recipe) else ""
 
 
 def _publish_generation(cfg: Config, machine: str, build_id: str,
@@ -1159,12 +1180,16 @@ def _held_issue(machine: str, build_id: str, result: GuardResult,
     lines.append("")
     if renumber_helps(f.kind for f in result.findings):
         lines += [f"Die Befunde sind nicht freigebbar (Fingerabdruck "
-                  f"`{held_fp}`): die Pakete kommen mit einer niedrigeren "
-                  f"Revision aus dem Zwischenspeicher zurueck. Auf dem "
-                  f"Build-Host neu bauen und neu nummerieren lassen; der "
-                  f"naechste Lauf prueft den Stand dann neu:", "",
+                  f"`{held_fp}`). Kommen die Pakete nach einem "
+                  f"zurueckgenommenen Layer-Stand mit ihrer alten Revision "
+                  f"aus dem Zwischenspeicher, auf dem Build-Host neu bauen "
+                  f"und neu nummerieren lassen; der naechste Lauf prueft den "
+                  f"Stand dann neu:", "",
                   f"    tuxbox-release renumber --machine {machine} "
-                  f"--run {build_id}"]
+                  f"--run {build_id}", "",
+                  "Ist dagegen die Version selbst niedriger als die "
+                  "veroeffentlichte, hilft das nicht: dann im Rezept die "
+                  "Epoche (PE) anheben."]
         return "\n".join(lines)
     if not is_approvable(result.findings):
         lines.append(f"Die Befunde sind nicht freigebbar (Fingerabdruck "

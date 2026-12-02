@@ -77,6 +77,9 @@ def _parser() -> argparse.ArgumentParser:
     renumber.add_argument("--run", required=True,
                           help="build id of the run that held the feed, as "
                                "its issue names it")
+    renumber.add_argument("--allow-kernel", action="store_true",
+                          help="also rebuild the recipe that ships the "
+                               "kernel image")
 
     rollback = commands.add_parser(
         "feed-rollback", parents=[common],
@@ -98,8 +101,8 @@ def _unknown_machine(cfg: Config, machine: str) -> str:
 def _machine_line(machine: str, info: dict, build_id: str) -> str:
     """A machine of the newest run: build status, feed status, a hold.
 
-    A held machine gets a second line: the command that approves it, or
-    that an attempt already used the run up; when backwards is the only
+    A held machine gets a second line: that an attempt already used the
+    run up, or the command that approves it; when backwards is the only
     kind that cannot be approved, the command that has its packages built
     and numbered again, or that this was done; otherwise that its
     findings cannot be approved.
@@ -123,12 +126,14 @@ def _machine_line(machine: str, info: dict, build_id: str) -> str:
             second = (f"freigeben: tuxbox-release approve --machine "
                       f"{machine} --run {build_id} --fingerprint "
                       f"{info['fingerprint']}")
-        elif isinstance(info.get("renumbered"), list):
-            second = (f"neu nummeriert (Rezepte: "
-                      f"{len(info['renumbered'])}), naechsten Lauf abwarten")
         elif renumber_helps(kinds):
-            second = (f"neu nummerieren: tuxbox-release renumber --machine "
-                      f"{machine} --run {build_id}")
+            if isinstance(info.get("renumbered"), list):
+                second = (f"neu nummeriert (Rezepte: "
+                          f"{len(info['renumbered'])}), naechsten Lauf "
+                          f"abwarten")
+            else:
+                second = (f"neu nummerieren: tuxbox-release renumber "
+                          f"--machine {machine} --run {build_id}")
         else:
             second = "nicht freigebbar"
         line += f"\n{'':13}{second}"
@@ -211,7 +216,8 @@ def _approve(cfg: Config, machine: str, run: str, given: str) -> int:
     return 0
 
 
-def _renumber(cfg: Config, machine: str, run: str) -> int:
+def _renumber(cfg: Config, machine: str, run: str,
+              allow_kernel: bool = False) -> int:
     """Have the packages run held as backwards built again, under the lock."""
     problem = _held_run_problem(cfg, machine, run)
     if problem:
@@ -224,7 +230,8 @@ def _renumber(cfg: Config, machine: str, run: str) -> int:
     install_signal_handlers()
     try:
         with acquire_lock(cfg.state_dir):
-            recipes = renumber_held(cfg, machine, run)
+            recipes = renumber_held(cfg, machine, run,
+                                    allow_kernel=allow_kernel)
     except (RuntimeError, OSError, ValueError) as exc:
         print(exc, file=sys.stderr)
         return 1
@@ -289,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "approve":
         return _approve(cfg, args.machine, args.run, args.fingerprint)
     if args.command == "renumber":
-        return _renumber(cfg, args.machine, args.run)
+        return _renumber(cfg, args.machine, args.run, args.allow_kernel)
     if args.command == "feed-rollback":
         return _feed_rollback(cfg, args.machine, args.generation)
     return _deadman(cfg)

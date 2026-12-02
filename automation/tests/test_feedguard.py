@@ -11,8 +11,9 @@ from tuxbox_release.feedguard import (APPROVABLE, META_PACKAGE, REMOVAL_LIST,
                                       REMOVAL_COMPANION_SUFFIXES, Change,
                                       Finding, evaluate, fingerprint,
                                       is_approvable, is_fingerprint,
-                                      is_removed, kernel_image_digest,
-                                      merge_highwater, removal_list)
+                                      is_kernel_image, is_removed,
+                                      kernel_image_digest, merge_highwater,
+                                      removal_list)
 from tuxbox_release.feedindex import read_feed
 
 ARCH = "cortexa15hf-neon-vfpv4"
@@ -325,6 +326,14 @@ def test_the_kernel_digest_follows_content_not_version(tmp_path):
     old = make_feed(tmp_path / "old", KERNEL_OLD)
     result = _evaluate(old, _table(first), kernel_baseline=digest)
     assert result.findings == ()
+
+
+@pytest.mark.parametrize("name, kernel", [
+    ("kernel-image", True), (ZIMAGE, True), ("kernel-image-uimage", True),
+    ("kernel-module-dvb-core", False), ("kernel", False),
+    ("linux-kernel-image", False), ("kernelimage", False)])
+def test_the_kernel_image_packages_are_those_the_digest_covers(name, kernel):
+    assert is_kernel_image(name) is kernel
 
 
 def test_a_feed_without_a_kernel_image_has_no_digest(tmp_path):

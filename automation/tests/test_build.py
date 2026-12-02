@@ -474,7 +474,6 @@ def test_without_a_feed_no_address_is_set():
 
 
 def test_pr_service_is_handed_into_the_container_when_configured():
-    import dataclasses
     cfg = dataclasses.replace(make_config(), pr_authority="a1")
     cmd = container_command(cfg, Machine("hd51", "mutant51"))
     joined = " ".join(cmd)
@@ -491,7 +490,6 @@ def test_pr_service_stays_out_of_the_container_without_authority():
 
 
 def test_persist_dir_exists_before_docker_starts(tmp_path, monkeypatch):
-    import dataclasses
     cfg = dataclasses.replace(
         make_config(), work_root=tmp_path / "work", tmp_root=tmp_path / "tmp",
         pr_authority="a1", mirrors=())
@@ -515,7 +513,6 @@ CLEAN_LINE = ("cd /work && source poky/oe-init-build-env /work/builds/hd51 "
 
 def _cleaning_config(tmp_path: Path) -> Config:
     """A configuration whose hd51 has a build configuration on the host."""
-    import dataclasses
     cfg = dataclasses.replace(_local_config(tmp_path),
                               feed_base_url="https://feed.example.org/ipk",
                               feed_line="4.0", pr_authority="a1")
@@ -573,3 +570,44 @@ def test_an_interrupted_cleaning_takes_its_container_with_it(tmp_path,
                                           ["docker", "run"], ["docker", "rm"],
                                           ["docker", "ps"]]
     assert not tmp_dir(cfg, Machine("hd51", "mutant51")).exists()
+
+
+def test_an_interrupted_cleaning_keeps_the_tmpdir_of_a_container_that_stays(
+        tmp_path, monkeypatch):
+    # As in a run: a container that could not be removed may still be
+    # building in the machine's TMPDIR.
+    cfg = _cleaning_config(tmp_path)
+    machine = Machine("hd51", "mutant51")
+    started = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "run"]:
+            started.append(cmd)
+            (tmp_dir(cfg, machine) / "work").mkdir()
+            raise RuntimeError("SIGTERM erhalten, Lauf abgebrochen")
+        left = "3f2a1b\n" if started and cmd[:2] == ["docker", "ps"] else ""
+        return subprocess.CompletedProcess(cmd, 0, left, "")
+    monkeypatch.setattr("tuxbox_release.build.subprocess.run", fake_run)
+    with pytest.raises(RuntimeError, match="SIGTERM"):
+        clean_recipes(cfg, machine, ("alpha",), tmp_path / "clean.log")
+    assert started
+    assert (tmp_dir(cfg, machine) / "work").is_dir()
+
+
+@pytest.mark.parametrize("recipes, says", [
+    ((), "keine Rezepte"),
+    (("alpha", "be ta"), "'be ta'"),
+    (("alpha;reboot",), "'alpha;reboot'"),
+    (("Alpha",), "'Alpha'"),
+    (("-alpha",), "'-alpha'"),
+    (("",), "''")])
+def test_cleaning_refuses_recipes_unfit_for_the_shell_line(
+        tmp_path, monkeypatch, recipes, says):
+    cfg = _cleaning_config(tmp_path)
+    calls = _docker(monkeypatch, left="")
+    with pytest.raises(RuntimeError, match=f"^Feed hd51: .*{says}"):
+        clean_recipes(cfg, Machine("hd51", "mutant51"), recipes,
+                      tmp_path / "clean.log")
+    assert calls == []
+    assert not tmp_dir(cfg, Machine("hd51", "mutant51")).exists()
+    assert not (tmp_path / "clean.log").exists()

@@ -436,6 +436,45 @@ def test_approve_refuses_findings_changed_by_a_later_release(tmp_path, cli,
              CHANGED.format(run=ID2))
 
 
+def test_the_recorded_fingerprint_is_compared_before_the_guard_runs(
+        tmp_path, cli, line, capsys, monkeypatch):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+
+    def unread(*args, **kwargs):
+        raise AssertionError("the guard ran before the fingerprint check")
+    for name in ("_guard", "evaluate", "read_feed"):
+        monkeypatch.setattr(f"tuxbox_release.runner.{name}", unread)
+    _refused(cli, env, line, capsys, ID2, FP,
+             f"Feed hd51: der Fingerabdruck passt nicht zu Lauf {ID2} (dort "
+             f"{held.fingerprint}); nichts freigegeben")
+
+
+def test_status_no_longer_names_approve_for_a_run_whose_findings_changed(
+        tmp_path, cli, line, capsys):
+    env = _env(tmp_path)
+    held = _held(tmp_path, env, b=False)
+    # A release that records no run state changes the findings; ID2 stays
+    # the newest run status shows.
+    source = make_feed(_tree_of(env, ID3), {"all": [
+        {"name": name, "version": "1.0-r0"} for name in ("a", "b", "c")]})
+    assert runner.release_feed(_cfg(env), "hd51", ID3, source,
+                               DAY)[0] == "released"
+    capsys.readouterr()
+    assert cli.main(["status", "--env", str(env)]) == 0
+    assert (f"freigeben: tuxbox-release approve --machine hd51 --run {ID2} "
+            in capsys.readouterr().out)
+
+    assert _approve(cli, env, ID2, held.fingerprint) == 1
+    assert capsys.readouterr().err == CHANGED.format(run=ID2) + "\n"
+    assert _entry(env, ID2)["spent"] is True
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert (f"Fingerabdruck {held.fingerprint}\n"
+            f"             Lauf verbraucht, naechsten Lauf abwarten\n") in out
+    assert "tuxbox-release approve" not in out
+
+
 def test_a_run_whose_findings_changed_can_no_longer_be_approved(
         tmp_path, cli, line, capsys):
     # Neither the recorded fingerprint nor the one the findings have now
@@ -715,6 +754,51 @@ def _entry(env: Path, run: str, machine: str = "hd51") -> dict:
                       )["machines"][machine]
 
 
+KERNEL_PACKAGE = "kernel-image-zimage-4.10.12"
+
+
+def _kernel_backwards(env: Path) -> None:
+    """ID1 releases the kernel image of recipe linux-hd51 and a of recipe
+    zeta at 2.0-r0; ID2 brings both back at 1.0-r0 and is held."""
+    def packages(version: str) -> list[dict]:
+        return [{"name": KERNEL_PACKAGE, "version": version,
+                 "oe": "linux-hd51"},
+                {"name": "a", "version": version, "oe": "zeta"}]
+    assert _release_packages(env, ID1, packages("2.0-r0"))[0] == "released"
+    status, result = _release_packages(env, ID2, packages("1.0-r0"))
+    assert status == "held"
+    assert {f.kind for f in result.findings} == {"backwards"}
+
+
+def test_renumber_leaves_the_kernel_recipe_alone_unless_allowed(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _kernel_backwards(env)
+    before = _entry(env, ID2)
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      "Feed hd51: linux-hd51 liefert das Kernel-Abbild; ein "
+                      "neuer Bau kann von dem der Linie abweichen und waere "
+                      "dann in dieser Linie nicht veroeffentlichbar. Mit "
+                      "--allow-kernel trotzdem neu bauen lassen")
+    assert docker.calls == []
+    assert _entry(env, ID2) == before
+
+
+def test_renumber_rebuilds_the_kernel_recipe_when_allowed(
+        tmp_path, cli, line, docker, capsys):
+    env = _renumber_env(tmp_path)
+    _kernel_backwards(env)
+    capsys.readouterr()
+    assert cli.main(["renumber", "--env", str(env), "--machine", "hd51",
+                     "--run", ID2, "--allow-kernel"]) == 0
+    assert capsys.readouterr().out == (
+        "Fuer hd51 werden beim naechsten Lauf neu gebaut und neu "
+        "nummeriert: linux-hd51, zeta\n")
+    [run] = [cmd for cmd in docker.calls if cmd[:2] == ["docker", "run"]]
+    assert run[-1].endswith(" && bitbake -c cleansstate linux-hd51 zeta")
+    assert _entry(env, ID2)["renumbered"] == ["linux-hd51", "zeta"]
+
+
 def test_renumber_help_names_its_options():
     listing = subprocess.run([sys.executable, str(SCRIPT), "--help"],
                              capture_output=True, text=True, check=True)
@@ -724,8 +808,10 @@ def test_renumber_help_names_its_options():
     result = subprocess.run([sys.executable, str(SCRIPT), "renumber",
                              "--help"],
                             capture_output=True, text=True, check=True)
-    for option in ("--machine", "--run", "--env"):
+    for option in ("--machine", "--run", "--env", "--allow-kernel"):
         assert option in result.stdout
+    assert ("--allow-kernel also rebuild the recipe that ships the kernel "
+            "image") in " ".join(result.stdout.split())
 
 
 def test_renumber_drops_the_cached_objects_of_the_backwards_recipes(
@@ -872,9 +958,14 @@ def test_renumber_refuses_while_a_leftover_container_stays(
     docker.left = "3f2a1b\n"
     name = container_name(_cfg(env), Machine("hd51", "hd51"))
     assert name.startswith("tuxbox-build-hd51-")
+    # The container may still be building there.
+    work = tmp_dir(_cfg(env), Machine("hd51", "hd51")) / "work"
+    work.mkdir(parents=True)
+    (work / "stamp").write_text("busy")
     _renumber_refused(cli, env, docker, capsys, ID2,
                       f"Container {name} laeuft noch und liess sich nicht "
                       f"entfernen")
+    assert (work / "stamp").read_text() == "busy"
 
 
 def test_renumber_waits_for_a_running_build(tmp_path, cli, line, docker,
@@ -919,11 +1010,15 @@ def _held_with(*kinds: str) -> GuardResult:
                        removed=frozenset(), fingerprint=FP)
 
 
-RENUMBER_ISSUE = (f"Die Befunde sind nicht freigebbar (Fingerabdruck `{FP}`): "
-                  f"die Pakete kommen mit einer niedrigeren Revision aus dem "
-                  f"Zwischenspeicher zurueck. Auf dem Build-Host neu bauen "
-                  f"und neu nummerieren lassen; der naechste Lauf prueft den "
-                  f"Stand dann neu:")
+RENUMBER_ISSUE = (f"Die Befunde sind nicht freigebbar (Fingerabdruck `{FP}`). "
+                  f"Kommen die Pakete nach einem zurueckgenommenen "
+                  f"Layer-Stand mit ihrer alten Revision aus dem "
+                  f"Zwischenspeicher, auf dem Build-Host neu bauen und neu "
+                  f"nummerieren lassen; der naechste Lauf prueft den Stand "
+                  f"dann neu:")
+EPOCH_ISSUE = ("Ist dagegen die Version selbst niedriger als die "
+               "veroeffentlichte, hilft das nicht: dann im Rezept die Epoche "
+               "(PE) anheben.")
 FIX_ISSUE = (f"Die Befunde sind nicht freigebbar (Fingerabdruck `{FP}`): erst "
              f"die Pakete korrigieren, dann neu bauen.")
 
@@ -935,7 +1030,8 @@ def test_the_held_issue_names_renumber_when_only_backwards_blocks(kinds):
     lines = body.splitlines()
     at = lines.index(RENUMBER_ISSUE)
     assert lines[at + 1:] == [
-        "", f"    tuxbox-release renumber --machine hd51 --run {ID3}"]
+        "", f"    tuxbox-release renumber --machine hd51 --run {ID3}", "",
+        EPOCH_ISSUE]
     assert FIX_ISSUE not in lines and "approve" not in body
 
 
@@ -986,6 +1082,17 @@ def test_status_says_a_renumbered_run_waits_for_the_next(tmp_path, cli,
     assert (f"Fingerabdruck {FP}\n             neu nummeriert (Rezepte: "
             f"{len(recipes)}), naechsten Lauf abwarten\n") in out
     assert "renumber --machine" not in out
+
+
+def test_status_after_renumber_keeps_a_mixed_hold_unapprovable(tmp_path, cli,
+                                                               capsys):
+    env = _env(tmp_path)
+    _held_state(env, ["backwards", "same-version-changed"],
+                renumbered=["alpha"])
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert f"Fingerabdruck {FP}\n             nicht freigebbar\n" in out
+    assert "neu nummeriert" not in out
 
 
 def test_status_after_renumber_names_the_recipes_cleaned(tmp_path, cli, line,

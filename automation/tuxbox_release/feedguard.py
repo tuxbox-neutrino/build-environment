@@ -106,6 +106,14 @@ def _staged_file(feed_dir: Path, arch: str, package: Package) -> Path:
     return path
 
 
+def is_kernel_image(name: str) -> bool:
+    """True for a package that carries the kernel image (kernel-image*).
+
+    These are the packages kernel_image_digest covers.
+    """
+    return name.startswith(_KERNEL_IMAGE)
+
+
 def kernel_image_digest(feed_dir: Path, feed) -> str:
     """SHA-256 over the files and links of every kernel-image* package.
 
@@ -118,7 +126,7 @@ def kernel_image_digest(feed_dir: Path, feed) -> str:
     lines = []
     found = False
     for name, (arch, package) in sorted(_located(feed).items()):
-        if not name.startswith(_KERNEL_IMAGE):
+        if not is_kernel_image(name):
             continue
         found = True
         path = feed_dir / arch / package.filename

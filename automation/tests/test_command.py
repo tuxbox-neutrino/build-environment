@@ -632,44 +632,249 @@ def test_an_approve_whose_pointer_check_fails_is_an_error(
 
 # --- an approve that does not go live -----------------------------------------
 
-def test_an_approve_whose_switch_fails_leaves_the_table_as_it_was(
-        tmp_path, cli, line, capsys):
-    env = _env(tmp_path)
-    held = _held(tmp_path, env, b=False)
-    line.fail_switch.add("hd51")
-    capsys.readouterr()
-    assert _approve(cli, env, ID2, held.fingerprint) == 1
-    assert capsys.readouterr().err == "Feed hd51: Umschalten fehlgeschlagen\n"
-    line.fail_switch.clear()
-    assert line.pointer == {"hd51": ID1}
+APPROVED = "Feed von hd51 freigegeben: der Stand des Laufs {run} ist online.\n"
+
+
+def _guard_writes(monkeypatch) -> list[str]:
+    """What is written to a feed store's table, rollback hold or kernel
+    baseline once the store recorded a generation, by method name."""
+    writes: list[str] = []
+    recorded: list[str] = []
+    record = FeedStore.record
+
+    def recording(self, build_id, *args, **kwargs):
+        record(self, build_id, *args, **kwargs)
+        recorded.append(build_id)
+    monkeypatch.setattr(FeedStore, "record", recording)
+    for name in ("save_highwater", "clear_rollback", "set_rollback",
+                 "set_kernel_baseline"):
+        def write(self, *args, _name=name, _write=getattr(FeedStore, name)):
+            if recorded:
+                writes.append(_name)
+            return _write(self, *args)
+        monkeypatch.setattr(FeedStore, name, write)
+    return writes
+
+
+def _guard_state(env: Path) -> tuple:
     store = _store(env)
-    assert store.released_generation() == ID2  # a generation is used once
-    assert "gone" not in store.load_highwater()["b"]
-
-    # Another build that lacks b as well is held for it, not published.
-    status, later = _run(tmp_path, env, ID3, a="1.1-r0", b=False, c=True)
-    assert status == "held"
-    assert [(f.kind, f.package) for f in later.findings] == [("vanished", "b")]
-    assert line.pointer == {"hd51": ID1}
+    return store.load_highwater(), store.rollback(), store.kernel_baseline()
 
 
-def test_an_approve_after_a_rollback_whose_switch_fails_keeps_the_hold(
-        tmp_path, cli, line, capsys):
-    env = _env(tmp_path)
+def _held_without_b(tmp_path: Path, cli, env: Path, rolled_back: bool
+                    ) -> tuple[str, GuardResult]:
+    """A run held for the vanished b, after a rollback also for the hold;
+    returns the run and its guard result."""
+    if not rolled_back:
+        return ID2, _held(tmp_path, env, b=False)
     _two_generations(tmp_path, env)
     assert _rollback(cli, env) == 0
-    _, result = _release(tmp_path, env, ID3, "1.2-r0")
-    line.fail_switch.add("hd51")
-    capsys.readouterr()
-    assert _approve(cli, env, ID3, result.fingerprint) == 1
-    assert capsys.readouterr().err == "Feed hd51: Umschalten fehlgeschlagen\n"
-    line.fail_switch.clear()
-    assert _store(env).rollback() == ID1
-
-    status, later = _release(tmp_path, env, ID5, "1.3-r0", c=True)
+    status, held = _release(tmp_path, env, ID3, "1.2-r0", b=False)
     assert status == "held"
-    assert [f.kind for f in later.findings] == ["rolled-back"]
-    assert line.pointer == {"hd51": ROLLBACK_ID}
+    assert sorted(f.kind for f in held.findings) == ["rolled-back", "vanished"]
+    return ID3, held
+
+
+def _approve_unswitched(tmp_path: Path, cli, env: Path, line: FakeLine,
+                        capsys, monkeypatch, rolled_back: bool = False,
+                        fail=None) -> tuple[str, GuardResult]:
+    """Approve a run held for the vanished b while the pointer switch
+    fails (or raises fail) and the line keeps serving the generation
+    before. The store records the run's generation; its table, rollback
+    hold and kernel baseline are not written after that record."""
+    run, held = _held_without_b(tmp_path, cli, env, rolled_back)
+    before, pointer = _guard_state(env), dict(line.pointer)
+    capsys.readouterr()
+    with monkeypatch.context() as patched:
+        writes = _guard_writes(patched)
+        if fail is None:
+            line.fail_switch.add("hd51")
+        else:
+            patched.setattr("tuxbox_release.runner.switch_pointer", fail)
+        assert _approve(cli, env, run, held.fingerprint) == 1
+        line.fail_switch.clear()
+    assert writes == []
+    assert line.pointer == pointer
+    assert _store(env).released_generation() == run  # used once
+    assert _guard_state(env) == before
+    assert _entry(env, run)["feed"] == "held"
+    return run, held
+
+
+def _held_again_for_b(tmp_path: Path, env: Path, line: FakeLine,
+                      rolled_back: bool) -> None:
+    """The next run, with another package set that lacks b as well, is
+    held for b (and the hold), not published."""
+    pointer = dict(line.pointer)
+    status, later = _release(tmp_path, env, ID4, "1.3-r0", b=False, c=True)
+    assert status == "held"
+    assert sorted((f.kind, f.package) for f in later.findings) == (
+        [("rolled-back", "")] if rolled_back else []) + [("vanished", "b")]
+    assert line.pointer == pointer
+
+
+@pytest.mark.parametrize("rolled_back", [False, True])
+def test_an_approve_whose_switch_fails_writes_no_guard_state(
+        tmp_path, cli, line, capsys, monkeypatch, rolled_back):
+    env = _env(tmp_path)
+    _approve_unswitched(tmp_path, cli, env, line, capsys, monkeypatch,
+                        rolled_back)
+    assert capsys.readouterr().err == "Feed hd51: Umschalten fehlgeschlagen\n"
+    _held_again_for_b(tmp_path, env, line, rolled_back)
+
+
+def test_an_approve_interrupted_in_its_switch_writes_no_guard_state(
+        tmp_path, cli, line, capsys, monkeypatch):
+    def killed(cfg, machine, build_id):
+        raise runner.RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    env = _env(tmp_path)
+    _approve_unswitched(tmp_path, cli, env, line, capsys, monkeypatch,
+                        fail=killed)
+    assert capsys.readouterr().err == "SIGTERM erhalten, Lauf abgebrochen\n"
+    _held_again_for_b(tmp_path, env, line, rolled_back=False)
+
+
+@pytest.mark.parametrize("rolled_back", [False, True])
+def test_a_second_approve_finishes_one_whose_switch_failed(
+        tmp_path, cli, line, capsys, monkeypatch, rolled_back):
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch, rolled_back)
+    uploads = list(line.uploads)
+    capsys.readouterr()
+
+    assert _approve(cli, env, run, held.fingerprint) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == APPROVED.format(run=run) and not captured.err
+    assert line.uploads == uploads
+    assert line.pointer == {"hd51": run}
+    store = _store(env)
+    assert store.load_highwater()["b"]["gone"] is True
+    assert store.rollback() == ""
+    entry = _entry(env, run)
+    assert (entry["feed"], entry["generation"], entry["approved"]) == (
+        "released", run, True)
+    assert not _tree_of(env, run).exists()
+    # Released with b gone, the next build without b is not held.
+    assert _release(tmp_path, env, ID4, "1.3-r0", b=False)[0] == "released"
+
+
+@pytest.mark.parametrize("took_effect", [False, True])
+def test_a_second_approve_switches_by_the_rule_of_the_first(
+        tmp_path, cli, line, capsys, monkeypatch, took_effect):
+    # A reported failure counts as done only when the line serves the run.
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    before = _guard_state(env)
+    (line.lost_switch_reply if took_effect else line.fail_switch).add("hd51")
+    capsys.readouterr()
+
+    assert _approve(cli, env, run, held.fingerprint) == (0 if took_effect
+                                                          else 1)
+
+    captured = capsys.readouterr()
+    if took_effect:
+        assert captured.out == APPROVED.format(run=run)
+        assert line.pointer == {"hd51": run}
+        assert _store(env).load_highwater()["b"]["gone"] is True
+    else:
+        assert captured.err == "Feed hd51: Umschalten fehlgeschlagen\n"
+        assert line.pointer == {"hd51": ID1}
+        assert _guard_state(env) == before
+        assert _entry(env, run)["feed"] == "held"
+
+
+@pytest.mark.parametrize("error", [
+    RecordUnreadable("Feed hd51/line.json: keine gueltige Linienangabe"),
+    RuntimeError("Feed hd51/line.json: Antwort unvollstaendig")])
+def test_a_second_approve_waits_for_a_line_it_can_read(
+        tmp_path, cli, line, capsys, monkeypatch, error):
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    before = _guard_state(env)
+    capsys.readouterr()
+
+    def unread(cfg, machine):
+        raise error
+    with monkeypatch.context() as patched:
+        patched.setattr("tuxbox_release.runner.published_line", unread)
+        assert _approve(cli, env, run, held.fingerprint) == 1
+    assert capsys.readouterr().err == f"{error}\n"
+    assert "spent" not in _entry(env, run)
+    assert _guard_state(env) == before
+    assert line.pointer == {"hd51": ID1}
+
+    assert _approve(cli, env, run, held.fingerprint) == 0
+    assert line.pointer == {"hd51": run}
+    assert _entry(env, run)["approved"] is True
+
+
+@pytest.mark.parametrize("table", [None, "{not json", '{"b": {}}'])
+def test_a_second_approve_needs_the_table_its_generation_serves(
+        tmp_path, cli, line, capsys, monkeypatch, table):
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    before = _guard_state(env)
+    served = line.root / "hd51" / run / "highwater.json"
+    if table is None:
+        served.unlink()
+    else:
+        served.write_text(table)
+    capsys.readouterr()
+
+    assert _approve(cli, env, run, held.fingerprint) == 1
+
+    assert capsys.readouterr().err == (
+        f"Feed hd51: die Tabelle der Generation {run} ist auf dem Server "
+        f"nicht lesbar\n")
+    assert _guard_state(env) == before
+    assert _tree_of(env, run).is_dir()
+    entry = _entry(env, run)
+    assert entry["feed"] == "held" and "spent" not in entry
+
+
+def test_a_second_approve_leaves_a_line_that_serves_a_newer_generation(
+        tmp_path, cli, line, capsys, monkeypatch):
+    # The store, put back from a copy, names the approved run's generation
+    # while the line already serves a later one: switching back would take
+    # the line below what boxes may have installed.
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    root = _store(env).root
+    shutil.copytree(root, tmp_path / "copy", symlinks=True)
+    assert _run(tmp_path, env, ID3, a="1.1-r0")[0] == "released"
+    shutil.rmtree(root)
+    shutil.copytree(tmp_path / "copy", root, symlinks=True)
+    uploads = list(line.uploads)
+    capsys.readouterr()
+
+    assert _approve(cli, env, run, held.fingerprint) == 1
+
+    assert capsys.readouterr().err == (
+        f"Feed hd51: die Linie bedient schon die neuere Generation {ID3}; "
+        f"nichts freigegeben, den naechsten Lauf abwarten\n")
+    assert line.pointer == {"hd51": ID3} and line.uploads == uploads
+    assert _tree_of(env, run).is_dir()
+
+
+def test_an_approve_of_a_run_older_than_the_recorded_generation_is_refused(
+        tmp_path, cli, line, capsys, monkeypatch):
+    # The approve recorded ID2, then a later run released ID3: ID2 is not
+    # the store's generation any more, and nothing of it is resumed.
+    env = _env(tmp_path)
+    run, held = _approve_unswitched(tmp_path, cli, env, line, capsys,
+                                    monkeypatch)
+    assert _run(tmp_path, env, ID3, a="1.1-r0")[0] == "released"
+    assert _store(env).released_generation() == ID3
+    _refused(cli, env, line, capsys, run, held.fingerprint,
+             f"Feed hd51: die Befunde des Laufs {run} sind nicht freigebbar")
+    assert line.pointer == {"hd51": ID3}
+    assert _entry(env, run)["feed"] == "held"
 
 
 @pytest.mark.parametrize("rolled_back", [False, True])
@@ -699,17 +904,21 @@ def test_an_approve_whose_switch_took_effect_despite_its_error_stands(
 def _switched_then_failed(cli, env: Path, line: FakeLine, monkeypatch,
                           fp: str) -> None:
     """An approve of ID2 whose pointer switched and whose check after the
-    switch failed: the line serves ID2, the run's state still says held."""
+    switch failed: the line serves ID2, the run's state still says held,
+    and table and hold were not written after the record."""
     def broken(cfg, machine, build_id, source):
         raise RuntimeError(f"Feed {machine}: der Zeiger bedient nicht "
                            f"{build_id}")
+    before = _guard_state(env)
     with monkeypatch.context() as patched:
         patched.setattr("tuxbox_release.runner.verify_pointer_online", broken)
+        writes = _guard_writes(patched)
         assert _approve(cli, env, ID2, fp) == 1
+    assert writes == []
     assert line.pointer == {"hd51": ID2}
     assert _entry(env, ID2)["feed"] == "held"
-    # The line serves the approval: nothing of it is taken back.
-    assert _store(env).load_highwater()["b"]["gone"] is True
+    assert _guard_state(env) == before
+    assert "gone" not in _store(env).load_highwater()["b"]
 
 
 def test_an_approve_that_is_live_already_is_finished_without_an_upload(
@@ -718,22 +927,24 @@ def test_an_approve_that_is_live_already_is_finished_without_an_upload(
     held = _held(tmp_path, env, b=False)
     _switched_then_failed(cli, env, line, monkeypatch, held.fingerprint)
     uploads = list(line.uploads)
-    checked = []
+    checked, switched = [], []
 
     def check(cfg, machine, build_id, source):
         checked.append((build_id, source))
         line.verify_pointer_online(cfg, machine, build_id, source)
     monkeypatch.setattr("tuxbox_release.runner.verify_pointer_online", check)
+    monkeypatch.setattr("tuxbox_release.runner.switch_pointer",
+                        lambda *args: switched.append(args))
     capsys.readouterr()
 
     assert _approve(cli, env, ID2, held.fingerprint) == 0
 
     captured = capsys.readouterr()
-    assert captured.out == (f"Feed von hd51 freigegeben: der Stand des Laufs "
-                            f"{ID2} ist online.\n")
+    assert captured.out == APPROVED.format(run=ID2)
     assert not captured.err
-    assert line.uploads == uploads
+    assert line.uploads == uploads and switched == []
     assert checked == [(ID2, _tree_of(env, ID2))]
+    assert _store(env).load_highwater()["b"]["gone"] is True
     entry = _entry(env, ID2)
     assert (entry["feed"], entry["generation"], entry["approved"]) == (
         "released", ID2, True)

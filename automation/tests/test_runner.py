@@ -571,8 +571,9 @@ def test_the_fingerprint_base_is_the_served_generation_of_a_lost_store(
 
 def test_an_approval_killed_between_record_and_table_is_held_again(
         tmp_path, line, monkeypatch):
-    # The record is there, the table without the gone mark is not saved:
-    # the next run must ask the operator again, not release on its own.
+    # The record is there and the line serves it, the table with the gone
+    # mark is not saved: the next run must ask the operator again, not
+    # release on its own.
     _release(tmp_path, ID1, _spec())
     (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
     record, save = FeedStore.record, FeedStore.save_highwater
@@ -596,11 +597,12 @@ def test_an_approval_killed_between_record_and_table_is_held_again(
 
     store = _store(tmp_path)
     assert store.released_generation() == ID2
+    assert line.pointer == {"hd51": ID2}
     assert "gone" not in store.load_highwater()["b"]
     (status, result), _ = _release(tmp_path, ID3, _spec(b=None))
     assert status == "held"
     assert [(f.kind, f.package) for f in result.findings] == [("vanished", "b")]
-    assert line.pointer == {"hd51": ID1}
+    assert line.pointer == {"hd51": ID2}
 
 
 def test_a_failed_switch_keeps_the_record_and_the_next_run_links_to_it(
@@ -732,6 +734,27 @@ def test_an_approved_release_with_a_failed_switch_is_asked_for_again(
     assert status == "held"
     assert [(f.kind, f.package) for f in again.findings] == [("vanished", "b")]
     assert line.pointer == {"hd51": ID1}
+
+
+def test_a_resumed_approval_takes_the_kernel_baseline_the_line_serves(
+        tmp_path, line):
+    _release(tmp_path, ID1, _spec())
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None))
+    line.fail_switch.add("hd51")
+    with pytest.raises(RuntimeError, match="Umschalten"):
+        _approve(tmp_path, ID2, held.fingerprint)
+    line.fail_switch.clear()
+    store = _store(tmp_path)
+    baseline = store.kernel_baseline()
+    assert baseline
+    (store.root / "kernel.sha256").unlink()
+
+    _approve(tmp_path, ID2, held.fingerprint)
+
+    assert line.pointer == {"hd51": ID2}
+    served = json.loads((line.served("hd51") / "line.json").read_text())
+    assert served["kernel_baseline"] == baseline
+    assert store.kernel_baseline() == baseline
 
 
 def test_a_lost_local_state_is_rebuilt_from_the_published_line(tmp_path, line):

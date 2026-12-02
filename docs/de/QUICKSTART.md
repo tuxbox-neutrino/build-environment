@@ -270,11 +270,13 @@ Bei Bedarf deaktivierst du den automatischen lokalen Feed-Default so:
 make image MACHINE=hd60 LOCAL_FEED=0
 ```
 
-Für Monatsreleases müssen `TUXBOX_FEED_BASE_URL` und `TUXBOX_FEED_DEST`
-in der Release-Umgebung gesetzt sein. Der Runner trägt die öffentliche
-HTTP-URL ins Flash-Image ein und prüft den hochgeladenen Feed per HTTP,
-bevor er das Image veröffentlicht. Siehe das
-[Beispiel der Release-Umgebung](../../automation/tuxbox-release.env.example).
+Veröffentlichte Images nutzen einen anderen Feed. Das Release-Werkzeug
+`automation/tuxbox-release` veröffentlicht je Versionslinie einen
+durchgehenden Paketfeed per HTTPS unter
+`<TUXBOX_FEED_BASE_URL>/<linie>/<MACHINE>` und trägt diese URL in seine
+Images ein; die Boxen der Linie halten sich daraus aktuell. Wie die Linie
+funktioniert, ihre Einstellungen und die Befehle für den Betrieb:
+[Paketfeed einer Versionslinie](PACKAGE_FEED.md).
 
 ## 10. Lokaler Image-Server Für Online Flash
 

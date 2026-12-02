@@ -17,6 +17,7 @@ Die Standard-Kommandos sind sicher und reproduzierbar.
 | wissen, welche Box ich bauen kann | [Maschine auswählen](#maschine-auswählen) |
 | mein fertiges Image finden | [Wo die Build-Ausgaben liegen](#wo-die-build-ausgaben-liegen) |
 | meine Box mit Paketen versorgen | [Lokaler IPK-Feed](#lokaler-ipk-feed) |
+| eine Box mit Release-Image aktuell halten | [Paketfeed einer Versionslinie](docs/de/PACKAGE_FEED.md) |
 | Online Flash lokal testen | [Lokaler Image-Server](#lokaler-image-server-für-online-flash) |
 | tiefer einsteigen | [Doku-Wegweiser](#doku-wegweiser) |
 
@@ -258,14 +259,14 @@ Der automatische lokale Feed-Default lässt sich pro Build deaktivieren:
 make image MACHINE=hd60 LOCAL_FEED=0
 ```
 
-Der Monatsrelease-Runner verwendet die öffentliche URL aus
-`TUXBOX_FEED_BASE_URL` und lädt Pakete zum Ziel `TUXBOX_FEED_DEST` hoch
-(siehe [`automation/tuxbox-release.env.example`](automation/tuxbox-release.env.example)).
-Beide Angaben sind für einen echten Release-Lauf Pflicht. Vor der
-Image-Veröffentlichung prüft der Runner die Feed-URLs im Flash-Archiv,
-lädt den Feed hoch und vergleicht die ausgelieferten Indizes und Paketgrößen
-mit dem Build. Jede Abweichung stoppt die Veröffentlichung. Der öffentliche
-Feed nutzt HTTP, weil das `opkg` auf den Boxen derzeit kein TLS unterstützt.
+Veröffentlichte Images nutzen diesen lokalen Feed nicht. Das
+Release-Werkzeug `automation/tuxbox-release` veröffentlicht je Versionslinie
+einen durchgehenden Paketfeed, per HTTPS unter
+`<TUXBOX_FEED_BASE_URL>/<linie>/<MACHINE>`. Eine Box, die mit einem Image der
+Linie geflasht ist, hält sich aus diesem Feed aktuell, und das Monatsimage
+ist ein Abbild davon. Ein Wächter hält den Feed einer Maschine an, wenn seine
+Pakete Boxen zurücklassen könnten. Wie das funktioniert, die Einstellungen
+und die Befehle für den Betrieb: [Paketfeed einer Versionslinie](docs/de/PACKAGE_FEED.md).
 
 ## Lokaler Image-Server Für Online Flash
 
@@ -347,6 +348,7 @@ Danach bei Bedarf tiefer einsteigen:
 - [QEMU Nutzung](docs/de/QEMU.md)
 - [Hardware-Integration](docs/de/HARDWARE_INTEGRATION.md)
 - [Image-Version-Vertrag](docs/de/IMAGE_VERSION_CONTRACT.md)
+- [Paketfeed einer Versionslinie](docs/de/PACKAGE_FEED.md)
 - [Toaster (Experimentell)](docs/de/TOASTER_EXPERIMENTAL.md)
 
 ## Englisch?
@@ -357,4 +359,5 @@ Danach bei Bedarf tiefer einsteigen:
 - [GLOSSARY (EN)](docs/GLOSSARY.md)
 - [IMAGE PORTAL BEGINNER GUIDE (EN)](docs/IMAGE_PORTAL_BEGINNER_GUIDE.md)
 - [IMAGE VERSION CONTRACT (EN)](docs/IMAGE_VERSION_CONTRACT.md)
+- [PACKAGE FEED (EN)](docs/PACKAGE_FEED.md)
 - [TOASTER (EN, Experimental)](docs/TOASTER_EXPERIMENTAL.md)

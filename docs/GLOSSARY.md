@@ -96,6 +96,20 @@ Keeps builds faster and more reproducible across repeated runs.
 Package feed outputs for runtime package installation/update workflows.
 Built via `make feeds ...`.
 
+## Version Line
+
+A series of released images and packages that share one kernel and one
+continuous package feed, named like `4.0`. A box flashed with an image of the
+line updates itself from that feed.
+See [PACKAGE_FEED.md](PACKAGE_FEED.md).
+
+## PR Service
+
+BitBake's revision counter. It gives every new build of a recipe a higher
+package revision, so `opkg` sees a newer version. Release runs number all
+machines with one PR database.
+See [PACKAGE_FEED.md](PACKAGE_FEED.md#the-pr-database).
+
 ## SDK
 
 Software Development Kit for building external apps against the target system.

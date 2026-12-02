@@ -17,6 +17,7 @@ Default commands are safe and reproducible.
 | know which box I can build | [Choose a machine](#choose-a-machine) |
 | find the image I just built | [Where build outputs appear](#where-build-outputs-appear) |
 | supply my box with packages | [Local IPK feed](#local-ipk-feed) |
+| keep a box with a released image up to date | [Package feed of a version line](docs/PACKAGE_FEED.md) |
 | test Online Flash locally | [Local image server](#local-image-server-for-online-flash) |
 | go deeper | [Documentation map](#documentation-map) |
 
@@ -271,14 +272,13 @@ To disable the automatic local feed default for a build:
 make image MACHINE=hd60 LOCAL_FEED=0
 ```
 
-The monthly release runner uses the public URL in `TUXBOX_FEED_BASE_URL`
-and uploads packages to `TUXBOX_FEED_DEST` (see
-[`automation/tuxbox-release.env.example`](automation/tuxbox-release.env.example)).
-Both settings are required for a real release. Before it publishes an image,
-the runner checks the feed URLs inside the flash archive, uploads the feed,
-and compares the served indexes and package sizes with the build output.
-Any mismatch stops publication. The public feed uses HTTP because the current
-box-side `opkg` lacks TLS support.
+Released images do not use this local feed. The release tool
+`automation/tuxbox-release` publishes one continuous package feed per version
+line, over HTTPS at `<TUXBOX_FEED_BASE_URL>/<line>/<MACHINE>`. A box flashed
+with an image of the line keeps itself current from that feed, and the
+monthly image is a snapshot of it. A guard holds a machine's feed when its
+packages could leave boxes behind. How it works, its settings and the
+operator's commands: [Package feed of a version line](docs/PACKAGE_FEED.md).
 
 ## Local Image Server For Online Flash
 
@@ -360,6 +360,7 @@ Then continue with topic docs:
 - [QEMU usage](docs/QEMU.md)
 - [Hardware integration](docs/HARDWARE_INTEGRATION.md)
 - [Image version contract](docs/IMAGE_VERSION_CONTRACT.md)
+- [Package feed of a version line](docs/PACKAGE_FEED.md)
 - [Toaster (Experimental)](docs/TOASTER_EXPERIMENTAL.md)
 
 ## Need The German Version?
@@ -370,4 +371,5 @@ Then continue with topic docs:
 - [GLOSSARY (DE)](docs/de/GLOSSARY.md)
 - [IMAGE PORTAL BEGINNER GUIDE (DE)](docs/de/IMAGE_PORTAL_BEGINNER_GUIDE.md)
 - [IMAGE VERSION CONTRACT (DE)](docs/de/IMAGE_VERSION_CONTRACT.md)
+- [PACKAGE FEED (DE)](docs/de/PACKAGE_FEED.md)
 - [TOASTER (DE, Experimental)](docs/de/TOASTER_EXPERIMENTAL.md)

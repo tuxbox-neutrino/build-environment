@@ -96,6 +96,20 @@ Macht wiederholte Builds schneller und stabiler.
 Paket-Feed-Ausgaben für Runtime-Paketinstallation/-Updates.
 Baust du mit `make feeds ...`.
 
+## Versionslinie
+
+Eine Folge veröffentlichter Images und Pakete mit einem gemeinsamen Kernel
+und einem durchgehenden Paketfeed, benannt wie `4.0`. Eine Box, die mit einem
+Image der Linie geflasht ist, aktualisiert sich aus diesem Feed.
+Details in [PACKAGE_FEED.md](PACKAGE_FEED.md).
+
+## PR-Dienst
+
+Der Revisionszähler von BitBake. Er gibt jedem neuen Bau eines Rezepts eine
+höhere Paketrevision, damit `opkg` eine neuere Version sieht. Release-Läufe
+nummerieren alle Maschinen mit einer PR-Datenbank.
+Details in [PACKAGE_FEED.md](PACKAGE_FEED.md#die-pr-datenbank).
+
 ## SDK
 
 Software Development Kit für externe Apps gegen das Zielsystem.

@@ -306,15 +306,21 @@ def test_a_lookup_finds_the_release_with_its_assets(tmp_path, monkeypatch):
     assert seen[0][seen[0].index("--repo") + 1] == cfg.publish_repo
 
 
-def test_only_an_explicit_not_found_means_no_release(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stderr", ["release not found\n",
+                                    "  Release Not Found  \n"])
+def test_only_an_explicit_not_found_means_no_release(tmp_path, monkeypatch,
+                                                     stderr):
     cfg = _machines_config(tmp_path, "hd51")
-    _release_view(monkeypatch, "", 1, "release not found\n")
+    _release_view(monkeypatch, "", 1, stderr)
     assert lookup_release(cfg, TAG) == MISSING
 
 
 @pytest.mark.parametrize("answer, returncode, stderr", [
     ("", 1, "HTTP 502: Bad Gateway"),
     ("", 4, "authentication required"),
+    # The words alone are not gh's answer that there is no such release.
+    ("", 1, "proxy error: upstream said release not found in cache"),
+    ("", 1, "release not found; retrying failed: HTTP 502"),
     ("not json", 0, ""), ("[]", 0, ""), ('{"isDraft": false}', 0, ""),
     ('{"isDraft": false, "assets": [1]}', 0, ""),
     ('{"isDraft": "no", "assets": []}', 0, ""),

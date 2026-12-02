@@ -1587,6 +1587,34 @@ def test_a_leftover_container_that_fills_the_disk_is_removed_first(
     assert lr.line.pointer == {"hd51": ID1, "hd60": ID1}
 
 
+def test_a_killed_run_s_build_directory_goes_before_the_space_check(
+        tmp_path, monkeypatch):
+    # The directory itself is shown gone; free space is not made to rise.
+    from tuxbox_release import build
+    lr = LineRun(tmp_path, monkeypatch)
+    monkeypatch.setattr("tuxbox_release.runner.cleanup_tmpdir",
+                        build.cleanup_tmpdir)
+    monkeypatch.setattr("tuxbox_release.runner.remove_container",
+                        lambda cfg, machine: machine.machine != "hd60")
+    left = {}
+    for machine in lr.cfg.machines:
+        directory = build.tmp_dir(lr.cfg, machine)
+        (directory / "work").mkdir(parents=True)
+        (directory / "work" / "stamp").write_text("left by a killed run")
+        left[machine.machine] = directory
+    seen = []
+
+    def space(path):
+        seen.append({name: directory.exists()
+                     for name, directory in left.items()})
+        return 500
+    monkeypatch.setattr("tuxbox_release.runner.free_gb", space)
+    lr.run(ID1)
+    # hd51's container is gone, hd60's may still build in its directory.
+    assert seen[0] == {"hd51": False, "hd60": True}
+    assert (left["hd60"] / "work" / "stamp").is_file()
+
+
 def test_a_container_that_stays_is_reported_when_space_stops_the_run(
         tmp_path, monkeypatch):
     lr = LineRun(tmp_path, monkeypatch)
@@ -1627,7 +1655,8 @@ def test_a_container_that_stays_fails_its_machine_and_keeps_its_tmpdir(
     assert name.startswith("tuxbox-build-hd51-")
     assert entry["reason"] == (f"Container {name} laeuft noch und liess sich "
                                f"nicht entfernen")
-    assert cleaned == ["hd60"]
+    # hd60's leftover goes before the space check, its own after its build.
+    assert cleaned == ["hd60", "hd60"]
     assert ("build", "hd51") not in lr.events
     assert lr.line.pointer == {"hd60": ID1}
     [(title, body, _)] = lr.issues

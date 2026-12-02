@@ -246,14 +246,17 @@ def _report_mail(cfg: Config, state: BuildState, subject: str,
 
 def _remove_containers(cfg: Config, state: BuildState, unreported: list[str],
                        build_id: str) -> list[Machine]:
-    """Remove the leftover container of every configured machine.
+    """Remove the leftover container and TMPDIR of every configured machine.
 
-    Returns the machines whose container is still there; each is recorded
-    as failed with an issue, and the run goes on without it.
+    A machine's TMPDIR goes once its container is confirmed gone; nothing
+    else can still be writing to it. Returns the machines whose container
+    is still there; each keeps its TMPDIR, is recorded as failed with an
+    issue, and the run goes on without it.
     """
     stuck = []
     for machine in cfg.machines:
         if remove_container(cfg, machine):
+            cleanup_tmpdir(cfg, machine)
             continue
         stuck.append(machine)
         reason = (f"Container {container_name(cfg, machine)} laeuft noch und "
@@ -285,9 +288,10 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         # needs. Before the space check: their leftovers may be what
         # fills it.
         cleanup += _prune_old_runs(cfg, build_id)
-    # A runner that was killed leaves its containers building; their
-    # TMPDIRs may be what fills the disk, so they go before any space
-    # check. A machine whose container stays fails and keeps its TMPDIR.
+    # A runner that was killed leaves its containers building and their
+    # TMPDIRs behind, which may be what fills the disk, so both go before
+    # any space check. A machine whose container stays fails and keeps its
+    # TMPDIR.
     stuck = ([] if dry_run else
              _remove_containers(cfg, state, unreported, build_id))
     problems = preflight(cfg, require_feed=not dry_run)

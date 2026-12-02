@@ -64,8 +64,9 @@ def lookup_release(cfg: Config, tag: str) -> Release:
 
     A month can need a second run - hd60 and h7 failed on 2026-09-23 while
     hd51 was published - and gh release create refuses a tag it already
-    knows. Only gh's explicit "release not found" counts as no release;
-    any other failure, or a listing that cannot be read, is unknown.
+    knows. Only gh's explicit answer counts as no release: its error
+    output, stripped and lower-cased, is exactly "release not found". Any
+    other failure, or a listing that cannot be read, is unknown.
     """
     env = dict(os.environ, GH_TOKEN=cfg.token)
     try:
@@ -78,7 +79,7 @@ def lookup_release(cfg: Config, tag: str) -> Release:
         return Release("unknown", error=str(exc))
     if result.returncode != 0:
         detail = result.stderr.strip()
-        if "release not found" in detail.lower():
+        if detail.lower() == "release not found":
             return Release("missing")
         return Release("unknown", error=detail[-300:] or
                        f"gh endete mit {result.returncode}")

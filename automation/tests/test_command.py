@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from fakeline import FakeLine
-from feedhelpers import make_feed, make_ipk
+from feedhelpers import _control_of, make_feed, make_ipk, write_indexes
 from tuxbox_release import runner
 from tuxbox_release.build import container_command, container_name, tmp_dir
 from tuxbox_release.config import Machine, load_config
@@ -1415,6 +1415,16 @@ def _restate(tree: Path, package: str, field: str, value: str) -> None:
                                                          mtime=0))
 
 
+def _other_bytes(ipk: Path) -> None:
+    """Change the last byte of ipk's data archive: the file keeps its size
+    and its control data, with other bytes."""
+    blob = bytearray(ipk.read_bytes())
+    header = blob.rindex(b"data.tar.")
+    size = int(blob[header + 48:header + 58])
+    blob[header + 60 + size - 1] ^= 0xFF
+    ipk.write_bytes(bytes(blob))
+
+
 @pytest.mark.parametrize("damage", ["file", "control"])
 def test_renumber_takes_a_recipe_only_from_the_file_the_index_names(
         tmp_path, cli, line, docker, capsys, damage):
@@ -1422,16 +1432,42 @@ def test_renumber_takes_a_recipe_only_from_the_file_the_index_names(
     _backwards(env)
     tree = _tree_of(env, ID2)
     if damage == "file":
-        # Another file under the name the index gives b.
-        other = make_ipk(tmp_path / "other", "b", "1.0-r0", "all", oe="evil",
-                         files={"x": b"other"})
-        shutil.copy(other, tree / "all" / other.name)
+        # Another file under the name the index gives b: as large, with the
+        # same package, version and architecture, but other bytes.
+        ipk = tree / "all" / "b_1.0-r0_all.ipk"
+        before = ipk.read_bytes()
+        _other_bytes(ipk)
+        assert ipk.stat().st_size == len(before)
+        assert ipk.read_bytes() != before
+        control = _control_of(ipk)
+        assert (control["Package"], control["Version"],
+                control["Architecture"]) == ("b", "1.0-r0", "all")
     else:
         # The index entry names another version than the file's control.
         _restate(tree, "b", "Version", "1.0-r1")
     _renumber_refused(cli, env, docker, capsys, ID2,
                       "Feed hd51: zu Paket b laesst sich kein Rezept "
                       "bestimmen")
+    assert docker.calls == []
+
+
+@pytest.mark.parametrize("twice", ["b", KERNEL_PACKAGE])
+def test_renumber_resolves_no_recipe_for_a_name_indexed_twice(
+        tmp_path, cli, line, docker, capsys, twice):
+    # Which of the two files decided the recipe could not be told; the
+    # guard refuses such a tree as well.
+    env = _renumber_env(tmp_path)
+    _backwards(env)
+    tree = _tree_of(env, ID2)
+    if twice == "b":
+        places, recipe = ("hd51",), "alpha"
+    else:
+        places, recipe = ("all", "hd51"), "linux-hd51"
+    for arch in places:
+        make_ipk(tree / arch, twice, "1.0-r0", arch, oe=recipe)
+        write_indexes(tree / arch)
+    _renumber_refused(cli, env, docker, capsys, ID2,
+                      f"Paket {twice} liegt in zwei Architekturen")
     assert docker.calls == []
 
 

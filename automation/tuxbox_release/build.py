@@ -218,15 +218,16 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
     "bitbake -c cleansstate" runs in the machine's build container, with
     the mounts and environment of its build, against the build
     configuration the host already has (every file of
-    BUILD_CONFIGURATION): regenerating it here could change what the next
-    run builds. Without recipes, with one that RECIPE does not take or
-    that is in NOT_A_RECIPE, without that configuration, or while a
-    leftover container of the machine stays, RuntimeError is raised and
-    nothing is started. A TMPDIR this call created is removed again when
-    the preparation fails before the container starts. The machine's
-    TMPDIR is dropped once the call returns status 0; after any other
-    status or an interruption the container is removed, and the TMPDIR
-    dropped only when the container is gone, as a run does.
+    BUILD_CONFIGURATION, readable by the calling user): regenerating it
+    here could change what the next run builds. Without recipes, with one
+    that RECIPE does not take or that is in NOT_A_RECIPE, without that
+    configuration, or while a leftover container of the machine stays,
+    RuntimeError is raised and nothing is started. A TMPDIR this call
+    created is removed again when the preparation fails before the
+    container starts. The machine's TMPDIR is dropped once the call
+    returns status 0; after any other status or an interruption the
+    container is removed, and the TMPDIR dropped only when the container
+    is gone, as a run does.
     """
     name = machine.machine
     recipes = tuple(recipes)
@@ -239,7 +240,8 @@ def clean_recipes(cfg: Config, machine: Machine, recipes, log_path: Path
             raise RuntimeError(f"Feed {name}: Rezeptname {recipe!r} ist "
                                f"ungueltig")
     conf = cfg.checkout / "builds" / name / "conf"
-    if not all((conf / part).is_file() for part in BUILD_CONFIGURATION):
+    if not all((conf / part).is_file() and os.access(conf / part, os.R_OK)
+               for part in BUILD_CONFIGURATION):
         raise RuntimeError(f"Feed {name}: fuer diese Maschine gibt es noch "
                            f"keine Baukonfiguration")
     if not remove_container(cfg, machine):

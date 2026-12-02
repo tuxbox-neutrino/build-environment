@@ -1071,17 +1071,19 @@ def renumber_held(cfg: Config, machine: str, run: str,
     machine: only the newest result is acted on. A run whose state
     already records the recipes as renumbered starts nothing again;
     those recipes are returned with False. Otherwise the tree the run
-    kept must still be there: the recipe of each backwards package is
-    the OE field of its control data, read from the file the tree's
-    index names (indexed_control). Without allow_kernel the recipes of
-    every kernel image package of the tree are determined the same way,
-    and a selected recipe among them is refused: its new build may
-    differ from the image the line started with, and the guard would
-    then hold every later run for a changed kernel image, which cannot
-    be approved in this line. Nothing is uploaded and the feed store is
-    not touched; the run's state records the recipes as renumbered.
-    Returns the recipes sorted and True. Raises RuntimeError with the
-    reason; nothing is started unless every recipe is known and allowed.
+    kept must still be there, and its index must name every package once
+    across its architectures, as the guard requires, before any recipe
+    is resolved: the recipe of each backwards package is the OE field of
+    its control data, read from the file the tree's index names
+    (indexed_control). Without allow_kernel the recipes of every kernel
+    image package of the tree are determined the same way, and a
+    selected recipe among them is refused: its new build may differ from
+    the image the line started with, and the guard would then hold every
+    later run for a changed kernel image, which cannot be approved in
+    this line. Nothing is uploaded and the feed store is not touched; the
+    run's state records the recipes as renumbered. Returns the recipes
+    sorted and True. Raises RuntimeError with the reason; nothing is
+    started unless every recipe is known and allowed.
     """
     if not is_build_id(run):
         raise RuntimeError(f"Lauf {run!r}: ungueltige Kennung")
@@ -1114,8 +1116,12 @@ def renumber_held(cfg: Config, machine: str, run: str,
     tree = cfg.artifacts_dir / run / "feed" / machine
     if not tree.is_dir():
         raise _tree_gone(machine, run)
+    feed = read_feed(tree)
+    # The guard's check: a name in two architectures leaves open which
+    # file names the recipe.
+    flatten(feed)
     indexed = {name: (arch, package)
-               for arch, packages_of in read_feed(tree).items()
+               for arch, packages_of in feed.items()
                for name, package in packages_of.items()}
 
     def recipe_of(name: str) -> str:

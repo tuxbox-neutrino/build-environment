@@ -1,5 +1,6 @@
 import dataclasses
 import hashlib
+import os
 import subprocess
 from pathlib import Path
 
@@ -632,13 +633,21 @@ def test_a_cleaning_whose_preparation_fails_drops_only_a_tmpdir_it_made(
         assert (tmp_dir(cfg, machine) / "work").is_dir()
 
 
+@pytest.mark.parametrize("unreadable", [False, True])
 @pytest.mark.parametrize("missing", ["local.conf", "bblayers.conf"])
 def test_cleaning_needs_both_files_of_the_build_configuration(
-        tmp_path, monkeypatch, missing):
+        tmp_path, monkeypatch, missing, unreadable):
     # The script that sets up the build environment writes a missing one
     # anew, and the next run would then build with another configuration.
+    # One the calling user cannot read is of no use to the build either.
     cfg = _cleaning_config(tmp_path)
-    (cfg.checkout / "builds" / "hd51" / "conf" / missing).unlink()
+    path = cfg.checkout / "builds" / "hd51" / "conf" / missing
+    if unreadable:
+        if os.geteuid() == 0:
+            pytest.skip("root reads every file")
+        path.chmod(0)
+    else:
+        path.unlink()
     calls = _docker(monkeypatch, left="")
     with pytest.raises(RuntimeError, match=(
             "^Feed hd51: fuer diese Maschine gibt es noch keine "

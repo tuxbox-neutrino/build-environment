@@ -28,6 +28,43 @@ def test_phase_transitions_are_recorded(tmp_path):
     assert data["phases"][-1]["ended"] is not None
 
 
+def _statuses(state: BuildState) -> list[tuple[str, str]]:
+    return [(p["phase"], p["status"]) for p in state.read()["phases"]]
+
+
+def test_finish_closes_the_newest_entry_with_the_status_asked_for(tmp_path):
+    state = BuildState(tmp_path, "20260922T060000Z")
+    for commit in ("c1", "c2"):
+        state.start("update")
+        state.finish("update", "restart", commit=commit)
+    state.start("build")
+    state.finish("update", "failed", was="restart", problem="p")
+    assert _statuses(state) == [("update", "restart"), ("update", "failed"),
+                                ("build", "running")]
+    older, newest, _ = state.read()["phases"]
+    assert (newest["commit"], newest["problem"]) == ("c2", "p")
+    assert "problem" not in older
+
+
+def test_finish_without_an_entry_of_that_status_appends_a_closed_one(
+        tmp_path):
+    state = BuildState(tmp_path, "20260922T060000Z")
+    state.start("update")
+    state.finish("update", "failed", was="restart", problem="p")
+    assert _statuses(state) == [("update", "running"), ("update", "failed")]
+    appended = state.read()["phases"][-1]
+    assert appended["ended"] is not None and appended["problem"] == "p"
+
+
+def test_finish_closes_the_running_entry_by_default(tmp_path):
+    state = BuildState(tmp_path, "20260922T060000Z")
+    state.start("update")
+    state.finish("update", "restart")
+    state.start("update")
+    state.finish("update", "ok")
+    assert _statuses(state) == [("update", "restart"), ("update", "ok")]
+
+
 def test_machine_results_accumulate(tmp_path):
     state = BuildState(tmp_path, "20260922T060000Z")
     state.machine_result("hd51", "ok", image_version="4.0.35.486")

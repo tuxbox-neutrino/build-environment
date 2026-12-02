@@ -1,28 +1,41 @@
+import io
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from entryscript import SCRIPT, _load_cli
 from fakeline import FakeLine
 from feedhelpers import make_feed
 from tuxbox_release import runner as runner_module
 from tuxbox_release.runner import (should_power_off, preflight, PHASES,
                                    MIN_FREE_GB, commit_is_published, run,
-                                   install_signal_handlers, release_feed)
+                                   install_signal_handlers, release_feed,
+                                   RESTARTED_ENV)
 from tuxbox_release.build import container_name
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.feedguard import fingerprint
 from tuxbox_release.feedstore import FeedStore
-from tuxbox_release.notify import deadman_message, issue_fingerprint
+from tuxbox_release.notify import (deadman_message, issue_fingerprint,
+                                   mail_subject)
 from tuxbox_release.publish import Release
-from tuxbox_release.state import BuildState, last_state
+from tuxbox_release.state import BuildState, acquire_lock, last_state
 
 #: The real update step; _prepared_config replaces it for most tests.
 _REAL_UPDATE = runner_module._update
+#: The real reading of the automation's tree; _prepared_config replaces it
+#: with one that never changes.
+_REAL_TREE = runner_module._automation_tree
+#: Tree ids of the directory automation in the fake checkout.
+TREE_A, TREE_B = "a" * 40, "b" * 40
 
 
 def make_config(tmp_path: Path) -> Config:
@@ -151,6 +164,8 @@ def _prepared_config(tmp_path: Path, monkeypatch) -> Config:
                         lambda cfg, machine: True)
     monkeypatch.setattr("tuxbox_release.runner._update",
                         lambda cfg, run_dir: "deadbeef")
+    monkeypatch.setattr("tuxbox_release.runner._automation_tree",
+                        lambda checkout: TREE_A)
     monkeypatch.setattr("tuxbox_release.runner.backup_pr_database",
                         lambda cfg, build_id: None)
     # No release exists yet unless a test says otherwise.
@@ -1009,12 +1024,15 @@ class LineRun:
         for name, value in patches.items():
             monkeypatch.setattr(f"tuxbox_release.runner.{name}", value)
 
-    def run(self, build_id: str, aborts: bool = False, **kw) -> int:
+    def run(self, build_id: str, aborts: bool = False, cli=None,
+            argv: list[str] | None = None, **kw) -> int:
+        """One run as build_id; with cli, through cli.main(argv)."""
         for machine, spec in self.specs.items():
             self.deploy[machine] = make_feed(
                 self.tmp / "deploy" / build_id / machine / "ipk", spec)
         self.mp.setattr("tuxbox_release.runner.new_build_id", lambda: build_id)
-        code = run(self.cfg, date(2026, 11, 1), **kw)
+        code = (cli.main(argv) if cli is not None
+                else run(self.cfg, date(2026, 11, 1), **kw))
         errors = [e.read_text() for e in self.cfg.runs_dir.glob("*/error.log")]
         assert bool(errors) == aborts, errors
         return code
@@ -1907,7 +1925,10 @@ def test_a_critical_log_issue_says_where_the_report_is(tmp_path, monkeypatch):
 
 # --- the checkout must be what the run claims to build -------------------------
 
-def _git_answers(monkeypatch, failing: str = "", submodules: str = ""):
+def _git_answers(monkeypatch, failing: str = "", submodules: str = "",
+                 automation: tuple = (TREE_A, TREE_A)):
+    """A fake checkout. automation holds the tree of the directory
+    automation before and after git pull; None where git cannot read it."""
     calls = []
 
     def fake(cmd, **kw):
@@ -1917,6 +1938,12 @@ def _git_answers(monkeypatch, failing: str = "", submodules: str = ""):
         out = submodules if joined.startswith("git submodule status") else ""
         if joined == "git rev-parse HEAD":
             out = "deadbeef\n"
+        if joined == "git rev-parse HEAD:automation":
+            pulled = any(c[:2] == ["git", "pull"] for c in calls)
+            tree = automation[pulled]
+            # git rev-parse repeats an argument it cannot resolve.
+            rc, out = ((128, "HEAD:automation\n") if tree is None
+                       else (0, f"{tree}\n"))
         return subprocess.CompletedProcess(cmd, rc, out, "")
     monkeypatch.setattr("tuxbox_release.runner.subprocess.run", fake)
     return calls
@@ -1955,3 +1982,375 @@ def test_a_clean_checkout_reports_its_commit(tmp_path, monkeypatch):
     assert [c[:3] for c in calls] == [
         ["git", "pull", "--rebase"], ["git", "submodule", "update"],
         ["git", "submodule", "status"], ["git", "rev-parse", "HEAD"]]
+
+
+# --- a run whose update changed the automation starts over with it -------------
+
+class Replaced(Exception):
+    """Where the entry script would replace its process."""
+
+
+def _automation_run(tmp_path: Path, monkeypatch, automation: tuple,
+                    restarted: bool = False):
+    """A LineRun over the fake checkout with the automation trees given,
+    to be driven through the entry script's main.
+
+    restarted sets the variable of a run that replaced itself. Returns
+    the run, the entry script and the replacing calls it made. The stand-in
+    for that call takes and gives back the run lock, as another run could
+    at that moment, and raises Replaced: nothing after the real call runs
+    in the old process.
+    """
+    lr = LineRun(tmp_path, monkeypatch)
+    monkeypatch.setattr("tuxbox_release.runner._update", _REAL_UPDATE)
+    monkeypatch.setattr("tuxbox_release.runner._automation_tree", _REAL_TREE)
+    _git_answers(monkeypatch, automation=automation)
+    if restarted:
+        monkeypatch.setenv(RESTARTED_ENV, "1")
+    else:
+        monkeypatch.delenv(RESTARTED_ENV, raising=False)
+    cli = _load_cli()
+    monkeypatch.setattr(cli, "load_config",
+                        lambda path, require_secrets: lr.cfg)
+    monkeypatch.setattr(cli, "install_signal_handlers", lambda: None)
+    replaced = []
+
+    def replace(executable, args, env):
+        with acquire_lock(lr.cfg.state_dir):
+            pass
+        replaced.append((executable, args, env))
+        raise Replaced
+    monkeypatch.setattr(cli, "_replace_process", replace)
+    return lr, cli, replaced
+
+
+def _phases(lr: LineRun) -> list[tuple[str, str]]:
+    return [(p["phase"], p["status"])
+            for p in last_state(lr.cfg.state_dir)["phases"]]
+
+
+@pytest.mark.parametrize("argv", [
+    ["run", "--env", "release.env"],
+    ["--env", "release.env", "run", "--packages-only"],
+    ["--dry-run", "run", "--env", "release.env"],
+    ["run", "--keep-draft", "--env", "release.env"],
+], ids=" ".join)
+def test_a_run_whose_update_changed_the_automation_starts_over(
+        tmp_path, monkeypatch, argv):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (TREE_A, TREE_B))
+    with pytest.raises(Replaced):
+        lr.run(ID1, cli=cli, argv=list(argv))
+    assert replaced == [(sys.executable, [sys.executable, str(SCRIPT), *argv],
+                         {**os.environ, RESTARTED_ENV: "1"})]
+    state = last_state(lr.cfg.state_dir)
+    assert state["build_id"] == ID1
+    assert _phases(lr) == [("preflight", "ok"), ("update", "restart")]
+    assert state["phases"][1]["commit"] == "deadbeef"
+    assert state["machines"] == {}
+    assert lr.events == [] and lr.mails == [] and lr.issues == []
+    assert not (tmp_path / "shutdown").exists()
+    assert not list(lr.cfg.runs_dir.glob("*/error.log"))
+
+
+def test_the_output_is_flushed_before_the_process_is_replaced(tmp_path,
+                                                              monkeypatch):
+    lr, cli, _ = _automation_run(tmp_path, monkeypatch, (TREE_A, TREE_B))
+    order = []
+
+    class Stream(io.StringIO):
+        def flush(self):
+            order.append(self)
+    out, err = Stream(), Stream()
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(
+        executable=sys.executable, argv=sys.argv, stdout=out, stderr=err))
+
+    def replace(executable, args, env):
+        order.append("replace")
+        raise Replaced
+    monkeypatch.setattr(cli, "_replace_process", replace)
+    with pytest.raises(Replaced):
+        lr.run(ID1, cli=cli, argv=["run"])
+    assert order[-1] == "replace"
+    assert out in order and err in order
+
+
+#: What the replacing call raises when the process cannot be replaced, and
+#: the update's problem it becomes, with the credential masked.
+EXEC_ERROR = OSError(8, "Exec format error: https://bot:geheim@example.org/x")
+RESTART_FAILED = ("Neustart mit dem neuen Stand der Automatik fehlgeschlagen: "
+                  "[Errno 8] Exec format error: https://***@example.org/x")
+
+
+def _refused(executable, args, env):
+    raise EXEC_ERROR
+
+
+@pytest.mark.parametrize("argv, kind", [
+    (["run"], "Monatsbuild"), (["run", "--packages-only"], "Paketlauf")],
+    ids=["image", "packages"])
+def test_a_restart_that_cannot_replace_the_process_fails_the_update(
+        tmp_path, monkeypatch, capsys, argv, kind):
+    lr, cli, _ = _automation_run(tmp_path, monkeypatch, (TREE_A, TREE_B))
+    monkeypatch.setattr(cli, "_replace_process", _refused)
+    assert lr.run(ID1, cli=cli, argv=argv) == 1
+    _update_failed(lr, kind, RESTART_FAILED)
+    assert capsys.readouterr().err == f"{RESTART_FAILED}\n"
+    assert not (lr.cfg.state_dir / "run.lock").exists()
+    with acquire_lock(lr.cfg.state_dir):
+        pass
+
+
+def test_a_failed_restart_whose_mail_fails_still_ends_with_status_1(
+        tmp_path, monkeypatch, capsys):
+    lr, cli, _ = _automation_run(tmp_path, monkeypatch, (TREE_A, TREE_B))
+    monkeypatch.setattr(cli, "_replace_process", _refused)
+
+    def refused_mail(cfg, subject, body):
+        raise RuntimeError("msmtp endete mit 75: cannot connect")
+    monkeypatch.setattr("tuxbox_release.runner.send_mail", refused_mail)
+    assert lr.run(ID1, cli=cli, argv=["run", "--packages-only"]) == 1
+    unsent = (f'Mail "{mail_subject("Paketlauf nicht gestartet")}" liess '
+              f'sich nicht senden: msmtp endete mit 75: cannot connect')
+    state = last_state(lr.cfg.state_dir)
+    assert _phases(lr) == [("preflight", "ok"), ("update", "failed")]
+    assert state["phases"][1]["problem"] == RESTART_FAILED
+    assert state["mail_errors"] == [unsent]
+    assert capsys.readouterr().err.splitlines() == [RESTART_FAILED, unsent]
+    assert lr.events == [] and lr.issues == []
+
+
+def test_a_replacing_call_that_returns_fails_the_update(tmp_path,
+                                                        monkeypatch, capsys):
+    lr, cli, _ = _automation_run(tmp_path, monkeypatch, (TREE_A, TREE_B))
+    monkeypatch.setattr(cli, "_replace_process",
+                        lambda executable, args, env: None)
+    other = []
+    monkeypatch.setattr(cli, "_deadman", lambda cfg: other.append(cfg) or 0)
+    assert lr.run(ID1, cli=cli, argv=["run", "--packages-only"]) == 1
+    problem = ("Neustart mit dem neuen Stand der Automatik fehlgeschlagen: "
+               "der Prozess wurde nicht ersetzt")
+    _update_failed(lr, "Paketlauf", problem)
+    assert capsys.readouterr().err == f"{problem}\n"
+    assert other == [], "the run went on into another command"
+
+
+@pytest.mark.parametrize("mail", ["delivered", "refused"])
+def test_a_failed_restart_leaves_last_json_to_the_newest_writer(
+        tmp_path, monkeypatch, mail):
+    lr, cli, _ = _automation_run(tmp_path, monkeypatch, (TREE_A, TREE_B))
+    last = lr.cfg.state_dir / "last.json"
+    newer = b'{"build_id": "20261101T060001Z"}\n'
+
+    def refused(executable, args, env):
+        last.write_bytes(newer)  # another run, once the lock was free
+        raise EXEC_ERROR
+    monkeypatch.setattr(cli, "_replace_process", refused)
+    if mail == "refused":
+        monkeypatch.setattr("tuxbox_release.runner.send_mail",
+                            lambda cfg, subject, body: 1 / 0)
+    assert lr.run(ID1, cli=cli, argv=["run", "--packages-only"]) == 1
+    assert last.read_bytes() == newer
+    own = json.loads((lr.cfg.state_dir / f"{ID1}.json").read_text())
+    assert [(p["phase"], p["status"]) for p in own["phases"]] == [
+        ("preflight", "ok"), ("update", "failed")]
+    assert own["phases"][1]["problem"] == RESTART_FAILED
+    assert len(own.get("mail_errors", [])) == (mail == "refused")
+
+
+def test_an_automation_unreadable_before_the_update_counts_as_changed(
+        tmp_path, monkeypatch):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (None, TREE_B))
+    with pytest.raises(Replaced):
+        lr.run(ID1, cli=cli, argv=["run", "--packages-only"])
+    assert len(replaced) == 1
+    assert _phases(lr) == [("preflight", "ok"), ("update", "restart")]
+    assert lr.events == [] and lr.mails == []
+
+
+def test_a_signal_during_the_wait_for_a_new_build_id_fails_the_update(
+        tmp_path, monkeypatch):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (TREE_A, TREE_B))
+    aborted = "SIGTERM erhalten, Lauf abgebrochen"
+
+    def interrupted(build_id):
+        raise runner_module.RunAborted(aborted)
+    monkeypatch.setattr("tuxbox_release.runner._await_next_build_id",
+                        interrupted)
+    assert lr.run(ID1, aborts=True, cli=cli,
+                  argv=["run", "--packages-only"]) == 1
+    assert replaced == []
+    state = last_state(lr.cfg.state_dir)
+    assert _phases(lr) == [("preflight", "ok"), ("update", "failed")]
+    assert state["phases"][1]["error"] == aborted
+    [(subject, body)] = lr.mails
+    assert subject == mail_subject("Paketlauf abgebrochen")
+    assert body.startswith(f"Lauf {ID1} brach ab:\n\n{aborted}\n\n")
+    assert lr.events == [] and lr.issues == []
+
+
+def test_main_without_arguments_restarts_with_those_of_the_command(
+        tmp_path, monkeypatch):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (TREE_A, TREE_B))
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "run", "--packages-only"])
+    with pytest.raises(Replaced):
+        lr.run(ID1, cli=cli, argv=None)
+    [(_, args, _)] = replaced
+    assert args == [sys.executable, str(SCRIPT), "run", "--packages-only"]
+
+
+def test_the_restart_comes_before_the_check_for_an_unpublished_commit(
+        tmp_path, monkeypatch):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (TREE_A, TREE_B))
+    monkeypatch.setattr("tuxbox_release.runner.commit_is_published",
+                        lambda checkout, commit: False)
+    with pytest.raises(Replaced):
+        lr.run(ID1, cli=cli, argv=["run"])
+    assert len(replaced) == 1
+    assert _phases(lr) == [("preflight", "ok"), ("update", "restart")]
+    assert lr.mails == []
+
+
+def test_an_update_outside_the_automation_lets_the_run_go_on(tmp_path,
+                                                             monkeypatch):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (TREE_A, TREE_A))
+    assert lr.run(ID1, cli=cli, argv=["run", "--packages-only"]) == 0
+    assert replaced == []
+    assert _phases(lr) == [("preflight", "ok"), ("update", "ok"),
+                           ("build", "ok"), ("collect", "ok"),
+                           ("publish", "ok"), ("finish", "ok")]
+    assert [e for e in lr.events if e[0] == "build"] == [
+        ("build", "hd51"), ("build", "hd60")]
+    assert lr.line.pointer == {"hd51": ID1, "hd60": ID1}
+
+
+def test_the_restarted_run_is_a_normal_run(tmp_path, monkeypatch):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (TREE_B, TREE_B), restarted=True)
+    assert lr.run(ID1, cli=cli, argv=["run"]) == 0
+    assert replaced == []
+    assert _phases(lr) == [("preflight", "ok"), ("update", "ok"),
+                           ("build", "ok"), ("collect", "ok"),
+                           ("publish", "ok"), ("finish", "ok")]
+    [release] = lr.published
+    assert _asset_names(release) == ["SHA256SUMS",
+                                     "tuxbox-image-hd51_multi.zip",
+                                     "tuxbox-image-hd60_multi.zip"]
+    assert (tmp_path / "shutdown").exists()
+
+
+def _update_failed(lr: LineRun, kind: str, problem: str) -> None:
+    """The run stopped in its update with problem, reported as such."""
+    state = last_state(lr.cfg.state_dir)
+    assert _phases(lr) == [("preflight", "ok"), ("update", "failed")]
+    assert state["phases"][1]["problem"] == problem
+    assert state["phases"][1]["commit"] == "deadbeef"
+    assert lr.mails == [(mail_subject(f"{kind} nicht gestartet"), problem)]
+    assert lr.events == [] and lr.issues == []
+    assert not (lr.tmp / "shutdown").exists()
+
+
+@pytest.mark.parametrize("before, problem", [
+    (TREE_A, "Die Automatik hat sich waehrend des Laufs erneut geaendert; "
+             "den Lauf neu starten"),
+    (None, "Der Stand der Automatik war vor der Aktualisierung nicht "
+           "lesbar; den Lauf neu starten")],
+    ids=["changed-again", "unreadable-before"])
+@pytest.mark.parametrize("argv, kind", [
+    (["run"], "Monatsbuild"), (["run", "--packages-only"], "Paketlauf")],
+    ids=["image", "packages"])
+def test_a_restarted_run_does_not_restart_again(
+        tmp_path, monkeypatch, argv, kind, before, problem):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (before, TREE_B), restarted=True)
+    assert lr.run(ID1, cli=cli, argv=argv) == 1
+    assert replaced == []
+    _update_failed(lr, kind, problem)
+
+
+@pytest.mark.parametrize("before", [TREE_A, None],
+                         ids=["readable-before", "unreadable-before"])
+def test_an_automation_unreadable_after_the_update_stops_the_run(
+        tmp_path, monkeypatch, before):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (before, None))
+    assert lr.run(ID1, cli=cli, argv=["run", "--packages-only"]) == 1
+    assert replaced == []
+    _update_failed(lr, "Paketlauf", "Der Stand der Automatik ist nach der "
+                                    "Aktualisierung nicht lesbar")
+
+
+class _Clock:
+    """The runner's time source, standing at now; sleeping moves it on."""
+
+    def __init__(self, monkeypatch, now: float):
+        self.now, self.slept = now, []
+        monkeypatch.setattr(runner_module.time, "time", lambda: self.now)
+        monkeypatch.setattr(runner_module.time, "sleep", self.sleep)
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def build_id(self) -> str:
+        """The build id new_build_id gives at this clock's time."""
+        return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.now))
+
+
+#: A quarter into the second 2026-11-18T19:33:20Z.
+QUARTER_PAST = 1795030400.25
+
+
+def test_the_run_that_takes_over_gets_a_build_id_of_its_own(tmp_path,
+                                                            monkeypatch):
+    lr, cli, replaced = _automation_run(tmp_path, monkeypatch,
+                                        (TREE_A, TREE_B))
+    clock = _Clock(monkeypatch, QUARTER_PAST)
+    monkeypatch.setattr("tuxbox_release.runner.new_build_id", clock.build_id)
+    with pytest.raises(Replaced):
+        cli.main(["run", "--dry-run"])
+    assert len(replaced) == 1
+    assert last_state(lr.cfg.state_dir)["build_id"] == "20261118T193320Z"
+    assert clock.slept == [0.75]
+    assert clock.build_id() == "20261118T193321Z"
+
+
+def test_the_wait_for_a_new_build_id_takes_at_most_a_second(monkeypatch):
+    clock = _Clock(monkeypatch, QUARTER_PAST)
+    runner_module._await_next_build_id(ID1)
+    assert clock.slept == [], "a build id of an earlier second needs no wait"
+    runner_module._await_next_build_id("20261118T193320Z")
+    assert clock.slept == [0.75]
+    # A clock set back during the run: the build id lies an hour ahead.
+    runner_module._await_next_build_id("20261118T203321Z")
+    assert clock.slept == [0.75, 1.0]
+
+
+def test_the_automation_tree_changes_only_with_the_automation(tmp_path):
+    repo = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-b", "master", str(repo)], check=True,
+                   capture_output=True)
+    assert _REAL_TREE(repo) is None, "a checkout without a commit"
+    for name in ("automation/tuxbox-release", "cli.py",
+                 "meta-layer/conf/layer.conf"):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text("1")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "erster")
+    first = _REAL_TREE(repo)
+    assert re.fullmatch(r"[0-9a-f]{40}", first)
+
+    (repo / "cli.py").write_text("2")
+    (repo / "meta-layer" / "conf" / "layer.conf").write_text("2")
+    _git(repo, "commit", "-am", "Layer und cli.py")
+    assert _REAL_TREE(repo) == first
+
+    (repo / "automation" / "tuxbox-release").write_text("2")
+    _git(repo, "commit", "-am", "Automatik")
+    assert _REAL_TREE(repo) not in (None, first)
+    assert _REAL_TREE(tmp_path / "missing") is None

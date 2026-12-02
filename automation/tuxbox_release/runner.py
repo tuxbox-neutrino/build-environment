@@ -9,9 +9,10 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 from dataclasses import asdict, dataclass, field, replace
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .build import (RECIPE, build_machine, clean_recipes, cleanup_tmpdir,
@@ -67,8 +68,27 @@ MAIL_CHANGES = 40
 ROLLBACK_STAGE = "rollback-stage"
 
 
+#: Set in the environment of a run that replaced itself because its update
+#: changed the automation; such a run does not replace itself again.
+RESTARTED_ENV = "TUXBOX_RELEASE_RESTARTED"
+
+
 class RunAborted(RuntimeError):
     """The run was stopped from outside; never handled per machine."""
+
+
+class RestartRun(BaseException):
+    """The update pulled a new state of the automation; the run starts over.
+
+    Not an Exception, so the handlers that record and mail a failed run
+    let it pass; the run lock is released on its way out of run(). It
+    carries the run's state and kind for restart_failed.
+    """
+
+    def __init__(self, state: BuildState, kind: str):
+        super().__init__(state.build_id)
+        self.state = state
+        self.kind = kind
 
 
 def commit_is_published(checkout: Path, commit: str) -> bool:
@@ -168,6 +188,54 @@ def _update(cfg: Config, run_dir: Path) -> str:
     if head.returncode != 0 or not head.stdout.strip():
         raise RuntimeError("git pull fehlgeschlagen: HEAD ist nicht lesbar")
     return head.stdout.strip()
+
+
+def _automation_tree(checkout: Path) -> str | None:
+    """Id of the tree of the directory automation at HEAD; None if unreadable.
+
+    The modules of a running process come from this tree. cli.py, the
+    Makefile and the layers run in subprocesses and always use the state
+    on disk, so they do not count.
+    """
+    try:
+        result = subprocess.run(["git", "rev-parse", "HEAD:automation"],
+                                cwd=checkout, capture_output=True, text=True,
+                                check=False)
+    except OSError:
+        return None
+    tree = result.stdout.strip()
+    return tree if result.returncode == 0 and tree else None
+
+
+def restart_failed(cfg: Config, restart: RestartRun, reason: str) -> None:
+    """Report that the process of a restart could not be replaced.
+
+    The problem goes to stderr, the update phase of the run turns from
+    "restart" into "failed" and the mail is sent as for the other
+    failures of the update phase; a mail that fails is printed and kept.
+    The run lock is not taken again: only the run's own state file is
+    written, last.json is left to the newest writer.
+    """
+    problem = (f"Neustart mit dem neuen Stand der Automatik fehlgeschlagen: "
+               f"{mask_credentials(reason)}")
+    print(problem, file=sys.stderr)
+    restart.state.end()
+    restart.state.finish("update", "failed", was="restart", problem=problem)
+    _report_mail(cfg, restart.state,
+                 mail_subject(f"{restart.kind} nicht gestartet"), problem)
+
+
+def _await_next_build_id(build_id: str) -> None:
+    """Wait, at most a second, until the clock has left build_id's second.
+
+    Build ids count seconds; the run that takes over after a restart
+    needs one of its own.
+    """
+    started = datetime.strptime(build_id, "%Y%m%dT%H%M%SZ").replace(
+        tzinfo=timezone.utc).timestamp()
+    wait = started + 1 - time.time()
+    if wait > 0:
+        time.sleep(min(wait, 1.0))
 
 
 def _fenced(text: str) -> str:
@@ -275,7 +343,9 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     """Every phase of one run, in order.
 
     Raises on anything unexpected; run() turns that into a recorded and
-    reported failure.
+    reported failure. Raises RestartRun once an update that changed the
+    automation is recorded as "restart"; the variable RESTARTED_ENV turns
+    a second change into a failed update.
     """
     kind = "Paketlauf" if packages_only else "Monatsbuild"
     state.start("preflight")
@@ -306,13 +376,33 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     state.finish("preflight", "ok")
 
     state.start("update")
+    automation = _automation_tree(cfg.checkout)
     commit = _update(cfg, run_dir)
-    if not dry_run and not commit_is_published(cfg.checkout, commit):
+    pulled = _automation_tree(cfg.checkout)
+    problem = ""
+    if pulled is None:
+        problem = ("Der Stand der Automatik ist nach der Aktualisierung "
+                   "nicht lesbar")
+    elif automation is None and RESTARTED_ENV in os.environ:
+        problem = ("Der Stand der Automatik war vor der Aktualisierung "
+                   "nicht lesbar; den Lauf neu starten")
+    elif pulled != automation and RESTARTED_ENV in os.environ:
+        problem = ("Die Automatik hat sich waehrend des Laufs erneut "
+                   "geaendert; den Lauf neu starten")
+    elif pulled != automation:
+        # This process still runs the modules it imported before the pull.
+        # The wait comes while the phase is open, so that a signal during
+        # it fails the phase instead of leaving "restart" behind.
+        _await_next_build_id(build_id)
+        state.finish("update", "restart", commit=commit)
+        raise RestartRun(state, kind)
+    elif not dry_run and not commit_is_published(cfg.checkout, commit):
         # A release points at a commit. If GitHub has never seen it,
         # gh release create --target refuses - after the build, not before.
         problem = (f"Commit {commit} liegt auf keinem Remote-Branch. "
                    f"gh release create --target wuerde ihn ablehnen. "
                    f"Erst pushen, dann den Lauf wiederholen.")
+    if problem:
         state.finish("update", "failed", commit=commit, problem=problem)
         _report_mail(cfg, state, mail_subject(f"{kind} nicht gestartet"),
                      problem)

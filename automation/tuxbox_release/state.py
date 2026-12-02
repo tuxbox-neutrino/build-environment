@@ -41,6 +41,7 @@ class BuildState:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.build_id = build_id
         self.path = self.state_dir / f"{build_id}.json"
+        self._writes_last = True
         if not self.path.exists():
             self._write({
                 "build_id": build_id,
@@ -58,8 +59,18 @@ class BuildState:
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n",
                        encoding="utf-8")
         tmp.replace(self.path)
-        (self.state_dir / "last.json").write_text(
-            json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        if self._writes_last:
+            (self.state_dir / "last.json").write_text(
+                json.dumps(data, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8")
+
+    def end(self) -> None:
+        """Write only the run's own file from now on.
+
+        For a run that has given back its lock: last.json, which follows
+        the newest writer, is left alone, as update_run does.
+        """
+        self._writes_last = False
 
     def read(self) -> dict:
         return self._read_raw()
@@ -70,10 +81,16 @@ class BuildState:
                                "started": _now(), "ended": None})
         self._write(data)
 
-    def finish(self, phase: str, status: str, **extra) -> None:
+    def finish(self, phase: str, status: str, was: str = "running",
+               **extra) -> None:
+        """Close the newest entry of phase whose status is was with status.
+
+        was is "running" by default, the open entry of the phase. Without
+        such an entry, a closed entry is appended.
+        """
         data = self._read_raw()
         for entry in reversed(data["phases"]):
-            if entry["phase"] == phase and entry["status"] == "running":
+            if entry["phase"] == phase and entry["status"] == was:
                 entry.update(status=status, ended=_now(), **extra)
                 break
         else:

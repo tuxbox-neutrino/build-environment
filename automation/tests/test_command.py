@@ -1,7 +1,5 @@
 """The operator's commands of tuxbox-release: run, status, approve, rollback."""
 import gzip
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
@@ -15,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from entryscript import SCRIPT, _load_cli
 from fakeline import FakeLine
 from feedhelpers import _control_of, make_feed, make_ipk, write_indexes
 from tuxbox_release import runner
@@ -26,7 +25,6 @@ from tuxbox_release.feedpublish import RecordUnreadable
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.state import BuildState, acquire_lock, update_run
 
-SCRIPT = Path(__file__).resolve().parent.parent / "tuxbox-release"
 ID1, ID2 = "20261101T060000Z", "20261102T060000Z"
 ROLLBACK_ID = "20261102T120000Z"
 ID3, ID4, ID5 = "20261103T060000Z", "20261104T060000Z", "20261105T060000Z"
@@ -35,15 +33,6 @@ FP = "0123456789ab"
 FEED_SETTINGS = {"TUXBOX_FEED_BASE_URL": "https://feed.example.org/ipk",
                  "TUXBOX_FEED_DEST": "feed-host:", "TUXBOX_FEED_LINE": "4.0",
                  "TUXBOX_PR_AUTHORITY": "a1"}
-
-
-def _load_cli():
-    loader = importlib.machinery.SourceFileLoader("tuxbox_release_cli",
-                                                  str(SCRIPT))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
 
 
 @pytest.fixture

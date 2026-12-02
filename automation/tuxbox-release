@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Entry point for the Tuxbox-OS release runs and the operator's commands."""
 import argparse
+import os
 import sys
 from datetime import date
 from pathlib import Path
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -13,9 +15,10 @@ from tuxbox_release.feedguard import APPROVABLE, is_fingerprint
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import (deadman_message, mail_subject,
                                    send_mail)
-from tuxbox_release.runner import (install_signal_handlers, release_held,
+from tuxbox_release.runner import (RESTARTED_ENV, RestartRun,
+                                   install_signal_handlers, release_held,
                                    renumber_held, renumber_helps,
-                                   rollback_feed, run)
+                                   restart_failed, rollback_feed, run)
 from tuxbox_release.state import acquire_lock, is_build_id, last_state
 
 DEFAULT_ENV = "/etc/tuxbox-release.env"
@@ -286,6 +289,12 @@ def _deadman(cfg: Config) -> int:
     return 0
 
 
+def _replace_process(executable: str, args: list[str],
+                     env: dict[str, str]) -> NoReturn:
+    """Replace this process by executable with args and env."""
+    os.execve(executable, args, env)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
 
@@ -296,9 +305,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "run":
         install_signal_handlers()
-        return run(cfg, date.today(), dry_run=args.dry_run,
-                   keep_draft=args.keep_draft,
-                   packages_only=args.packages_only)
+        try:
+            return run(cfg, date.today(), dry_run=args.dry_run,
+                       keep_draft=args.keep_draft,
+                       packages_only=args.packages_only)
+        except RestartRun as restart:
+            # The run has given back its lock; the pulled code starts it
+            # anew in this process, once.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            try:
+                _replace_process(
+                    sys.executable,
+                    [sys.executable, str(Path(__file__).resolve()),
+                     *(sys.argv[1:] if argv is None else argv)],
+                    {**os.environ, RESTARTED_ENV: "1"})
+            except OSError as exc:
+                reason = str(exc)
+            else:
+                reason = "der Prozess wurde nicht ersetzt"
+            restart_failed(cfg, restart, reason)
+            return 1
     if args.command == "status":
         return _status(cfg)
     if args.command == "approve":

@@ -1869,8 +1869,14 @@ def test_a_rollback_repairs_a_line_whose_records_are_unreadable(
         _release(tmp_path, env, ID3, "1.2-r0")
 
 
+TRUNCATED = "Feed hd51/line.json: Antwort unvollstaendig"
+
+
+@pytest.mark.parametrize("error, problem", [
+    (RecordUnreadable("Feed hd51/line.json: unlesbar"), "line.json unlesbar"),
+    (RuntimeError(TRUNCATED), f"line.json nicht lesbar: {TRUNCATED}")])
 def test_a_rollback_ignores_a_line_json_its_upload_cannot_read(
-        tmp_path, cli, line, capsys, monkeypatch):
+        tmp_path, cli, line, capsys, monkeypatch, error, problem):
     # Readable when the rollback starts, unreadable when it publishes.
     env = _env(tmp_path)
     _two_generations(tmp_path, env)
@@ -1879,16 +1885,75 @@ def test_a_rollback_ignores_a_line_json_its_upload_cannot_read(
     def flaky(cfg, machine):
         reads.append(machine)
         if len(reads) == 2:
-            raise RecordUnreadable("Feed hd51/line.json: unlesbar")
+            raise error
         return line.published_line(cfg, machine)
     monkeypatch.setattr("tuxbox_release.runner.published_line", flaky)
     capsys.readouterr()
     assert _rollback(cli, env) == 0
     assert capsys.readouterr().err == (
-        "Warnung: der Linie von hd51 fehlen Angaben (line.json unlesbar); "
-        "die Rueckdrehung nimmt, was der Feed-Zustand hat\n")
+        f"Warnung: der Linie von hd51 fehlen Angaben ({problem}); "
+        f"die Rueckdrehung nimmt, was der Feed-Zustand hat\n")
     assert line.pointer == {"hd51": ROLLBACK_ID}
     assert line.uploads[-1] == ("hd51", ROLLBACK_ID, ID2)
+
+
+@pytest.mark.parametrize("record, reader, error", [
+    ("line.json", "published_line", TRUNCATED),
+    ("line.json", "published_line", "Feed hd51/line.json: HTTP-Status 500"),
+    ("highwater.json", "published_highwater",
+     "Feed hd51/highwater.json: Antwort unvollstaendig")])
+def test_a_rollback_passes_a_record_the_line_cannot_deliver(
+        tmp_path, cli, line, capsys, monkeypatch, record, reader, error):
+    # Every request for the record fails; the rollback works from the
+    # store and names the record once.
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    reads = []
+
+    def failing(cfg, machine):
+        reads.append(machine)
+        raise RuntimeError(error)
+    monkeypatch.setattr(f"tuxbox_release.runner.{reader}", failing)
+    capsys.readouterr()
+
+    assert _rollback(cli, env) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err == (f"Warnung: der Linie von hd51 fehlen Angaben "
+                            f"({record} nicht lesbar: {error}); die "
+                            f"Rueckdrehung nimmt, was der Feed-Zustand hat\n")
+    assert reads == ["hd51"] * (2 if record == "line.json" else 1)
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+    served = line.root / "hd51" / ROLLBACK_ID
+    assert json.loads((served / "line.json").read_text())["rollback"] == ID1
+    assert json.loads((served / "highwater.json").read_text()
+                      ) == _store(env).load_highwater()
+    # A release fails on the same read.
+    with pytest.raises(RuntimeError, match=f"^{error}$"):
+        _release(tmp_path, env, ID3, "1.2-r0")
+    assert line.pointer == {"hd51": ROLLBACK_ID}
+
+
+@pytest.mark.parametrize("at", [1, 2])
+def test_an_interruption_while_a_rollback_reads_the_line_aborts_it(
+        tmp_path, cli, line, capsys, monkeypatch, at):
+    # at: the read that is interrupted, before the rollback starts (1) or
+    # when it publishes (2).
+    env = _env(tmp_path)
+    _two_generations(tmp_path, env)
+    reads = []
+
+    def killed(cfg, machine):
+        reads.append(machine)
+        if len(reads) == at:
+            raise runner.RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+        return line.published_line(cfg, machine)
+    monkeypatch.setattr("tuxbox_release.runner.published_line", killed)
+    capsys.readouterr()
+    assert _rollback(cli, env) == 1
+    assert capsys.readouterr().err == "SIGTERM erhalten, Lauf abgebrochen\n"
+    assert len(reads) == at
+    assert line.pointer == {"hd51": ID2} and len(line.uploads) == 2
 
 
 def test_an_os_error_of_a_rollback_is_one_line_on_stderr(tmp_path, cli, line,

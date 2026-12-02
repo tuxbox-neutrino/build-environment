@@ -637,12 +637,27 @@ def _served_table(cfg: Config, machine: str) -> dict[str, dict] | None:
             f"Feed {machine}/highwater.json: {exc}") from exc
 
 
-def _record(read, cfg: Config, machine: str):
-    """A record of the line and what is wrong with it: "", fehlt, unlesbar."""
+def _unreadable(exc: RuntimeError) -> str:
+    """What is wrong with a record of the line whose read raised exc."""
+    if isinstance(exc, RecordUnreadable):
+        return "unlesbar"
+    return f"nicht lesbar: {exc}"
+
+
+def _record(read, cfg: Config, machine: str, lenient: bool = False):
+    """A record of the line and what is wrong with it: "", fehlt, unlesbar.
+
+    A read that fails otherwise raises; with lenient it gives "nicht
+    lesbar: <reason>" instead, unless it is an interruption.
+    """
     try:
         record = read(cfg, machine)
-    except RecordUnreadable:
-        return None, "unlesbar"
+    except RunAborted:
+        raise
+    except RuntimeError as exc:
+        if not (lenient or isinstance(exc, RecordUnreadable)):
+            raise
+        return None, _unreadable(exc)
     return record, ("" if record is not None else "fehlt")
 
 
@@ -667,13 +682,17 @@ def _reconcile(cfg: Config, machine: str, store: FeedStore,
     A line that serves indexes serves line.json and highwater.json too;
     for a release a missing or unreadable one (a table entry the guard
     cannot use included) is an error, since the line can then not be
-    compared. Without architectures no index is read and such records are
-    only noted in view and otherwise ignored, so a rollback repairs a
-    line whose indexes or records are broken.
+    compared, and so is a read of one that fails. Without architectures
+    no index is read and such records, those whose read fails included
+    (an interruption apart), are only noted in view and otherwise
+    ignored, so a rollback repairs a line whose indexes or records are
+    broken.
     """
     recorded = store.released_generation()
-    line, line_problem = _record(published_line, cfg, machine)
-    served_table, table_problem = _record(_served_table, cfg, machine)
+    lenient = architectures is None
+    line, line_problem = _record(published_line, cfg, machine, lenient)
+    served_table, table_problem = _record(_served_table, cfg, machine,
+                                          lenient)
     problems = [f"{name} {problem}" for name, problem in
                 (("line.json", line_problem),
                  ("highwater.json", table_problem)) if problem]
@@ -1216,16 +1235,18 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     generation, every generation the store keeps and the one the line
     serves, and the server must not have it yet. Unchanged files are
     linked against the recorded generation or, when the store has none,
-    the served one. A rollback passes lacks: an unreadable line.json is
-    then reported to it and taken as no served generation; a release
-    fails on it.
+    the served one. A rollback passes lacks: a line.json that is unusable
+    or whose read fails (an interruption apart) is then reported to it
+    and taken as no served generation; a release fails on it.
     """
     try:
         line = published_line(cfg, machine)
-    except RecordUnreadable:
+    except RunAborted:
+        raise
+    except RuntimeError as exc:
         if lacks is None:
             raise
-        lacks(["line.json unlesbar"])
+        lacks([f"line.json {_unreadable(exc)}"])
         line = None
     served = line["generation"] if line else ""
     recorded = store.released_generation()
@@ -1289,9 +1310,9 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     removed once the pointer is switched and kept for diagnosis after a
     failure, marked by ROLLBACK_STAGE so housekeeping
     finds it. A rollback is the repair of a broken line: wherever it reads
-    a record of the line that is missing or unreadable, it goes on with
-    what the store holds, and each such record is passed to warn once as
-    one line of text.
+    a record of the line that is missing, unusable or cannot be read (an
+    interrupted read apart), it goes on with what the store holds, and
+    each such record is passed to warn once as one line of text.
     """
     store = FeedStore(cfg.feed_state_dir / machine)
     if store.generation_indexes(generation) is None:

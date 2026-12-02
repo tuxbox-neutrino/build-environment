@@ -171,6 +171,14 @@ builds and uploads for real but leaves the GitHub release as a draft; the
 feeds go online all the same. The repository does not schedule runs: start
 them from the build host's own timer or by hand.
 
+A run pulls its checkout before it builds. When the pull brought a new state
+of the automation itself (the directory `automation`), the run ends after the
+update and starts over once with the code it has just pulled; the first
+attempt shows `update: restart` in its state. Start runs with the script of
+the checkout under `TUXBOX_WORK_ROOT`
+(`<work_root>/build-environment/automation/tuxbox-release`), so that the
+restart runs the new code.
+
 ## What a run does with a machine's feed
 
 Every run has a build id, a UTC time stamp such as `20261202T030000Z`. A feed

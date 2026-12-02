@@ -176,6 +176,14 @@ ebenso.
 Entwurf stehen; die Feeds gehen trotzdem online. Das Repository plant keine
 Läufe: Starte sie über einen Timer des Build-Hosts oder von Hand.
 
+Ein Lauf zieht seinen Checkout, bevor er baut. Hat das einen neuen Stand der
+Automatik selbst gebracht (Verzeichnis `automation`), endet der Lauf nach der
+Aktualisierung und beginnt einmal neu, mit dem eben gezogenen Code; der erste
+Anlauf zeigt in seinem Zustand `update: restart`. Starte Läufe mit dem Skript
+aus dem Checkout unter `TUXBOX_WORK_ROOT`
+(`<work_root>/build-environment/automation/tuxbox-release`), damit der
+Neustart den neuen Code ausführt.
+
 ## Was ein Lauf mit dem Feed einer Maschine macht
 
 Jeder Lauf hat eine Build-Kennung, einen UTC-Zeitstempel wie

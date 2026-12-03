@@ -12,6 +12,8 @@ from .collect import IMAGE_SUFFIXES, MachineArtifacts
 
 #: GitHub rejects release bodies beyond this many characters.
 MAX_BODY = 125000
+#: The guide to the feed for whoever runs a box, relative to the built tree.
+FEED_GUIDE = "docs/de/PACKAGE_FEED.md"
 #: Section of a package that no feed index and no archived run knows.
 UNKNOWN_SECTION = "unbekannt"
 
@@ -307,8 +309,21 @@ def render_notes(results: list[MachineArtifacts], tag: str,
     lines += ["", hint, "",
               f"Prüfsummen: {sums} – im Download-Ordner `sha256sum -c SHA256SUMS` ausführen."]
     if feed:
+        update = ("**Neu flashen ist nicht nötig**, wenn die Box schon mit einem "
+                  "Image dieser Linie läuft: *System aktualisieren* in Neutrinos "
+                  "Paketverwaltung (in der Shell `system-update`) bringt sie auf "
+                  "den Paketstand dieses Images. Ob das so ist, zeigt "
+                  "`/etc/opkg/base-feeds.conf` auf der Box: Die Adressen dort "
+                  f"beginnen dann mit `{feed.rstrip('/')}/`. Eine Box mit einem "
+                  "älteren Monatsimage schaut in den Feed ihres Monats und "
+                  "bekommt aus der Linie nichts; sie wird einmal mit einem Image "
+                  "der Linie geflasht.")
+        if source:
+            guide = source.replace("/tree/", "/blob/", 1) + "/" + FEED_GUIDE
+            update += f" Mehr dazu: [Paketfeed einer Versionslinie]({guide})."
         lines += ["", f"Pakete für opkg: `{feed.rstrip('/')}/<box>/` – die Images sind "
-                      "darauf eingestellt, `opkg update` genügt."]
+                      "darauf eingestellt.",
+                  "", update]
     lines += ["", "## Paketänderungen gegenüber dem Vormonat", ""]
     order = [r.machine for r in results]
     order += sorted(set(package_diffs) - set(order))

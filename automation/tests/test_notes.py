@@ -334,4 +334,38 @@ def test_the_notes_name_the_package_feed_of_the_line():
 
 
 def test_without_a_feed_the_notes_do_not_mention_one():
-    assert "opkg" not in render_notes([artifacts()], "v1-2026.11", {})
+    notes = render_notes([artifacts()], "v1-2026.11", {})
+    assert "opkg" not in notes
+    assert "flashen" not in notes
+
+
+def test_the_notes_say_which_box_needs_no_new_image():
+    notes = render_notes([artifacts()], "v1-2026.11", {},
+                         feed="https://feed.example.org/ipk/4.0/")
+    assert "Neu flashen ist nicht nötig" in notes
+    assert "*System aktualisieren*" in notes
+    assert "`system-update`" in notes
+    assert "`/etc/opkg/base-feeds.conf`" in notes
+    assert "beginnen dann mit `https://feed.example.org/ipk/4.0/`" in notes
+
+
+def test_the_notes_say_which_box_has_to_be_flashed_once():
+    notes = render_notes([artifacts()], "v1-2026.11", {},
+                         feed="https://feed.example.org/ipk/4.0/")
+    assert "älteren Monatsimage" in notes
+    assert "einmal mit einem Image der Linie geflasht" in notes
+
+
+def test_the_notes_link_the_feed_guide_of_the_built_state():
+    notes = render_notes(
+        [artifacts()], "v1-2026.11", {},
+        feed="https://feed.example.org/ipk/4.0/",
+        source="https://github.com/tuxbox-neutrino/build-environment/tree/277d6b8")
+    assert ("[Paketfeed einer Versionslinie](https://github.com/tuxbox-neutrino/"
+            "build-environment/blob/277d6b8/docs/de/PACKAGE_FEED.md)") in notes
+
+
+def test_without_a_source_the_notes_link_no_feed_guide():
+    notes = render_notes([artifacts()], "v1-2026.11", {},
+                         feed="https://feed.example.org/ipk/4.0/")
+    assert "PACKAGE_FEED.md" not in notes

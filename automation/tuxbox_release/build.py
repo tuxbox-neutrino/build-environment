@@ -317,11 +317,12 @@ def keep_mirrored_objects(cfg: Config, usable=mirror_is_usable) -> tuple[int, in
 
     Bitbake does not copy what it takes from a file:// mirror, it links
     it. The local cache then only works while the mirror host is up: on
-    2026-10-22 half of fuji's sstate cache, 7620 entries, pointed into the
-    mirror. Copying after each run keeps the mirror a speed-up instead of
-    a dependency. Only mirrors that answer under a deadline are followed,
-    because a switched-off NFS mirror can block every access; links into
-    any other mirror, and links whose target is gone, stay as they are.
+    2026-10-22 half of the build host's sstate cache, 7620 entries, pointed
+    into the mirror. Copying after each run keeps the mirror a speed-up
+    instead of a dependency. Only mirrors that answer under a deadline are
+    followed, because a switched-off NFS mirror can block every access;
+    links into any other mirror, and links whose target is gone, stay as
+    they are.
     """
     mirrors = [Path(m) for m in cfg.mirrors]
     if not mirrors:

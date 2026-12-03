@@ -379,8 +379,8 @@ def test_the_poke_cannot_hang_forever(monkeypatch):
 
 # --- the local cache must not depend on the mirror host --------------------
 # Bitbake links objects it takes from a file:// mirror instead of copying
-# them. On 2026-10-22 half of fuji's sstate cache (7620 entries) pointed
-# into the mirror; with the mirror host off those were gone.
+# them. On 2026-10-22 half of the build host's sstate cache (7620 entries)
+# pointed into the mirror; with the mirror host off those were gone.
 
 def _cache_config(tmp_path: Path) -> Config:
     mirror = tmp_path / "mirror"

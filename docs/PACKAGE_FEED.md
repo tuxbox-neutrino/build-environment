@@ -149,7 +149,7 @@ tool refuses it when others can read it (`chmod 0640`).
 | `TUXBOX_FEED_CHANGE_LIMIT` | Package changes one publication may carry before the guard holds it (default `300`; `0` turns the check off). |
 | `TUXBOX_MIRRORS` | Shared-state caches of other hosts, as absolute paths. Never a copy of this host's own cache. |
 | `TUXBOX_WORK_ROOT` | Holds the run states, the build host's record of each feed (the *feed store*), the PR database and held feeds. |
-| `TUXBOX_ARCHIVE_ROOT` | Receives the backups of the PR database. |
+| `TUXBOX_ARCHIVE_ROOT` | Receives the backups of the PR database and a copy of every image run that reached its release, a draft too: images, package lists and build-log scans. |
 | `TUXBOX_REPO`, `GH_TOKEN` | Repository that receives the issues, and the token for it. |
 | `TUXBOX_MAIL_TO` | Address of the run mails, sent with `msmtp`. |
 
@@ -170,6 +170,12 @@ it builds. `approve`, `renumber` and `feed-rollback` need them as well.
 builds and uploads for real but leaves the GitHub release as a draft; the
 feeds go online all the same. The repository does not schedule runs: start
 them from the build host's own timer or by hand.
+
+The release notes count the package changes of each box against the newest
+release published on GitHub that carries an image of that box, not against
+the last run. Drafts and prereleases do not count, nor does the release the
+run itself publishes. A candidate kept as a draft and published by hand later
+is therefore what the next run with a new tag compares with.
 
 A run pulls its checkout before it builds. When the pull brought a new state
 of the automation itself (the directory `automation`), the run ends after the

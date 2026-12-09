@@ -153,7 +153,7 @@ lehnt das Werkzeug sie ab, wenn andere sie lesen können (`chmod 0640`).
 | `TUXBOX_FEED_CHANGE_LIMIT` | Paketänderungen, die eine Veröffentlichung tragen darf, bevor der Wächter sie anhält (Standard `300`; `0` schaltet die Prüfung ab). |
 | `TUXBOX_MIRRORS` | Shared-State-Caches anderer Hosts, als absolute Pfade. Nie eine Kopie des eigenen Caches dieses Hosts. |
 | `TUXBOX_WORK_ROOT` | Enthält die Laufzustände, die Aufzeichnungen des Build-Hosts zu jedem Feed (den *Feed-Zustand*), die PR-Datenbank und angehaltene Feeds. |
-| `TUXBOX_ARCHIVE_ROOT` | Nimmt die Sicherungen der PR-Datenbank auf. |
+| `TUXBOX_ARCHIVE_ROOT` | Nimmt die Sicherungen der PR-Datenbank auf und eine Kopie jedes Image-Laufs, der bis zum Release kam, auch eines Entwurfs: Images, Paketlisten und Auswertungen der Build-Logs. |
 | `TUXBOX_REPO`, `GH_TOKEN` | Repository, das die Issues bekommt, und das Token dafür. |
 | `TUXBOX_MAIL_TO` | Adresse der Lauf-Mails, verschickt mit `msmtp`. |
 
@@ -175,6 +175,13 @@ ebenso.
 `--keep-draft` baut und lädt wirklich hoch, lässt das GitHub-Release aber als
 Entwurf stehen; die Feeds gehen trotzdem online. Das Repository plant keine
 Läufe: Starte sie über einen Timer des Build-Hosts oder von Hand.
+
+Die Release-Notes zählen die Paketänderungen jeder Box gegen das neueste auf
+GitHub veröffentlichte Release, das ein Image dieser Box trägt, nicht gegen
+den letzten Lauf. Entwürfe und Vorabversionen zählen nicht, ebenso wenig das
+Release, das der Lauf selbst veröffentlicht. Ein als Entwurf behaltener
+Kandidat, den du später von Hand veröffentlichst, ist deshalb das, womit der
+nächste Lauf mit neuem Tag vergleicht.
 
 Ein Lauf zieht seinen Checkout, bevor er baut. Hat das einen neuen Stand der
 Automatik selbst gebracht (Verzeichnis `automation`), endet der Lauf nach der

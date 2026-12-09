@@ -7,9 +7,11 @@ import pytest
 
 from tuxbox_release import publish as publish_mod
 from tuxbox_release.config import Config, Machine
-from tuxbox_release.publish import (Release, release_tag,
+from tuxbox_release.publish import (PublishedRelease, Release, release_tag,
                                     gh_create_draft_command, gh_upload_command,
-                                    foreign_machines, lookup_release, publish)
+                                    foreign_machines, lookup_release,
+                                    machine_of_asset, parse_published_releases,
+                                    publish, published_releases)
 
 #: What one release lookup can find.
 MISSING = Release("missing")
@@ -510,3 +512,166 @@ def test_the_lookup_asks_the_release_repo(tmp_path, monkeypatch):
     seen = _release_view(monkeypatch, "", 1, "release not found")
     lookup_release(_split_config(tmp_path), "v4.0.35.501-2026.10")
     assert seen[0][seen[0].index("--repo") + 1] == "tuxbox-neutrino/tuxbox-os-images"
+
+
+# --- the published releases the notes compare with -------------------------
+
+def _rel(tag: str, published: str | None, *assets: str, draft: bool = False,
+         prerelease: bool = False, url: bool = True) -> dict:
+    """One entry of GET repos/<repo>/releases; drafts come without a date."""
+    entry = {"tag_name": tag, "draft": draft, "prerelease": prerelease,
+             "published_at": published,
+             "assets": [{"name": name} for name in assets]}
+    if url:
+        entry["html_url"] = f"https://github.invalid/releases/tag/{tag}"
+    return entry
+
+
+PUBLISHED = _rel("v4.0.35.514-2026.12", "2026-12-01T16:27:38Z",
+                 "tuxbox-image-hd51-4.0.35.514-20261201153825_multi.zip")
+
+
+def test_published_releases_skip_drafts_and_prereleases():
+    raw = json.dumps([
+        _rel("v4.0.35.525-2026.12", None, "x-hd51-y_multi.zip", draft=True,
+             url=False),
+        _rel("v4.0.35.524-2026.12", None, draft=True, url=False),
+        _rel("v4.0.35.521-2026.12", None, draft=True, url=False),
+        PUBLISHED,
+        _rel("v4.0.35.514-2026.11", "2026-11-15T21:13:52Z",
+             "x-hd51-y_multi.zip", prerelease=True)])
+    assert parse_published_releases(raw) == [PublishedRelease(
+        "v4.0.35.514-2026.12", "2026-12-01",
+        "https://github.invalid/releases/tag/v4.0.35.514-2026.12",
+        ("tuxbox-image-hd51-4.0.35.514-20261201153825_multi.zip",))]
+
+
+def test_published_releases_newest_first():
+    raw = json.dumps([_rel("a", "2026-10-22T10:27:37Z"),
+                      _rel("b", "2026-12-01T09:00:00Z"),
+                      _rel("c", "2026-12-01T16:27:38Z"),
+                      _rel("d", "2026-11-15T21:13:52Z")])
+    assert [r.tag for r in parse_published_releases(raw)] == ["c", "b", "d", "a"]
+
+
+def test_an_empty_release_list_holds_no_release():
+    assert parse_published_releases("[]") == []
+
+
+@pytest.mark.parametrize("raw", [
+    "garbage", "{}", "null", '"releases"', json.dumps([1]),
+    json.dumps([{k: v for k, v in PUBLISHED.items() if k != "draft"}]),
+    json.dumps([{**PUBLISHED, "prerelease": "no"}]),
+    json.dumps([{k: v for k, v in PUBLISHED.items() if k != "assets"}]),
+    json.dumps([{**PUBLISHED, "assets": [{"name": 1}]}]),
+    json.dumps([{**PUBLISHED, "assets": ["SHA256SUMS"]}]),
+    json.dumps([{**PUBLISHED, "published_at": None}]),
+    json.dumps([{**PUBLISHED, "published_at": "01.12.2026"}]),
+    json.dumps([{**PUBLISHED, "tag_name": 514}]),
+    json.dumps([{k: v for k, v in PUBLISHED.items() if k != "html_url"}]),
+    "[" * 100000 + "]" * 100000,
+    json.dumps([{**PUBLISHED, "tag_name": "v4\udcff"}]),
+    json.dumps([{**PUBLISHED, "assets": [{"name": "x-hd51-\ud800_multi.zip"}]}])])
+def test_unreadable_release_list_is_none(raw):
+    assert parse_published_releases(raw) is None
+
+
+def _release_list(monkeypatch, answer: str, returncode: int = 0,
+                  stderr: str = "") -> list:
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append((cmd, kw))
+        return subprocess.CompletedProcess(cmd, returncode, answer, stderr)
+    monkeypatch.setattr(publish_mod.subprocess, "run", fake_run)
+    return seen
+
+
+def test_failed_release_lookup_gives_a_reason(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    _release_list(monkeypatch, "", 1, "x" * 500 + " HTTP 502: Bad Gateway")
+    releases, reason = published_releases(cfg)
+    assert releases is None
+    assert len(reason) <= 300 and "HTTP 502" in reason
+    assert "gh api" not in reason and "secret" not in reason
+
+    _release_list(monkeypatch, "garbage")
+    releases, reason = published_releases(cfg)
+    assert releases is None and reason
+
+    def missing(cmd, **kw):
+        raise FileNotFoundError(2, "No such file or directory", "gh")
+    monkeypatch.setattr(publish_mod.subprocess, "run", missing)
+    releases, reason = published_releases(cfg)
+    assert releases is None and reason and "gh api" not in reason
+
+
+def test_the_release_list_asks_the_release_repo(tmp_path, monkeypatch):
+    seen = _release_list(monkeypatch, "[]")
+    cfg = _split_config(tmp_path)
+    assert published_releases(cfg) == ([], "")
+    cmd, kw = seen[0]
+    assert cmd == ["gh", "api", "repos/tuxbox-neutrino/tuxbox-os-images/"
+                   "releases?per_page=100&page=1"]
+    assert kw["env"]["GH_TOKEN"] == cfg.token
+    assert kw["timeout"] > 0
+
+
+def test_a_hanging_or_undecodable_lookup_gives_a_reason(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    for error in (lambda cmd: subprocess.TimeoutExpired(cmd, 60),
+                  lambda cmd: UnicodeDecodeError("utf-8", b"\xff", 0, 1,
+                                                 "invalid start byte")):
+        def fails(cmd, error=error, **kw):
+            raise error(cmd)
+        monkeypatch.setattr(publish_mod.subprocess, "run", fails)
+        releases, reason = published_releases(cfg)
+        assert releases is None and reason and "repos/" not in reason
+
+
+@pytest.mark.parametrize("stderr", [
+    "HTTP 401: token=abc123secret rejected",
+    "HTTP 401: Authorization: Bearer abc123secret",
+    "HTTP 401: bad credentials abc123secret"])
+def test_the_reason_of_a_failed_lookup_hides_credentials(tmp_path, monkeypatch,
+                                                         stderr):
+    # Only a summary made here goes into the run state, never gh's output.
+    _release_list(monkeypatch, "", 1, stderr)
+    releases, reason = published_releases(make_config(tmp_path))
+    assert releases is None
+    assert "abc123secret" not in reason and "HTTP 401" in reason
+
+
+def test_a_full_page_of_drafts_does_not_hide_an_older_release(tmp_path,
+                                                             monkeypatch):
+    pages = {1: [_rel(f"d{i}", None, draft=True, url=False)
+                 for i in range(100)],
+             2: [PUBLISHED]}
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd[-1])
+        page = int(cmd[-1].rsplit("page=", 1)[1])
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(pages.get(page, [])), "")
+    monkeypatch.setattr(publish_mod.subprocess, "run", fake_run)
+    releases, reason = published_releases(make_config(tmp_path))
+    assert [r.tag for r in releases] == ["v4.0.35.514-2026.12"] and reason == ""
+    assert [url.rsplit("page=", 1)[1] for url in seen] == ["1", "2"]
+
+
+def test_an_endless_release_list_is_not_read_to_the_end(tmp_path, monkeypatch):
+    full = json.dumps([_rel(f"d{i}", None, draft=True, url=False)
+                       for i in range(100)])
+    seen = _release_list(monkeypatch, full)
+    releases, reason = published_releases(make_config(tmp_path))
+    assert releases is None and "unvollständig" in reason
+    assert "1000 Releases" not in reason
+    assert len(seen) == 10
+
+
+@pytest.mark.parametrize("name, owner", [
+    ("tuxbox-image-hd51-se-4.0.35.501-20261001_multi.zip", "hd51-se"),
+    ("tuxbox-image-hd51-4.0.35.501-20261001_multi.zip", "hd51"),
+    ("tuxbox-image-vuduo4k-4.0.35.501-20261001_usb.zip", None)])
+def test_asset_belongs_to_the_longest_machine_name(name, owner):
+    assert machine_of_asset(name, ["hd51", "hd51-se"]) == owner

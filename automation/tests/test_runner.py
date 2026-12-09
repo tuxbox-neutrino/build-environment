@@ -26,7 +26,7 @@ from tuxbox_release.feedguard import fingerprint
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import (deadman_message, issue_fingerprint,
                                    mail_subject)
-from tuxbox_release.publish import Release
+from tuxbox_release.publish import PublishedRelease, Release
 from tuxbox_release.state import BuildState, acquire_lock, last_state
 
 #: The real update step; _prepared_config replaces it for most tests.
@@ -171,6 +171,8 @@ def _prepared_config(tmp_path: Path, monkeypatch) -> Config:
     # No release exists yet unless a test says otherwise.
     monkeypatch.setattr("tuxbox_release.runner.lookup_release",
                         lambda cfg, tag: Release("missing"))
+    monkeypatch.setattr("tuxbox_release.runner.published_releases",
+                        lambda cfg: ([], ""))
     return cfg
 
 
@@ -354,6 +356,13 @@ def test_the_notes_count_package_changes_per_section(tmp_path, monkeypatch):
     previous.mkdir(parents=True)
     write_package_list({"neutrino": "1", "gone": "1"}, previous, "hd51")
     write_package_sections({"gone": "x11"}, previous, "hd51")
+    published_image = "tuxbox-image-hd51-4.0.35.500-20261022095021_multi.zip"
+    (previous / published_image).write_bytes(b"image")
+    monkeypatch.setattr(
+        "tuxbox_release.runner.published_releases",
+        lambda cfg: ([PublishedRelease("v4.0.35.500-2026.10", "2026-10-22",
+                                       "https://github.invalid/500",
+                                       (published_image,))], ""))
     manifest = tmp_path / "img.tuxbox.manifest"
     manifest.write_text("neutrino cortexa15hf 2\nnewbie all 1\n")
     image = tmp_path / "tuxbox-image-hd51_multi.zip"
@@ -964,9 +973,14 @@ def test_a_line_with_a_missing_package_is_not_unchanged(tmp_path, line):
 class LineRun:
     """Whole runs over several machines with build and outside world faked."""
 
-    def __init__(self, tmp_path: Path, monkeypatch, machines=("hd51", "hd60")):
+    def __init__(self, tmp_path: Path, monkeypatch, machines=("hd51", "hd60"),
+                 unique_images: bool = False):
+        """unique_images names each image after its run, as real runs do."""
         from tuxbox_release.collect import MachineArtifacts
         self.tmp, self.mp = tmp_path, monkeypatch
+        self.build_id = ""
+        #: What GitHub lists as published, newest first.
+        self.releases: list[PublishedRelease] = []
         cfg = _prepared_config(tmp_path, monkeypatch)
         self.cfg = Config(**{**cfg.__dict__,
                              "machines": tuple(Machine(m, m) for m in machines)})
@@ -987,7 +1001,10 @@ class LineRun:
 
         def collect(cfg, machine, dest):
             dest.mkdir(parents=True, exist_ok=True)
-            image = dest / f"tuxbox-image-{machine.machine}_multi.zip"
+            image = dest / (
+                f"tuxbox-image-{machine.machine}-4.0.35.501-{self.build_id}"
+                "_multi.zip" if unique_images
+                else f"tuxbox-image-{machine.machine}_multi.zip")
             image.write_bytes(b"image " + machine.machine.encode())
             # The image's package list follows the feed it was built with.
             package_manifest = dest / f"img-{machine.machine}.tuxbox.manifest"
@@ -1018,6 +1035,7 @@ class LineRun:
             "verify_image_feed": lambda image, url, archs:
                 self.events.append(("image-feed", url, sorted(archs))),
             "publish": publish,
+            "published_releases": lambda cfg: (list(self.releases), ""),
             "send_mail": lambda c, s, b: self.mails.append((s, b)),
             "open_issue": lambda c, t, b, f: self.issues.append((t, b, f)),
         }
@@ -1031,6 +1049,7 @@ class LineRun:
             self.deploy[machine] = make_feed(
                 self.tmp / "deploy" / build_id / machine / "ipk", spec)
         self.mp.setattr("tuxbox_release.runner.new_build_id", lambda: build_id)
+        self.build_id = build_id
         code = (cli.main(argv) if cli is not None
                 else run(self.cfg, date(2026, 11, 1), **kw))
         errors = [e.read_text() for e in self.cfg.runs_dir.glob("*/error.log")]
@@ -1040,6 +1059,19 @@ class LineRun:
     def machines(self, build_id: str) -> dict:
         return json.loads((self.cfg.state_dir / f"{build_id}.json")
                           .read_text())["machines"]
+
+    def publish_phase(self, build_id: str) -> dict:
+        phases = json.loads((self.cfg.state_dir / f"{build_id}.json")
+                            .read_text())["phases"]
+        return [entry for entry in phases if entry["phase"] == "publish"][-1]
+
+    def publish_release(self, tag: str, build_id: str) -> None:
+        """tg publishes the release of build_id by hand."""
+        images = tuple(sorted(p.name for p in
+                              (self.cfg.archive_root / build_id).iterdir()
+                              if p.name.endswith("_multi.zip")))
+        self.releases.insert(0, PublishedRelease(
+            tag, "2026-10-01", f"https://github.invalid/{tag}", images))
 
     def store(self, machine: str) -> FeedStore:
         return FeedStore(self.cfg.feed_state_dir / machine)
@@ -1108,30 +1140,72 @@ def test_a_held_machine_gets_no_image_release(tmp_path, monkeypatch):
     assert not [name for name in archived if "hd51" in name], archived
     assert {"SHA256SUMS", "tuxbox-image-hd60_multi.zip", "packages-hd60.txt",
             "sections-hd60.txt"} <= set(archived)
-    from tuxbox_release.notes import previous_package_list
-    assert previous_package_list(lr.cfg.archive_root, "hd51") == {}
 
 
 def test_the_notes_of_a_held_machine_compare_with_its_last_release(
         tmp_path, monkeypatch):
-    from tuxbox_release.notes import previous_package_list
-    lr = LineRun(tmp_path, monkeypatch)
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
     assert lr.run(ID1) == 0
+    lr.publish_release("v4.0.35.501-2026.09", ID1)
     lr.specs["hd51"] = _spec(b=None)  # b vanished without approval: held
     lr.specs["hd60"] = _spec(a="1.1-r0")
     assert lr.run(ID2) == 2
     assert lr.machines(ID2)["hd51"]["feed"] == "held"
-    # What the next run diffs hd51 against is the build boxes got in ID1.
-    assert previous_package_list(lr.cfg.archive_root, "hd51") == {
-        "a": "1.0-r0", "b": "1.0-r0", KERNEL: "4.10.12-r0"}
-    assert previous_package_list(lr.cfg.archive_root, "hd60")["a"] == "1.1-r0"
+    lr.publish_release("v4.0.35.501-2026.10", ID2)
 
     lr.specs["hd51"] = _spec(a="1.1-r0")
     assert lr.run(ID3) == 0
-    # Against ID1 one package changed; against the held ID2 b would count
-    # as added.
+    # The release of ID2 has no hd51 image, so hd51 is counted against the
+    # build boxes got in ID1: one package changed. Against the held ID2 b
+    # would count as added.
     notes = lr.published[-1]["notes"]
     assert "| hd51 | 1 | 0 | 0 |" in notes, notes
+    assert "| hd60 | 0 | 0 | 0 |" in notes, notes
+    assert lr.publish_phase(ID3)["notes_baseline"] == {
+        "hd51": "v4.0.35.501-2026.09", "hd60": "v4.0.35.501-2026.10"}
+
+
+def test_a_draft_run_is_not_the_baseline_of_the_next_run(tmp_path,
+                                                         monkeypatch):
+    # 07.12.: a candidate kept as draft went into the archive, and the next
+    # run counted against it instead of the release boxes had.
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    assert lr.run(ID1) == 0
+    lr.publish_release("v4.0.35.501-2026.10", ID1)
+    lr.specs["hd51"] = _spec(a="1.1-r0")
+    assert lr.run(ID2, keep_draft=True) == 0
+    assert any(p.name.endswith("_multi.zip")
+               for p in (lr.cfg.archive_root / ID2).iterdir())
+    assert lr.run(ID3) == 0
+    notes = lr.published[-1]["notes"]
+    assert "| hd51 | 1 | 0 | 0 |" in notes, notes
+    assert ("Verglichen mit [`v4.0.35.501-2026.10`]"
+            "(https://github.invalid/v4.0.35.501-2026.10)") in notes
+
+
+def test_a_failed_release_lookup_still_releases(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    monkeypatch.setattr("tuxbox_release.runner.published_releases",
+                        lambda cfg: (None, "boom"))
+    assert lr.run(ID1) == 0
+    assert lr.line.pointer == {"hd51": ID1, "hd60": ID1}
+    notes = lr.published[-1]["notes"]
+    assert ("Die veröffentlichten Releases ließen sich nicht abfragen; "
+            "kein Vergleich.") in notes
+    assert "Keine Paketänderungen" not in notes
+    phase = lr.publish_phase(ID1)
+    assert phase["status"] == "ok"
+    assert phase["notes_baseline"] == {"hd51": "lookup", "hd60": "lookup"}
+    assert phase["notes_baseline_error"] == "boom"
+
+
+def test_a_dry_run_does_not_ask_for_releases(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr("tuxbox_release.runner.published_releases",
+                        lambda cfg: calls.append(cfg) or ([], ""))
+    assert lr.run(ID1, dry_run=True) == 0
+    assert calls == []
 
 
 def test_a_held_approvable_machine_names_the_approval_command(tmp_path,

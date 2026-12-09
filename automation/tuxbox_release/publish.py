@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from .collect import EXTRA_SUFFIXES, IMAGE_SUFFIXES
@@ -113,19 +114,152 @@ def foreign_machines(cfg: Config, release: Release,
     """
     if release.state != "found" or release.draft:
         return []
-    machines = sorted((m.machine for m in cfg.machines), key=len,
-                      reverse=True)
+    machines = [m.machine for m in cfg.machines]
     released = set(released)
     foreign = set()
     for name in release.assets:
         if not name.endswith(IMAGE_SUFFIXES + EXTRA_SUFFIXES):
             continue
-        owner = next((m for m in machines if f"-{m}-" in name), None)
+        owner = machine_of_asset(name, machines)
         if owner is None:
             foreign.add(name)
         elif owner not in released:
             foreign.add(owner)
     return sorted(foreign)
+
+
+def machine_of_asset(name: str, machines: Iterable[str]) -> str | None:
+    """The machine an asset belongs to, or None.
+
+    That is the longest machine name the asset carries as "-<machine>-",
+    so an image of hd51-se never counts as one of hd51.
+    """
+    for machine in sorted(machines, key=len, reverse=True):
+        if f"-{machine}-" in name:
+            return machine
+    return None
+
+
+@dataclass(frozen=True)
+class PublishedRelease:
+    """A release boxes get: neither a draft nor a prerelease.
+
+    published is the UTC day it went out, as YYYY-MM-DD.
+    """
+    tag: str
+    published: str
+    url: str
+    assets: tuple[str, ...]
+
+
+#: Releases per page of the list, the most GitHub hands out at once.
+RELEASES_PAGE = 100
+#: Pages read at most; a longer list is not trusted to be complete.
+RELEASES_MAX_PAGES = 10
+#: Seconds one page may take; the feeds are online while the run waits.
+RELEASES_TIMEOUT = 60
+
+
+def _text(value: object) -> bool:
+    """A string that can go into the notes file, which is UTF-8."""
+    if not isinstance(value, str):
+        return False
+    value.encode("utf-8")
+    return True
+
+
+def _published_from(listing: object) -> list[PublishedRelease] | None:
+    """The published releases of a decoded release list, newest first."""
+    try:
+        if not isinstance(listing, list):
+            raise TypeError("not a list")
+        kept = []
+        for entry in listing:
+            if not (isinstance(entry, dict) and
+                    isinstance(entry.get("draft"), bool) and
+                    isinstance(entry.get("prerelease"), bool)):
+                raise TypeError("not a release")
+            if entry["draft"] or entry["prerelease"]:
+                continue
+            tag, url = entry.get("tag_name"), entry.get("html_url")
+            assets = entry.get("assets")
+            if (not _text(tag) or not _text(url) or
+                    not isinstance(assets, list) or
+                    not all(isinstance(asset, dict) and
+                            _text(asset.get("name")) for asset in assets)):
+                raise TypeError("unexpected value")
+            when = datetime.strptime(entry.get("published_at"),
+                                     "%Y-%m-%dT%H:%M:%SZ")
+            kept.append((when, PublishedRelease(
+                tag, when.date().isoformat(), url,
+                tuple(asset["name"] for asset in assets))))
+    except (ValueError, TypeError):
+        return None
+    kept.sort(key=lambda item: item[0], reverse=True)
+    return [release for _, release in kept]
+
+
+def parse_published_releases(raw: str) -> list[PublishedRelease] | None:
+    """The published releases in an answer of GET repos/<repo>/releases.
+
+    Newest first; None when the answer cannot be read. Drafts carry no
+    publication date, so drafts and prereleases are dropped before their
+    other fields are checked. The order comes from published_at:
+    created_at is the date of the tagged commit and says nothing about
+    when a release went out.
+    """
+    try:
+        listing = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    return _published_from(listing)
+
+
+def published_releases(cfg: Config) -> tuple[list[PublishedRelease] | None,
+                                             str]:
+    """Ask the release repository which releases are out.
+
+    Returns the releases and "", or None and the reason. Pages are read
+    until one is not full, drafts included, at most RELEASES_MAX_PAGES.
+    The reason is a summary made here, with at most the HTTP status gh
+    reported: gh's output and the command never go into the run state,
+    and the environment holds the token.
+    """
+    env = dict(os.environ, GH_TOKEN=cfg.token)
+    listing: list = []
+    for page in range(1, RELEASES_MAX_PAGES + 1):
+        try:
+            result = subprocess.run(
+                ["gh", "api", f"repos/{cfg.publish_repo}/releases"
+                 f"?per_page={RELEASES_PAGE}&page={page}"],
+                capture_output=True, text=True, env=env, check=False,
+                timeout=RELEASES_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return None, f"keine Antwort binnen {RELEASES_TIMEOUT} s"
+        except OSError as exc:
+            return None, f"gh nicht ausführbar ({exc.strerror or 'OSError'})"
+        except (ValueError, subprocess.SubprocessError):
+            return None, "Antwort von gh unlesbar"
+        if result.returncode != 0:
+            status = re.search(r"\bHTTP \d{3}\b", result.stderr or "")
+            return None, (f"gh endete mit {result.returncode}" +
+                          (f" ({status.group(0)})" if status else ""))
+        try:
+            entries = json.loads(result.stdout)
+        except (ValueError, RecursionError):
+            entries = None
+        if not isinstance(entries, list):
+            return None, "Liste der Releases unlesbar"
+        listing += entries
+        if len(entries) < RELEASES_PAGE:
+            break
+    else:
+        return None, (f"nach {RELEASES_MAX_PAGES} vollen Seiten abgebrochen, "
+                      "Liste womöglich unvollständig")
+    releases = _published_from(listing)
+    if releases is None:
+        return None, "Liste der Releases unlesbar"
+    return releases, ""
 
 
 def _run(cmd: list[str], cfg: Config) -> str:

@@ -1,11 +1,13 @@
+import pytest
 from pathlib import Path
 from tuxbox_release.notes import (parse_appimage_release, package_diff,
                                   fetch_appimage, source_url, section_counts,
                                   write_package_sections,
-                                  previous_package_sections,
                                   render_notes, read_package_list,
-                                  write_package_list, previous_package_list)
+                                  write_package_list)
 from tuxbox_release.collect import MachineArtifacts
+from tuxbox_release.notes import Baseline, find_baseline
+from tuxbox_release.publish import PublishedRelease
 
 
 def artifacts(machine="hd51", version="4.0.35.501") -> MachineArtifacts:
@@ -104,44 +106,234 @@ def test_the_busiest_section_comes_first():
     assert notes.index("libs 2") < notes.index("x11 1")
 
 
-def test_sections_survive_into_next_month(tmp_path):
-    # A package removed next month is no longer in the feed; its section
-    # has to come from this month's archive.
-    run = tmp_path / "20261022T095021Z"
-    run.mkdir()
-    write_package_sections({"neutrino": "libs", "busybox": "base utils"}, run, "hd51")
-    assert previous_package_sections(tmp_path, "hd51") == {
-        "neutrino": "libs", "busybox": "base utils"}
+# --- the baseline is the last published image of each box ---------------
+
+MACHINES = ["hd51", "hd60", "h7"]
 
 
-def test_previous_sections_are_empty_without_an_archive(tmp_path):
-    assert previous_package_sections(tmp_path, "hd51") == {}
+def _img(machine: str, stamp: str) -> str:
+    return f"tuxbox-image-{machine}-4.0.35.514-{stamp}_multi.zip"
 
 
-def test_previous_list_is_empty_on_the_first_run(tmp_path):
-    assert previous_package_list(tmp_path, "hd51") == {}
+def _pub(tag: str, day: str, *assets: str) -> PublishedRelease:
+    return PublishedRelease(tag, day, f"https://github.invalid/{tag}", assets)
 
 
-def test_previous_list_uses_the_newest_archived_run(tmp_path):
-    for build_id, version in (("20260901T060000Z", "1.0"), ("20261001T060000Z", "2.0")):
-        run = tmp_path / build_id
-        run.mkdir()
-        write_package_list({"neutrino": version}, run, "hd51")
-    assert previous_package_list(tmp_path, "hd51") == {"neutrino": "2.0"}
+def _archive_run(root: Path, build_id: str, images: list[str],
+                 packages: dict | None = None, sections: dict | None = None,
+                 machine: str = "hd51") -> Path:
+    """One run as archive_release leaves it: images and package lists."""
+    run = root / build_id
+    run.mkdir(parents=True)
+    for name in images:
+        (run / name).write_bytes(b"image")
+    if packages is not None:
+        write_package_list(packages, run, machine)
+    if sections is not None:
+        write_package_sections(sections, run, machine)
+    return run
 
 
-def test_an_unfinished_archive_copy_is_not_a_previous_run(tmp_path):
+def test_baseline_is_the_newest_release_with_an_image_of_the_box(tmp_path):
+    _archive_run(tmp_path, "20261101T090000Z", [_img("hd51", "1101")], {"a": "1"})
+    _archive_run(tmp_path, "20261201T090000Z", [_img("hd51", "1201")], {"a": "2"})
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201"), "SHA256SUMS"),
+                _pub("v-2026.11", "2026-11-01", _img("hd51", "1101"))]
+    assert find_baseline("hd51", MACHINES, releases, tmp_path, "v-2027.01") == \
+        Baseline(releases[0], {"a": "2"}, {}, "")
+
+
+def test_baseline_skips_the_tag_of_this_run(tmp_path):
+    # A second run in a month finds its own tag already published.
+    _archive_run(tmp_path, "20261101T090000Z", [_img("hd51", "1101")], {"a": "1"})
+    _archive_run(tmp_path, "20261201T090000Z", [_img("hd51", "1201")], {"a": "2"})
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201")),
+                _pub("v-2026.11", "2026-11-01", _img("hd51", "1101"))]
+    base = find_baseline("hd51", MACHINES, releases, tmp_path, "v-2026.12")
+    assert base.release == releases[1] and base.packages == {"a": "1"}
+
+
+def test_baseline_falls_back_to_an_older_release_for_a_missing_box(tmp_path):
+    _archive_run(tmp_path, "20261101T090000Z",
+                 [_img("hd51", "1101"), _img("hd60", "1101")], {"a": "1"})
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd60", "1201")),
+                _pub("v-2026.11", "2026-11-01", _img("hd51", "1101"),
+                     _img("hd60", "1101"))]
+    base = find_baseline("hd51", MACHINES, releases, tmp_path, "v-2027.01")
+    assert base.release == releases[1] and base.packages == {"a": "1"}
+
+
+def test_an_image_of_a_longer_machine_name_is_no_baseline(tmp_path):
+    _archive_run(tmp_path, "20261101T090000Z", [_img("hd51", "1101")], {"a": "1"})
+    _archive_run(tmp_path, "20261201T090000Z", [_img("hd51-se", "1201")], {"a": "2"})
+    releases = [_pub("v-new", "2026-12-01", _img("hd51-se", "1201")),
+                _pub("v-old", "2026-11-01", _img("hd51", "1101"))]
+    base = find_baseline("hd51", ["hd51", "hd51-se"], releases, tmp_path, "v")
+    assert base.release == releases[1] and base.packages == {"a": "1"}
+
+
+def test_baseline_without_any_release_is_first(tmp_path):
+    assert find_baseline("hd51", MACHINES, [], tmp_path, "v") == \
+        Baseline(None, {}, {}, "first")
+    # A recovery image is no image boxes are flashed with.
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd60", "1201"),
+                     "tuxbox-image-hd51-4.0.35.514-1201_recovery_emmc.zip")]
+    assert find_baseline("hd51", MACHINES, releases, tmp_path, "v").reason == "first"
+
+
+def test_baseline_without_its_run_in_the_archive_is_no_archive(tmp_path):
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201"))]
+    assert find_baseline("hd51", MACHINES, releases, tmp_path / "gone", "v") == \
+        Baseline(releases[0], {}, {}, "no-archive")
+    # The run is there, its package list is not.
+    _archive_run(tmp_path, "20261201T090000Z", [_img("hd51", "1201")])
+    assert find_baseline("hd51", MACHINES, releases, tmp_path, "v") == \
+        Baseline(releases[0], {}, {}, "no-archive")
+
+
+def test_an_unfinished_archive_copy_is_no_baseline(tmp_path):
     # archive_release writes under a dot-name until the copy is complete.
-    unfinished = tmp_path / ".20261101T060000Z.abcdefgh"
-    unfinished.mkdir()
-    write_package_list({"neutrino": "9.9"}, unfinished, "hd51")
-    write_package_sections({"neutrino": "half"}, unfinished, "hd51")
-    assert previous_package_list(tmp_path, "hd51") == {}
-    assert previous_package_sections(tmp_path, "hd51") == {}
-    run = tmp_path / "20261001T060000Z"
-    run.mkdir()
-    write_package_list({"neutrino": "1.0"}, run, "hd51")
-    assert previous_package_list(tmp_path, "hd51") == {"neutrino": "1.0"}
+    _archive_run(tmp_path, ".20261201T090000Z.abcdefgh", [_img("hd51", "1201")],
+                 {"a": "9"}, {"a": "half"})
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201"))]
+    assert find_baseline("hd51", MACHINES, releases, tmp_path, "v").reason == \
+        "no-archive"
+
+
+def test_an_unreadable_package_list_is_unreadable(tmp_path):
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201"))]
+    run = _archive_run(tmp_path, "20261201T090000Z", [_img("hd51", "1201")])
+    (run / "packages-hd51.txt").write_bytes(b"neutrino \xff\xfe\n")
+    assert find_baseline("hd51", MACHINES, releases, tmp_path, "v") == \
+        Baseline(releases[0], {}, {}, "unreadable")
+    # An empty list would count every package as new.
+    (run / "packages-hd51.txt").write_text("\n")
+    assert find_baseline("hd51", MACHINES, releases, tmp_path, "v").reason == \
+        "unreadable"
+    # A row without a version is no package list either.
+    (run / "packages-hd51.txt").write_text("neutrino 1.0\nbusybox\n")
+    assert find_baseline("hd51", MACHINES, releases, tmp_path, "v").reason == \
+        "unreadable"
+    (run / "packages-hd51.txt").unlink()
+    (run / "packages-hd51.txt").mkdir()
+    assert find_baseline("hd51", MACHINES, releases, tmp_path, "v").reason == \
+        "unreadable"
+
+
+def test_the_newest_matching_archive_run_wins(tmp_path):
+    # A rerun whose prune failed leaves two images of a box in the release.
+    _archive_run(tmp_path, "20261201T090000Z", [_img("hd51", "1201a")], {"a": "1"})
+    _archive_run(tmp_path, "20261201T120000Z", [_img("hd51", "1201b")], {"a": "2"})
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201a"),
+                     _img("hd51", "1201b"))]
+    assert find_baseline("hd51", MACHINES, releases, tmp_path, "v").packages == \
+        {"a": "2"}
+
+
+def test_baseline_without_a_release_list_is_lookup(tmp_path):
+    _archive_run(tmp_path, "20261201T090000Z", [_img("hd51", "1201")], {"a": "1"})
+    assert find_baseline("hd51", MACHINES, None, tmp_path, "v") == \
+        Baseline(None, {}, {}, "lookup")
+
+
+def test_baseline_reads_packages_and_sections_of_that_run(tmp_path):
+    # 07.12.: a draft run archived after the published one must not count.
+    _archive_run(tmp_path, "20261201T153825Z", [_img("hd51", "20261201153825")],
+                 {"a": "1", "gone": "1"}, {"gone": "x11"})
+    _archive_run(tmp_path, "20261207T200129Z", [_img("hd51", "20261207200129")],
+                 {"a": "2"}, {"a": "libs"})
+    releases = [_pub("v4.0.35.514-2026.12", "2026-12-01",
+                     _img("hd51", "20261201153825"))]
+    base = find_baseline("hd51", MACHINES, releases, tmp_path,
+                         "v4.0.35.526-2026.12")
+    assert base.packages == {"a": "1", "gone": "1"}
+    assert base.sections == {"gone": "x11"}
+
+
+# --- the notes say what they compare with ---------------------------------
+
+R514 = _pub("v4.0.35.514-2026.12", "2026-12-01", _img("hd51", "1201"))
+R502 = _pub("v4.0.35.502-2026.10", "2026-10-22", _img("hd60", "1022"))
+LABELS = {"hd51": "HD51", "hd60": "AX HD60", "h7": "H7"}
+NO_DIFF = {"changed": {}, "added": {}, "removed": {}}
+ONE_CHANGE = {"changed": {"neutrino": ("1", "2")}, "added": {}, "removed": {}}
+
+
+def test_the_heading_names_the_last_published_image():
+    notes = render_notes([artifacts()], "v1-2026.12", {"hd51": ONE_CHANGE})
+    assert "## Paketänderungen gegenüber dem letzten veröffentlichten Image" in notes
+    assert "Vormonat" not in notes
+
+
+def test_the_notes_link_the_release_compared_with():
+    notes = render_notes([artifacts()], "v1-2026.12", {"hd51": ONE_CHANGE},
+                         sections={"hd51": {"neutrino": "libs"}}, labels=LABELS,
+                         baselines={"hd51": Baseline(R514, {}, {}, "")})
+    lines = notes.splitlines()
+    assert ("Verglichen mit [`v4.0.35.514-2026.12`]"
+            "(https://github.invalid/v4.0.35.514-2026.12) vom 01.12.2026.") in lines
+    assert "| HD51 | 1 | 0 | 0 | libs 1 |" in lines
+
+
+def test_two_baselines_name_their_boxes():
+    results = [artifacts("hd51"), artifacts("hd60"), artifacts("h7")]
+    notes = render_notes(results, "v1-2026.12",
+                         {m: ONE_CHANGE for m in ("hd51", "hd60", "h7")},
+                         labels=LABELS,
+                         baselines={"hd51": Baseline(R514, {}, {}, ""),
+                                    "hd60": Baseline(R502, {}, {}, ""),
+                                    "h7": Baseline(R514, {}, {}, "")})
+    assert ("Verglichen mit [`v4.0.35.514-2026.12`]"
+            "(https://github.invalid/v4.0.35.514-2026.12) vom 01.12.2026 "
+            "(HD51, H7) und [`v4.0.35.502-2026.10`]"
+            "(https://github.invalid/v4.0.35.502-2026.10) vom 22.10.2026 "
+            "(AX HD60).") in notes.splitlines()
+
+
+@pytest.mark.parametrize("baseline, sentence", [
+    (Baseline(None, {}, {}, "first"),
+     "Für HD51 ist es das erste veröffentlichte Image."),
+    (Baseline(R514, {}, {}, "no-archive"),
+     "Für HD51 fehlt die Paketliste von `v4.0.35.514-2026.12`; kein Vergleich."),
+    (Baseline(R514, {}, {}, "unreadable"),
+     "Für HD51 ließ sich die Paketliste von `v4.0.35.514-2026.12` nicht "
+     "lesen; kein Vergleich."),
+    (Baseline(None, {}, {}, "lookup"),
+     "Die veröffentlichten Releases ließen sich nicht abfragen; kein Vergleich.")])
+def test_a_box_without_baseline_has_dashes_and_a_reason(baseline, sentence):
+    # The diff a caller passes for such a box is never shown.
+    notes = render_notes([artifacts()], "v1-2026.12", {"hd51": ONE_CHANGE},
+                         labels=LABELS, baselines={"hd51": baseline})
+    lines = notes.splitlines()
+    assert "| HD51 | – | – | – | – |" in lines
+    assert sentence in lines
+    assert "Keine Paketänderungen" not in notes
+    assert "Verglichen mit" not in notes
+
+
+def test_one_box_unchanged_and_one_without_baseline_shows_both():
+    notes = render_notes([artifacts("hd51"), artifacts("hd60")], "v1-2026.12",
+                         {"hd51": NO_DIFF}, labels=LABELS,
+                         baselines={"hd51": Baseline(R514, {}, {}, ""),
+                                    "hd60": Baseline(R502, {}, {}, "no-archive")})
+    lines = notes.splitlines()
+    assert "| HD51 | 0 | 0 | 0 | – |" in lines
+    assert "| AX HD60 | – | – | – | – |" in lines
+    assert ("Für AX HD60 fehlt die Paketliste von `v4.0.35.502-2026.10`; "
+            "kein Vergleich.") in lines
+    assert "Keine Paketänderungen" not in notes
+
+
+def test_no_changes_against_the_published_image_says_so():
+    notes = render_notes([artifacts("hd51"), artifacts("h7")], "v1-2026.12",
+                         {"hd51": NO_DIFF, "h7": NO_DIFF}, labels=LABELS,
+                         baselines={"hd51": Baseline(R514, {}, {}, ""),
+                                    "h7": Baseline(R514, {}, {}, "")})
+    lines = notes.splitlines()
+    assert "Keine Paketänderungen gegenüber dem letzten veröffentlichten Image." in lines
+    assert any(line.startswith("Verglichen mit [`v4.0.35.514-2026.12`]")
+               for line in lines)
+    assert "| Box | Aktualisiert |" not in notes
 
 
 # --- the PC build lives in its own repository and is only referenced ------

@@ -34,14 +34,14 @@ from .feedpublish import (GenerationExists, RecordUnreadable,
                           verify_generation_online, verify_line_online,
                           verify_pointer_online)
 from .feedstore import Feed, FeedStore, Pending
-from .notes import (fetch_appimage, package_diff, previous_package_list,
-                    previous_package_sections, read_package_list,
-                    render_notes, source_url, write_package_list,
-                    write_package_sections)
+from .notes import (Baseline, fetch_appimage, find_baseline, package_diff,
+                    read_package_list, render_notes, source_url,
+                    write_package_list, write_package_sections)
 from .notify import (issue_fingerprint, log_excerpt, mail_subject,
                      mask_credentials, open_issue, send_mail)
 from .prdb import backup_pr_database
-from .publish import foreign_machines, lookup_release, publish, release_tag
+from .publish import (foreign_machines, lookup_release, publish,
+                      published_releases, release_tag)
 from .state import (BuildState, acquire_lock, is_build_id, new_build_id,
                     run_mode, update_run)
 
@@ -416,8 +416,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     artefact_dir = cfg.artifacts_dir / build_id / "images"
     # The feed is staged beside the images and leaves once it is online.
     feed_dir = cfg.artifacts_dir / build_id / "feed"
-    built, failed, results, diffs = [], list(stuck), [], {}
-    sections: dict[str, dict[str, str]] = {}
+    built, failed, results = [], list(stuck), []
+    packages_by_machine: dict[str, dict[str, str]] = {}
     # Machines whose feed could not be staged: they fail on their own.
     staging: dict[str, str] = {}
 
@@ -475,12 +475,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                 {name: result.package_sections[name] for name in packages
                  if name in result.package_sections},
                 artefact_dir, machine.machine)
-        diffs[machine.machine] = package_diff(
-            previous_package_list(cfg.archive_root, machine.machine), packages)
-        # Removed packages are usually gone from this month's feed as well.
-        sections[machine.machine] = {
-            **previous_package_sections(cfg.archive_root, machine.machine),
-            **result.package_sections}
+        packages_by_machine[machine.machine] = packages
 
         built.append(machine)
         results.append(result)
@@ -602,9 +597,20 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
             f"das veroeffentlichte Release {tag} enthaelt Images von "
             f"{', '.join(kept_for)}, die dieser Lauf nicht veroeffentlicht",
             release_kept_for=kept_for)
-    notes = render_notes(ok_results, tag,
-                         {r.machine: diffs[r.machine] for r in ok_results
-                          if r.machine in diffs},
+    baselines, baseline_state = _notes_baselines(cfg, ok_results, tag,
+                                                 dry_run)
+    diffs: dict[str, dict] = {}
+    sections: dict[str, dict[str, str]] = {}
+    for result in ok_results:
+        baseline = (baselines or {}).get(result.machine)
+        if baseline is None or baseline.reason:
+            continue
+        diffs[result.machine] = package_diff(
+            baseline.packages, packages_by_machine.get(result.machine, {}))
+        # Removed packages are usually gone from this month's feed as well.
+        sections[result.machine] = {**baseline.sections,
+                                    **result.package_sections}
+    notes = render_notes(ok_results, tag, diffs,
                          failed=build_failed, held=held,
                          feed_failed=feed_failed,
                          appimage=fetch_appimage(cfg.appimage_repo, cfg.token),
@@ -613,7 +619,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                          release_repo=cfg.publish_repo,
                          labels={m.machine: m.display_name for m in cfg.machines},
                          feed=f"{cfg.feed_base_url.rstrip('/')}/{cfg.feed_line}/"
-                         if ok_results else "")
+                         if ok_results else "",
+                         baselines=baselines)
     url = publish(cfg, tag, notes, assets, commit, dry_run=dry_run,
                   keep_draft=keep_draft, release=release)
     if ok_results and not dry_run:
@@ -621,7 +628,7 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                         _published_files(artefact_dir, ok_results, assets))
     _note_cleanup(run_dir, cleanup)
     state.finish("publish", "ok", tag=tag, url=url, feed=feed_status,
-                 **_cleanup_state(cleanup))
+                 **baseline_state, **_cleanup_state(cleanup))
 
     state.start("finish")
     summary = (f"Lauf {build_id}\nTag: {tag}\nRelease: {url}\n"
@@ -1778,6 +1785,34 @@ def _packages_mail(build_id: str,
 
 
 # --- artefact directories -----------------------------------------------------
+
+def _notes_baselines(cfg: Config, ok_results: list[MachineArtifacts],
+                     tag: str, dry_run: bool
+                     ) -> tuple[dict[str, Baseline] | None, dict]:
+    """What each released box is compared with in the notes, and why.
+
+    The baseline is the release boxes got last, as GitHub lists it: the
+    archive also keeps runs that stayed drafts, and only GitHub knows
+    which draft was published by hand later. A dry run builds nothing and
+    asks nothing. The second value goes into the state of the publish
+    phase: per box the tag compared with, or the reason there is none.
+    """
+    if dry_run:
+        return None, {}
+    releases, error = published_releases(cfg)
+    machines = [m.machine for m in cfg.machines]
+    baselines = {r.machine: find_baseline(r.machine, machines, releases,
+                                          cfg.archive_root, tag)
+                 for r in ok_results}
+    record = {"notes_baseline": {
+        machine: (base.release.tag if not base.reason else
+                  f"{base.reason}:{base.release.tag}" if base.release else
+                  base.reason)
+        for machine, base in baselines.items()}}
+    if releases is None:
+        record["notes_baseline_error"] = error
+    return baselines, record
+
 
 def _published_files(artefact_dir: Path, ok_results: list[MachineArtifacts],
                      assets: list[Path]) -> list[Path]:

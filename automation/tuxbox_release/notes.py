@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from dataclasses import dataclass
 from datetime import datetime
 
 from pathlib import Path
 
 from .collect import IMAGE_SUFFIXES, MachineArtifacts
+from .publish import PublishedRelease, machine_of_asset
 
 #: GitHub rejects release bodies beyond this many characters.
 MAX_BODY = 125000
@@ -37,7 +39,8 @@ def read_package_list(manifest: Path) -> dict[str, str]:
 
 
 def write_package_list(packages: dict[str, str], dest: Path, machine: str) -> Path:
-    """Keep this run's package set so next month can diff against it."""
+    """Keep this run's package set; once its release is published, later
+    runs count their package changes against it."""
     target = dest / f"packages-{machine}.txt"
     target.write_text(
         "\n".join(f"{name} {version}" for name, version in sorted(packages.items())) + "\n",
@@ -45,33 +48,11 @@ def write_package_list(packages: dict[str, str], dest: Path, machine: str) -> Pa
     return target
 
 
-def _archived(archive_root: Path, name: str) -> list[Path]:
-    """name in every archived run, oldest first.
-
-    A directory starting with a dot is an archive copy still being made.
-    """
-    return sorted(path for path in Path(archive_root).glob(f"*/{name}")
-                  if not path.parent.name.startswith("."))
-
-
-def previous_package_list(archive_root: Path, machine: str) -> dict[str, str]:
-    """Package set of the most recent archived run, empty on the first run."""
-    candidates = _archived(archive_root, f"packages-{machine}.txt")
-    if not candidates:
-        return {}
-    versions: dict[str, str] = {}
-    for line in candidates[-1].read_text(encoding="utf-8").splitlines():
-        name, _, version = line.strip().partition(" ")
-        if name:
-            versions[name] = version
-    return versions
-
-
 def write_package_sections(sections: dict[str, str], dest: Path, machine: str) -> Path:
-    """Keep this run's sections so next month can place removed packages.
+    """Keep this run's sections so a later run can place removed packages.
 
     A package dropped from the image is usually gone from the next feed as
-    well, so its section is only known from the month it was still built.
+    well, so its section is only known from the run it was still built in.
     """
     target = dest / f"sections-{machine}.txt"
     target.write_text(
@@ -80,17 +61,86 @@ def write_package_sections(sections: dict[str, str], dest: Path, machine: str) -
     return target
 
 
-def previous_package_sections(archive_root: Path, machine: str) -> dict[str, str]:
-    """Sections of the most recent archived run, empty if none was kept."""
-    candidates = _archived(archive_root, f"sections-{machine}.txt")
-    if not candidates:
-        return {}
+def _read_package_file(path: Path) -> dict[str, str]:
+    """A list written by write_package_list; ValueError for any other."""
+    versions: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        name, _, version = line.strip().partition(" ")
+        if name and not version.strip():
+            raise ValueError(f"no version for {name} in {path.name}")
+        if name:
+            versions[name] = version
+    return versions
+
+
+def _read_sections_file(path: Path) -> dict[str, str]:
     sections: dict[str, str] = {}
-    for line in candidates[-1].read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         name, _, section = line.partition("\t")
         if name:
             sections[name] = section
     return sections
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """What the package changes of one box are counted against.
+
+    reason is "" when release is the published release whose run gave
+    packages and sections; "first" when no published release carries an
+    image of the box; "no-archive" when the archive lacks the run of
+    release or its package list; "unreadable" when the archive could not
+    be read; "lookup" when the list of releases could not be fetched.
+    """
+    release: PublishedRelease | None
+    packages: dict[str, str]
+    sections: dict[str, str]
+    reason: str
+
+
+def find_baseline(machine: str, machines: list[str],
+                  releases: list[PublishedRelease] | None,
+                  archive_root: Path, exclude_tag: str) -> Baseline:
+    """The baseline of machine: the image boxes got last.
+
+    That is the newest of releases (published ones, newest first) that
+    carries an image of machine, leaving out exclude_tag, the release this
+    run publishes. The archive also keeps runs that stayed drafts, so the
+    run is found by the file name of that image, which carries the build
+    time; with several matching runs the newest wins. A directory starting
+    with a dot is an archive copy still being made. Reading errors never
+    escape: a box without numbers is better than a month without release.
+    """
+    if releases is None:
+        return Baseline(None, {}, {}, "lookup")
+    for release in releases:
+        if release.tag == exclude_tag:
+            continue
+        images = [name for name in release.assets
+                  if name.endswith(IMAGE_SUFFIXES) and
+                  machine_of_asset(name, machines) == machine]
+        if images:
+            break
+    else:
+        return Baseline(None, {}, {}, "first")
+    try:
+        root = Path(archive_root)
+        runs = sorted(run for run in root.iterdir()
+                      if not run.name.startswith(".") and
+                      any((run / name).is_file() for name in images)) \
+            if root.is_dir() else []
+        if not runs or not (runs[-1] / f"packages-{machine}.txt").exists():
+            return Baseline(release, {}, {}, "no-archive")
+        packages = _read_package_file(runs[-1] / f"packages-{machine}.txt")
+        if not packages:
+            # An empty list would count every package as new.
+            return Baseline(release, {}, {}, "unreadable")
+        sections_file = runs[-1] / f"sections-{machine}.txt"
+        sections = (_read_sections_file(sections_file)
+                    if sections_file.exists() else {})
+    except (OSError, ValueError):
+        return Baseline(release, {}, {}, "unreadable")
+    return Baseline(release, packages, sections, "")
 
 
 def package_diff(previous: dict[str, str], current: dict[str, str]) -> dict:
@@ -220,25 +270,90 @@ def _german_date(iso_day: str) -> str:
         return iso_day
 
 
+#: The sentence for a release whose boxes all match their baseline.
+NO_CHANGES = "Keine Paketänderungen gegenüber dem letzten veröffentlichten Image."
+#: Why a box has no numbers, as the page says it below the table.
+_WITHOUT_BASELINE = {
+    "first": "Für {names} ist es das erste veröffentlichte Image.",
+    "no-archive": "Für {names} fehlt die Paketliste von `{tag}`; kein Vergleich.",
+    "unreadable": "Für {names} ließ sich die Paketliste von `{tag}` nicht "
+                  "lesen; kein Vergleich.",
+    "lookup": "Die veröffentlichten Releases ließen sich nicht abfragen; "
+              "kein Vergleich.",
+}
+
+
+def _german_list(names: list[str]) -> str:
+    return (", ".join(names[:-1]) + " und " + names[-1]
+            if len(names) > 1 else "".join(names))
+
+
+def _compared_with(order: list[str], baselines: dict,
+                   labels: dict[str, str]) -> list[str]:
+    """The releases the counts are against, with their boxes if several."""
+    boxes: dict[PublishedRelease, list[str]] = {}
+    for machine in order:
+        baseline = baselines.get(machine)
+        if baseline is not None and baseline.reason == "":
+            boxes.setdefault(baseline.release, []).append(
+                labels.get(machine, machine))
+    if not boxes:
+        return []
+    parts = [f"[`{release.tag}`]({release.url}) vom "
+             f"{_german_date(release.published)}"
+             + (f" ({', '.join(names)})" if len(boxes) > 1 else "")
+             for release, names in boxes.items()]
+    return [f"Verglichen mit {_german_list(parts)}.", ""]
+
+
+def _changes_row(label: str, diff: dict, sections: dict[str, str]) -> str:
+    counts = section_counts(diff, sections)
+    ranked = sorted(counts.items(),
+                    key=lambda item: (-sum(item[1].values()), item[0]))
+    by_section = " · ".join(f"{name} {sum(count.values())}"
+                            for name, count in ranked) or "–"
+    return (f"| {label} | {len(diff['changed'])} | {len(diff['added'])} "
+            f"| {len(diff['removed'])} | {by_section} |")
+
+
 def _changes_table(order: list[str], package_diffs: dict[str, dict],
                    sections: dict[str, dict[str, str]],
-                   labels: dict[str, str]) -> list[str]:
-    """One row per box, so more boxes add rows and never columns."""
-    if not any(any(diff.values()) for diff in package_diffs.values()):
-        return ["Keine Paketänderungen gegenüber dem Vormonat."]
-    lines = ["| Box | Aktualisiert | Neu | Entfernt | nach Section |",
-             "|---|---:|---:|---:|---|"]
-    for machine in order:
-        diff = package_diffs.get(machine)
-        if diff is None:
+                   labels: dict[str, str],
+                   baselines: dict | None = None) -> list[str]:
+    """One row per box, so more boxes add rows and never columns.
+
+    With baselines every box in them gets a row; a box without a baseline
+    shows dashes and a sentence below says why. "No changes" is only
+    claimed when every box was compared and none changed.
+    """
+    empty = {"changed": {}, "added": {}, "removed": {}}
+    head = ["| Box | Aktualisiert | Neu | Entfernt | nach Section |",
+            "|---|---:|---:|---:|---|"]
+    if baselines is None:
+        if not any(any(diff.values()) for diff in package_diffs.values()):
+            return [NO_CHANGES]
+        return head + [_changes_row(labels.get(m, m), package_diffs[m],
+                                    sections.get(m, {}))
+                       for m in order if m in package_diffs]
+    boxes = [m for m in order if m in baselines]
+    if all(baselines[m].reason == "" and
+           not any(package_diffs.get(m, empty).values()) for m in boxes):
+        return [NO_CHANGES]
+    lines = head[:]
+    missing: dict[tuple[str, str], list[str]] = {}
+    for machine in boxes:
+        label = labels.get(machine, machine)
+        baseline = baselines[machine]
+        if baseline.reason == "":
+            lines.append(_changes_row(label, package_diffs.get(machine, empty),
+                                      sections.get(machine, {})))
             continue
-        counts = section_counts(diff, sections.get(machine, {}))
-        ranked = sorted(counts.items(),
-                        key=lambda item: (-sum(item[1].values()), item[0]))
-        by_section = " · ".join(f"{name} {sum(count.values())}"
-                                for name, count in ranked) or "–"
-        lines.append(f"| {labels.get(machine, machine)} | {len(diff['changed'])} "
-                     f"| {len(diff['added'])} | {len(diff['removed'])} | {by_section} |")
+        lines.append(f"| {label} | – | – | – | – |")
+        tag = baseline.release.tag if baseline.release else ""
+        missing.setdefault((baseline.reason, tag), []).append(label)
+    for (reason, tag), names in missing.items():
+        lines += ["", _WITHOUT_BASELINE[reason].format(
+            names=_german_list(names), tag=tag)]
     return lines
 
 
@@ -262,7 +377,8 @@ def render_notes(results: list[MachineArtifacts], tag: str,
                  labels: dict[str, str] | None = None,
                  feed: str = "",
                  held: list[str] | None = None,
-                 feed_failed: list[str] | None = None) -> str:
+                 feed_failed: list[str] | None = None,
+                 baselines: dict[str, Baseline] | None = None) -> str:
     """The release page: downloads first, then what changed, details last.
 
     Written for whoever wants to flash a box. One row per box in every
@@ -271,7 +387,9 @@ def render_notes(results: list[MachineArtifacts], tag: str,
     of packages, and a list of all of them buries the rest of the page.
     The package lists stay in the run archive. A box without an image is
     named with the reason: not built (failed), its feed held (held) or
-    its feed not published (feed_failed).
+    its feed not published (feed_failed). baselines says per box what
+    package_diffs was counted against; without it the table shows
+    package_diffs as given.
     """
     without_image = {"failed": failed or [], "held": held or [],
                      "feed_failed": feed_failed or []}
@@ -324,10 +442,14 @@ def render_notes(results: list[MachineArtifacts], tag: str,
         lines += ["", f"Pakete für opkg: `{feed.rstrip('/')}/<box>/` – die Images sind "
                       "darauf eingestellt.",
                   "", update]
-    lines += ["", "## Paketänderungen gegenüber dem Vormonat", ""]
+    lines += ["", "## Paketänderungen gegenüber dem letzten veröffentlichten "
+              "Image", ""]
     order = [r.machine for r in results]
     order += sorted(set(package_diffs) - set(order))
-    lines += _changes_table(order, package_diffs, sections, labels)
+    if baselines is not None:
+        order += sorted(set(baselines) - set(order))
+        lines += _compared_with(order, baselines, labels)
+    lines += _changes_table(order, package_diffs, sections, labels, baselines)
 
     if appimage:
         # A separate build from a separate repository: linked, not copied,

@@ -207,8 +207,9 @@ def scan_build_log(cfg: Config, machine: Machine, dest: Path) -> tuple[Path | No
 def archive_release(cfg: Config, build_id: str, files: list[Path]) -> Path:
     """Keep a copy of what was published, outside the build volumes.
 
-    Only the given files: the next run diffs against the newest archived
-    package list of a machine, so an unpublished build must not be there.
+    Only the given files. Every run that reached its release is kept,
+    a draft too: a draft published by hand later is what the next run's
+    notes compare with, found through the image names the release lists.
     The copy is made under a temporary dot-name beside the target and
     renamed into place, so nothing incomplete ever has the final name. An
     archive of the same build id stays until the new one is complete;

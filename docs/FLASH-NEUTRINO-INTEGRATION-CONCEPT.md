@@ -182,17 +182,17 @@ Mittelfristig:
 - `stb_flash`/`stb_local-flash` Slot-/Layoutlogik abbauen.
 - Plugins an die `flash`-API andocken (nur Parameterübergabe + UI).
 
-### Phase 4: WebIF/APIv4 Vorbereitung
+### Phase 4: Vorbereitung für Neutrinos Web-UI und HTTP-API
 
-- Gemeinsamen Laufzeitvertrag für GUI und WebIF festziehen:
+- Gemeinsamen Laufzeitvertrag für GUI und Web-UI festziehen:
   - gleicher Intent-/Exitcodevertrag,
   - gleiche Exitcodes,
   - gleicher Statuskanal (`/run/tuxbox/flash/status.json`).
-- APIv4-Endpunkte vorplanen für:
+- Endpunkte in Neutrinos HTTP-API (`/api/v1` auf der Box) vorplanen für:
   - Flash-Precheck/Start/Status,
   - OPKG-Precheck/Run/Status.
-- Schnittstelle so vorbereiten, dass eine spätere WebIF-Übernahme
-  ohne Umbau der Flash-Core-Logik möglich ist.
+- Schnittstelle so vorbereiten, dass die Web-UI den Flash-Ablauf später
+  ohne Umbau der Flash-Core-Logik nutzen kann.
 
 ### Phase 5: Härtung und Rollout
 

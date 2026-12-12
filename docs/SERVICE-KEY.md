@@ -22,9 +22,10 @@ publicly, catalog and download endpoints should be gated by a shared
 5. into the portal validation layer.
 
 The name "Service Key" (instead of "Update Key") reflects that the token
-is not specific to firmware updates.  Any frontend — Neutrino, WebIF,
-APIv4, third-party tools — can use the same key to authenticate against
-the portal service.
+is not specific to firmware updates.  Any frontend — Neutrino or
+third-party tools — can use the same key to authenticate against the
+portal service, as can later handlers in Neutrino's HTTP API (`/api/v1`
+on the box) through `flash-online-check`.
 
 ### Optional key mode
 
@@ -49,7 +50,7 @@ hands in via `--key` (or, for headless callers without a Neutrino
 settings context, via the `TUXBOX_SERVICE_KEY` environment variable).
 This keeps the resolution logic in exactly one place and avoids the
 drift that a multi-layer fallback chain would create between Neutrino,
-the helper, and APIv4/WebIF daemons.
+the helper, and later handlers in Neutrino's HTTP API.
 
 The key is *not* a cryptographic authentication primitive.  It is a
 shared read-token that keeps public endpoints unindexable and blocks
@@ -268,8 +269,8 @@ key/server settings are not exposed.
 
 ### HTTP header
 
-All requests from `flash-online-check` (and any APIv4/WebIF caller) to
-the portal send the key as a HTTP header:
+`flash-online-check` sends the key to the portal in an HTTP header, also
+for requests started by later handlers in Neutrino's HTTP API:
 
 ```
 GET /api/v1/images/hd60/latest?channel=release HTTP/1.1
@@ -306,8 +307,7 @@ flash-online-check --key <effective> [--catalog|--build <d>|...] [--json]
 
 1. `--key <value>` CLI argument (authoritative when present),
 2. `TUXBOX_SERVICE_KEY` environment variable (headless fallback for
-   callers that do not pass `--key`, e.g. APIv4/WebIF daemon
-   inheritance or manual shell invocation).
+   callers that do not pass `--key`, e.g. a manual shell invocation).
 
 The helper deliberately does **not** consult `/etc/image-version`,
 the Neutrino settings file, or any compile-time default.  This keeps

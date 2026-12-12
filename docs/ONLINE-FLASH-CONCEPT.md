@@ -346,18 +346,20 @@ Updated by backend phases:
 This status contract is shared with Neutrino flash integration and treated as
 stable API once introduced.
 
-### APIv4/WebIF Preparation Contract
+### Neutrino Web-UI and HTTP API Preparation Contract
 
-Planned APIv4 endpoints should be thin wrappers over existing runtime tools:
+Planned endpoints of Neutrino's HTTP API (`/api/v1` on the box, not the
+portal API) should be thin wrappers over existing runtime tools. Their
+paths are set in Phase D; the planned operations are:
 
-- `POST /api/v4/flash/precheck` -> `flash-online-check --json`
-- `POST /api/v4/flash/start` -> same Ofgwrite runtime contract as Neutrino,
+- flash precheck (`POST`) -> `flash-online-check --json`
+- flash start (`POST`) -> same Ofgwrite runtime contract as Neutrino's GUI,
   or optional `/usr/bin/flash <slot> online [<build_date>] [force]` where the
   plugin/headless runtime path is deliberately installed
-- `GET /api/v4/flash/status` -> read `/run/tuxbox/flash/status.json`
-- `POST /api/v4/opkg/precheck` -> feed/repo reachability + lock checks
-- `POST /api/v4/opkg/run` -> controlled opkg action with explicit mode
-- `GET /api/v4/opkg/status` -> structured task state/result
+- flash status (`GET`) -> read `/run/tuxbox/flash/status.json`
+- opkg precheck (`POST`) -> feed/repo reachability + lock checks
+- opkg run (`POST`) -> controlled opkg action with explicit mode
+- opkg status (`GET`) -> structured task state/result
 
 Requirement: API layer must not implement backend heuristics itself; it only
 validates inputs, starts runtime commands, and maps stable exit/result codes.
@@ -440,7 +442,8 @@ The optional plugin/headless mirror for the same selected retained build is:
 
 This reuses exactly the same confirmation + flash flow as the "latest"
 path while keeping `build_date` as the single stable selector across
-UI, helper, runtime, optional plugin path and later APIv4/WebIF callers.
+UI, helper, runtime, optional plugin path and later callers through
+Neutrino's Web-UI and HTTP API.
 
 #### Downgrade safety
 
@@ -791,7 +794,7 @@ Spec:
   `/var/log/tuxbox/flash-backend-ofgwrite.log` — same file the
   dispatcher writes — so a single `tail -f` covers the entire chain.
 - **No public surface**: no `${bindir}` entry, no symlink into
-  `/usr/bin`, no man page. UI, Lua, and APIv4 callers go through
+  `/usr/bin`, no man page. UI and Lua callers go through
   `/usr/bin/flash` exclusively; the dispatcher is the only code that
   knows this helper exists.
 
@@ -845,18 +848,19 @@ backup was still created and how to restore it manually if desired.
 - migrate Lua online flow to `flash-online-check` + `/usr/bin/flash`,
 - remove plugin-local feed parsing and md5 heuristics.
 
-### Phase D: APIv4/WebIF Alignment
+### Phase D: Neutrino Web-UI and HTTP API Alignment
 
-Follow-up phase for APIv4/WebIF; precise endpoint specs are deferred
-and out of scope for the STB-side rollout.
+Follow-up phase for Neutrino's Web-UI and HTTP API (`/api/v1` on the
+box); precise endpoint specs are deferred and out of scope for the
+STB-side rollout.
 
-- align the WebIF flow to the same runtime contracts and status model,
+- align the Web-UI flow to the same runtime contracts and status model,
 - add OPKG job model with deterministic precheck + error mapping,
-- keep endpoint semantics stable for APIv4 clients,
-- WebIF daemon resolves the effective Service Key and passes it to
-  `flash-online-check` via `--key` or `TUXBOX_SERVICE_KEY`; the helper
-  itself stays stateless (see SERVICE-KEY.md "Runtime Transport
-  Contract").
+- keep endpoint semantics stable for HTTP API clients,
+- the online flash handler in Neutrino's HTTP API takes the effective
+  Service Key from Neutrino's own resolution and passes it to
+  `flash-online-check` via `--key`; the helper itself stays stateless
+  (see SERVICE-KEY.md "Runtime Transport Contract").
 
 ### Phase E: Hardening
 

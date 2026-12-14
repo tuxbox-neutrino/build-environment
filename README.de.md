@@ -132,6 +132,10 @@ inkludieren danach die gemeinsame Config sowie
 inklusive zentralem Devtool-Workspace, bleiben in
 `builds/conf/bblayers.conf.user.inc`.
 
+Images enthalten außerdem die Lizenztexte ihrer Software unter
+`/usr/share/licenses/`. Wie man das prüft und ohne sie baut, steht unter
+[Lizenztexte im Image](docs/de/QUICKSTART.md#lizenztexte-im-image).
+
 ## Aktualisieren: Nutzer Vs Entwickler
 
 ### Für Nutzer: `make update` (sicherer Standard)

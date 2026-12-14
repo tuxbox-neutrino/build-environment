@@ -187,6 +187,39 @@ Reine Machine-Anpassungen gehören nach
 der zentrale Devtool-Workspace bleiben in
 `builds/conf/bblayers.conf.user.inc`.
 
+### Lizenztexte im Image
+
+Images enthalten die Lizenztexte der Software, die sie mitbringen: ein
+Verzeichnis je Rezept unter `/usr/share/licenses/` (bei einem H7-Image etwa
+8 MiB). Jedes Rezept, das Pakete baut, baut für den Feed auch ein Paket
+`<rezept>-lic`. Bekommt das Hauptpaket eines Rezepts einen
+Debian-Bibliotheksnamen, folgt ihm sein Lizenzpaket, zum Beispiel `libc6-lic`
+für `glibc`.
+
+Ob ein Image die Texte enthält, zeigt die Zahl der Lizenzpakete in seinem
+Manifest:
+
+```bash
+grep -c -- '-lic ' builds/hd51/tmp/deploy/images/hd51/tuxbox-image-hd51.manifest
+```
+
+`0` heißt, dass das Image keine Lizenzpakete enthält.
+
+Um ohne sie zu bauen, diese Zeile in `builds/conf/local.conf` eintragen:
+
+```conf
+LICENSE_CREATE_PACKAGE = "0"
+```
+
+Images enthalten dann keine `-lic`-Pakete. Lizenzdateien, die ein Paket selbst
+mitbringt, bleiben, zum Beispiel die der Firmware in `/lib/firmware/`. Der erste
+Bau nach einer Änderung dieser Einstellung paketiert alle Rezepte neu und kann
+so lange dauern wie ein vollständiger Bau, außer der Shared-State-Cache enthält
+schon einen Bau mit derselben Einstellung. `-lic`-Pakete, die schon in
+`builds/<machine>/tmp/deploy/ipk/` liegen, bleiben dort, bis ihr Rezept neu
+paketiert wird, und `make feeds` nimmt sie mit den übrigen Paketen in den
+Feed-Index auf.
+
 ## 8. Täglicher Workflow (sicher)
 
 ```bash

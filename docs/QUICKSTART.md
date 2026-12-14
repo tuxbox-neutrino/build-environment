@@ -176,6 +176,36 @@ only when it is missing and does not overwrite it later. Keep machine-only
 tweaks in `builds/<machine>/conf/local.conf.<machine>.inc`. Keep shared local
 layers and the central devtool workspace in `builds/conf/bblayers.conf.user.inc`.
 
+### Licence texts in the image
+
+Images carry the licence texts of the software they contain, one directory per
+recipe under `/usr/share/licenses/` (about 8 MiB for an H7 image). Every recipe
+that builds packages also builds a `<recipe>-lic` package for the feed. When a
+recipe's main package gets a Debian library name, its licence package follows
+it, for example `libc6-lic` for `glibc`.
+
+To check an image, count the licence packages in its manifest:
+
+```bash
+grep -c -- '-lic ' builds/hd51/tmp/deploy/images/hd51/tuxbox-image-hd51.manifest
+```
+
+`0` means that the image has no licence packages.
+
+To build without them, add this line to `builds/conf/local.conf`:
+
+```conf
+LICENSE_CREATE_PACKAGE = "0"
+```
+
+Images then contain no `-lic` packages. Licence files that come with the
+packages themselves stay, for example those of the firmware in `/lib/firmware/`.
+The first build after you change this setting packages every recipe again and
+can take as long as a full build, unless the shared state cache already holds a
+build with the same setting. `-lic` packages that are already in
+`builds/<machine>/tmp/deploy/ipk/` stay there until their recipe is packaged
+again, and `make feeds` adds them to the feed index with the other packages.
+
 ## 8. Daily Workflow (Safe)
 
 ```bash

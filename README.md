@@ -142,6 +142,10 @@ config and `builds/<machine>/conf/local.conf.<machine>.inc`. Shared local
 layers, including the central devtool workspace, stay in
 `builds/conf/bblayers.conf.user.inc`.
 
+Images also carry the licence texts of their software under
+`/usr/share/licenses/`. How to check this and how to build without them:
+[Licence texts in the image](docs/QUICKSTART.md#licence-texts-in-the-image).
+
 ## Updating: Users Vs Developers
 
 ### For users: `make update` (safe default)

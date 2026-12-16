@@ -49,6 +49,20 @@ BB_DISKMON_DIRS ??= "\
     HALT,/tmp,10M,1K"
 
 #
+# Work directories
+#
+# Release builds (DISTRO_TYPE "release", the default) inherit
+# rm_work from the tuxbox distro: once a recipe is built, its work
+# directory under TMPDIR is emptied except for the task logs (temp).
+# Development builds keep them all; kernel recipes, base-files and
+# every recipe built from EXTERNALSRC, devtool's included, keep theirs
+# in any case. A recipe whose work directory was emptied and that has
+# to be built again starts over: it unpacks, patches and configures
+# again. To keep the work directory of recipes you want to look into
+# after the build:
+# RM_WORK_EXCLUDE += "neutrino libstb-hal"
+
+#
 # SDK and QEMU host defaults
 #
 SDKMACHINE ?= "x86_64"

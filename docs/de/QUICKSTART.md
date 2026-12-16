@@ -251,6 +251,21 @@ make bb TARGET=neutrino BB_TASK=cleansstate
 make image MACHINE=hd51 MACHINEBUILD=mutant51
 ```
 
+Release-Builds (`DISTRO_TYPE=release`, die Vorgabe) leeren das
+Arbeitsverzeichnis jedes Recipes unter `builds/<machine>/tmp/work`, sobald es
+gebaut ist; seine Task-Logs (`temp`) bleiben. Dafür erbt die Tuxbox-Distro
+`rm_work`, das hält `tmp` klein. `DISTRO_TYPE=development` behält alle
+Arbeitsverzeichnisse; Kernel-Recipes, `base-files` und jedes Recipe, das aus
+`EXTERNALSRC` gebaut wird, auch über `devtool`, behalten ihres in jedem Fall.
+Muss ein geleertes Recipe erneut gebaut werden, beginnt es von vorn: es
+entpackt, patcht und konfiguriert neu. Um das Arbeitsverzeichnis von Recipes
+zu behalten, in die du nach dem Bau hineinschauen willst, trage sie in
+`builds/conf/local.conf` ein:
+
+```conf
+RM_WORK_EXCLUDE += "neutrino libstb-hal"
+```
+
 Optionale Sync-Variante:
 
 ```bash

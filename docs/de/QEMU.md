@@ -112,9 +112,13 @@ Hinweise:
 In QEMU-Images lauscht Webmin auf Port `10001`, damit es keinen Konflikt mit
 Webmin auf dem Host gibt.
 
-Webmin ist deaktiviert ausgeliefert, also im Guest zuerst aktivieren:
+Webmin ist nicht Teil des Images und wird deaktiviert ausgeliefert: im Guest
+zuerst aus dem Paket-Feed installieren und aktivieren (siehe
+[Quickstart](QUICKSTART.md#webmin-auf-der-box-nicht-erreichbar-port-10000)):
 
 ```bash
+opkg update
+opkg install webmin
 systemctl enable --now webmin
 ```
 

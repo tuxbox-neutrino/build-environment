@@ -477,8 +477,37 @@ make image MACHINE=hdfastboot8gb MACHINEBUILD=hdfastboot8gb
 
 ### Webmin on the box is not reachable (port 10000)
 
-Webmin is part of the image, but it ships **disabled on purpose**: the recipe
-sets `SYSTEMD_AUTO_ENABLE = "disable"`, which generates
+Webmin is not part of the image. Images with systemd have it in their package
+feed, so you install it afterwards: in Neutrino's package manager, or on the
+box.
+
+Webmin brings the Neutrino plugin `webmin-setup`. It sets start, autostart
+and port of Webmin from Neutrino's network settings. Webmin works without it,
+so you can remove the plugin on its own; removing Webmin removes the plugin as
+well. The package manager handles the plugin together with Webmin. On the
+shell, the images install no recommended packages, so a short job installs the
+plugin a few seconds after `opkg install webmin` has finished; its log is
+`journalctl -u webmin-setup-install`.
+
+```bash
+opkg update
+opkg install webmin
+```
+
+opkg counts a recommendation as a dependency when it removes a package: on the
+shell, remove the plugin alone with `opkg remove --force-depends webmin-setup`.
+An update of Webmin does not bring it back. `opkg remove webmin` refuses while
+the plugin is installed. With the `--force-depends` it suggests, a job removes
+the plugin a few seconds later (`journalctl -u webmin-setup-remove`). Remove
+Webmin with its plugin, then the modules it leaves behind:
+
+```bash
+opkg remove --force-removal-of-dependent-packages --autoremove webmin
+opkg-autoremove
+```
+
+Webmin ships **disabled on purpose**: the recipe sets
+`SYSTEMD_AUTO_ENABLE = "disable"`, which generates
 `/lib/systemd/system-preset/98-webmin.preset` with `disable webmin.service`.
 Installing the package therefore neither starts the service nor enables it for
 the next boot, and port 10000 refuses connections.
@@ -493,17 +522,17 @@ netstat -tlnp | grep 10000
 Then open `http://<box-ip>:10000` (QEMU images use port `10001`, see
 [QEMU](QEMU.md#webmin)).
 
-The image ships the default login `admin` / `password`, and Webmin serves plain
-HTTP (`ssl=0`). Change the password right after enabling the service:
+The package ships the default login `admin` / `password`, and Webmin serves
+plain HTTP (`ssl=0`). Change the password right after enabling the service:
 
 ```bash
 /usr/libexec/webmin/changepass.pl /etc/webmin admin '<new-password>'
 systemctl restart webmin
 ```
 
-`systemctl enable` stores its symlink on the rootfs: an online update via opkg
-keeps it, a full image flash replaces the rootfs and you have to enable Webmin
-again.
+Webmin and the symlink of `systemctl enable` live on the rootfs: an online
+update via opkg keeps both, a full image flash replaces the rootfs and you have
+to install and enable Webmin again.
 
 ## 14. Where To Go Next
 

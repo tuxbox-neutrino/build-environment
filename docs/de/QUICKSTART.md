@@ -503,8 +503,39 @@ make image MACHINE=hdfastboot8gb MACHINEBUILD=hdfastboot8gb
 
 ### Webmin auf der Box nicht erreichbar (Port 10000)
 
-Webmin ist Teil des Images, wird aber **bewusst deaktiviert ausgeliefert**: Das
-Rezept setzt `SYSTEMD_AUTO_ENABLE = "disable"`, daraus entsteht
+Webmin ist nicht Teil des Images. Images mit systemd haben es in ihrem
+Paket-Feed, du installierst es also nachträglich: in der Paketverwaltung von
+Neutrino oder auf der Box.
+
+Webmin bringt das Neutrino-Plugin `webmin-setup` mit. Es stellt Start,
+Autostart und Port von Webmin in den Netzwerkeinstellungen von Neutrino ein.
+Webmin läuft auch ohne das Plugin, du kannst es also allein entfernen; wer
+Webmin entfernt, entfernt das Plugin mit. Die Paketverwaltung behandelt das
+Plugin zusammen mit Webmin. Auf der Shell installieren die Images keine
+empfohlenen Pakete, deshalb installiert ein kurzer Job das Plugin wenige
+Sekunden nach dem Ende von `opkg install webmin`; sein Protokoll zeigt
+`journalctl -u webmin-setup-install`.
+
+```bash
+opkg update
+opkg install webmin
+```
+
+Beim Entfernen zählt opkg eine Empfehlung wie eine Abhängigkeit: Auf der Shell
+entfernst du das Plugin allein mit `opkg remove --force-depends webmin-setup`.
+Ein Update von Webmin bringt es nicht zurück. `opkg remove webmin` verweigert,
+solange das Plugin installiert ist. Mit dem dabei vorgeschlagenen
+`--force-depends` entfernt ein Job das Plugin wenige Sekunden später
+(`journalctl -u webmin-setup-remove`). Entferne Webmin samt Plugin, danach die
+übrig gebliebenen Module:
+
+```bash
+opkg remove --force-removal-of-dependent-packages --autoremove webmin
+opkg-autoremove
+```
+
+Webmin wird **bewusst deaktiviert ausgeliefert**: Das Rezept setzt
+`SYSTEMD_AUTO_ENABLE = "disable"`, daraus entsteht
 `/lib/systemd/system-preset/98-webmin.preset` mit `disable webmin.service`.
 Die Paketinstallation startet den Dienst also weder sofort noch aktiviert sie
 ihn für den nächsten Boot — Port 10000 weist Verbindungen ab.
@@ -519,7 +550,7 @@ netstat -tlnp | grep 10000
 Danach `http://<box-ip>:10000` öffnen (QEMU-Images nutzen Port `10001`, siehe
 [QEMU](QEMU.md#webmin)).
 
-Das Image bringt den Default-Login `admin` / `password` mit, und Webmin liefert
+Das Paket bringt den Default-Login `admin` / `password` mit, und Webmin liefert
 reines HTTP aus (`ssl=0`). Ändere das Passwort direkt nach dem Aktivieren:
 
 ```bash
@@ -527,9 +558,9 @@ reines HTTP aus (`ssl=0`). Ändere das Passwort direkt nach dem Aktivieren:
 systemctl restart webmin
 ```
 
-`systemctl enable` legt seinen Symlink auf dem Rootfs ab: Ein Online-Update per
-opkg behält ihn, ein vollständiges Image-Flash ersetzt das Rootfs — danach muss
-Webmin erneut aktiviert werden.
+Webmin und der Symlink von `systemctl enable` liegen auf dem Rootfs: Ein
+Online-Update per opkg behält beide, ein vollständiges Image-Flash ersetzt das
+Rootfs — danach muss Webmin erneut installiert und aktiviert werden.
 
 ## 14. Nächste sinnvolle Dokus
 

@@ -500,16 +500,20 @@ Current scope (stock): `/etc/auto.*`, `/etc/exports`, `/etc/hostname`,
 `/etc/neutrino/`, `/var/tuxbox/fonts/`, `/var/tuxbox/icons/`,
 `/var/tuxbox/locale/`, `/var/tuxbox/themes/`, `/var/tuxbox/webtv/`.
 
-### Layer 2: Active-slot rootfs snapshot
+### Layer 2: Pre-flash settings snapshot
 
-Driven by `flash-backend-ofgwrite.sh:run_active_slot_backup()`, which
-is already invoked before every **active-slot** flash (see
-`meta-tuxbox/recipes-local/flash-script/files/flash-backend-ofgwrite.sh`).
+Driven by `flash-backend-ofgwrite.sh:run_pre_flash_backup()`
+(`meta-tuxbox/recipes-extended/ofgwrite/files/flash-backend-ofgwrite.sh`).
+It runs before every flash, to an inactive or to the active slot,
+unless `FLASH_BACKUP_BEFORE_ANY_FLASH=0` (build default
+`TUXBOX_FLASH_BACKUP_BEFORE_ANY_FLASH = "1"`). With the backup
+disabled, an active-slot flash still refuses to run while
+`FLASH_ACTIVE_SLOT_REQUIRE_BACKUP=1` (the default).
 It calls `backup.sh` against `tobackup.conf` and stores a tar.gz
 under `FLASH_ACTIVE_SLOT_BACKUP_DIR`
 (default `/var/volatile/flash-backup` — tmpfs, survives pivot_root
-but not reboot; pick a path on external/unwiped storage if you need
-post-reboot rollback).
+but not reboot). The copy that outlives the flash is the one ofgwrite
+injects into the target slot (see "Schritt A+B (implemented)").
 
 Before writing the backup the dispatcher runs a runtime space check
 (`check_backup_space`): free KB on the destination filesystem must be
@@ -518,9 +522,6 @@ at least `du -sk` of the sources listed in `tobackup.conf` plus
 avoids silently filling tmpfs (RAM) when the default
 `/var/volatile/flash-backup` is used. Override the source config via
 `FLASH_ACTIVE_SLOT_BACKUP_SRC_CONF`.
-
-Today this runs unconditionally for active-slot flashes and not at
-all for inactive-slot flashes.
 
 ### New UI controls
 
@@ -596,10 +597,10 @@ libexec helper described below was not built. Instead, ofgwrite
 itself grew the injection CLI (`--inject-backup`, `--inject-marker`)
 and the dispatcher forwards the staged files directly to it. The target-rootfs decision and the marker/backup layout below
 are unchanged and current. The first-boot restore is an unattended
-systemd oneshot service, not a Neutrino prompt — see "Schritt A+B
-(implemented)" after this section for the actual code paths. The
-user prompt variant ("Offer restore after flash") is deferred to
-Phase 2.
+hook that the target image brings along, not a Neutrino prompt — see
+"Schritt A+B (implemented)" after this section for the actual code
+paths. The user prompt variant ("Offer restore after flash") is
+deferred to Phase 2.
 
 **Marker and backup location (decision 2026-04-12):** both the
 restore marker and the tar.gz backup are written **into the target
@@ -659,56 +660,113 @@ against.
 
 ### Schritt A+B (implemented)
 
-The restore flow shipped in two parts. Both are live on HD60 as of
-2026-04-20.
+The restore flow has two parts: the running image injects a settings
+backup and a restore marker into the target slot (A), and the target
+image restores them on its first boot (B). Both parts cover flashes
+to an inactive slot and to the active slot.
 
-**Schritt A — injection on the flash side (ofgwrite + dispatcher):**
+**Schritt A — injection on the flash side (running image):**
 
-- `ofgwrite` gained two CLI flags:
-  - `--inject-backup=<path>`: copy a tarball into the freshly
-    extracted target rootfs under
-    `<target_rootfs>/var/lib/neutrino-backups/<basename>`.
-  - `--inject-marker=<path>`: copy a JSON marker into the target
-    rootfs under `<target_rootfs>/etc/neutrino/flash-restore-pending.conf`.
-  - ofgwrite also accepts `--keep-last=<n>` for backup retention in
-    the target slot. The dispatcher does **not** pass it today: each
-    target slot only ever receives one backup per flash, so there is
-    nothing to prune. Kept available in ofgwrite for future use.
-- `flash-backend-ofgwrite.sh:run_active_slot_backup()` stages the
-  tarball **and** a marker JSON in `/var/volatile/flash-backup/`
-  (tmpfs, bind-mounted through ofgwrite's pivot_root) and appends
-  `--inject-backup=... --inject-marker=...` to the transient-unit
-  `ExecStart=` of the active-slot flash. Paths stay valid across
-  pivot_root because the source directory is the bind mount that
-  ofgwrite preserves.
-- The marker JSON is a flat, one-field-per-line document with the
-  fields `schema_version=1`, `backup_file`, `backup_relpath`,
-  `source_slot`, `target_slot`, `timestamp_utc`. `backup_relpath` is
-  the absolute path inside the new rootfs where the tarball will
-  land (always `/var/lib/neutrino-backups/<basename>`).
-- Active-slot path is fully covered today. Inactive-slot injection
-  (non-active target) was not in scope for Schritt A and is still
-  deferred; the backup layer in that case stays at the legacy
-  pre-flash location.
+- `flash-backend-ofgwrite.sh:run_pre_flash_backup()` writes the
+  settings tarball `settings-before-flash-slot<N>-<timestamp>.tar.gz`
+  and a marker JSON next to it into `FLASH_ACTIVE_SLOT_BACKUP_DIR`
+  (default `/var/volatile/flash-backup`, tmpfs). During an active-slot
+  flash this directory stays reachable through ofgwrite's
+  pivot_root.
+- `build_inject_args()` passes exactly two flags to ofgwrite:
+  - `--inject-backup=<path>`: ofgwrite copies the tarball into the
+    freshly written target rootfs under
+    `/var/lib/neutrino-backups/<basename>`.
+  - `--inject-marker=<path>`: ofgwrite copies the marker to
+    `/etc/neutrino/flash-restore-pending.conf` in the target rootfs
+    and keeps a fallback copy under its own name in
+    `/var/lib/neutrino-backups/`.
+- The backend does **not** pass `--inject-restore-helper` or
+  `--inject-restore-service`, although ofgwrite still offers them.
+  Those flags install a systemd unit into the target. The restore
+  hook comes from the target image instead (see "Target image
+  contract" below), so the flash does not depend on the init system
+  of the target.
+- ofgwrite also accepts `--keep-last=<n>` for backup retention in
+  the target slot. The backend does not pass it: each flash puts one
+  backup into the target slot, so there is nothing to prune.
+- The marker is a flat JSON document, one field per line:
+  `schema_version` (1), `backup_file`, `backup_relpath`,
+  `source_slot`, `target_slot`, `backup_bytes`, `created_utc`.
+  `backup_relpath` is the absolute path of the tarball inside the new
+  rootfs (always `/var/lib/neutrino-backups/<basename>`).
+- Active slot: with systemd the backend starts ofgwrite through the
+  transient unit `tuxbox-active-flash-ofgwrite.service`; without
+  systemd it runs ofgwrite directly. Both paths pass
+  `--allow-active-slot`.
 
-**Schritt B — first-boot restore (meta-tuxbox):**
+**Schritt B — first-boot restore (target image):**
 
-- Added to `flash-script_git.bb`:
+- Shipped with the ofgwrite package
+  (`meta-tuxbox/recipes-extended/ofgwrite/ofgwrite.bbappend`):
+  - `/usr/libexec/tuxbox/tuxbox-flash-restore.sh`. Busybox-safe POSIX
+    shell: finds the primary marker, else the first fallback marker
+    in `/var/lib/neutrino-backups/`, rejects any `schema_version`
+    other than 1, runs `tar -xzpf <tarball> -C /` and then removes
+    the markers.
   - `tuxbox-flash-restore.service` — systemd oneshot,
-    `ConditionPathExists=/etc/neutrino/flash-restore-pending.conf`,
-    `Before=neutrino.service`, `After=local-fs.target`, auto-enabled
-    via `SYSTEMD_SERVICE:${PN}` + `SYSTEMD_AUTO_ENABLE:${PN} =
-    "enable"`.
-  - `tuxbox-flash-restore.sh` installed as
-    `/usr/libexec/tuxbox/tuxbox-flash-restore.sh`. Busybox-safe POSIX
-    shell: awk-based JSON field extractor for the flat marker
-    format, `tar -xzpf <tarball> -C /`, then `rm -f` on the marker.
-  - Idempotent: exits 0 silently if the marker is gone. On tar
-    failure the marker is left in place so the next boot retries.
-  - Runs **before** `neutrino.service` so Neutrino sees the
-    restored config on first start. No user prompt, no Neutrino code
-    involved.
-- `RDEPENDS:${PN}` remains unchanged; no new packages needed.
+    `After=local-fs.target`, `Before=neutrino.service`, enabled via
+    `SYSTEMD_SERVICE:${PN}` + `SYSTEMD_AUTO_ENABLE:${PN} = "enable"`.
+- Idempotent: exits 0 when no marker exists. On tar failure the
+  marker stays in place so the next boot retries.
+- Runs **before** Neutrino, so Neutrino sees the restored settings on
+  its first start. No user prompt, no Neutrino code involved.
+- The hook first shipped with the flash-script package (meta-tuxbox
+  `94880cf`, 2026-04-20) and moved into the ofgwrite package with
+  `26ec284` (2026-05-04). Images built before `94880cf` receive
+  backup and marker but restore nothing on their own. Restore by
+  hand: `tar -xzpf /var/lib/neutrino-backups/<name>.tar.gz -C /`.
+
+**Target image contract (init-neutral):**
+
+The image that runs the flash is the old one; the image that boots
+afterwards may use another init system (a sysvinit generation is
+planned). Every image, systemd or sysvinit, keeps the following so
+that settings move in both directions:
+
+- A restore hook of its own that runs
+  `/usr/libexec/tuxbox/tuxbox-flash-restore.sh` before Neutrino starts:
+  the systemd unit above, or an init script ordered before Neutrino
+  on sysvinit.
+- The marker format `schema_version` 1 with the fields above. New
+  fields may be added; a different schema is rejected by the hook.
+- The paths `/etc/neutrino/flash-restore-pending.conf` and
+  `/var/lib/neutrino-backups/`. The tarball holds the paths listed in
+  `tobackup.conf` (`/etc/neutrino/config/*` and others) relative to `/`,
+  and the hook unpacks it with `-C /`; these paths must mean the same in
+  the new image.
+- The data Neutrino checks before it offers a restore: an
+  `imageversion` file in the archive whose name prefix carries the
+  `machine`/`machinebuild` token (`TUXBOX_FLASH_ARCHIVE_NAME_PREFIXES`,
+  `meta-tuxbox/classes/tuxbox-flash-backend.bbclass`), for online
+  images a manifest with `distro` (equal to the local one), `machine`,
+  `imagedir` and the archive's SHA256, and `distro` in
+  `/etc/image-version`. Without these, Neutrino offers no restore and
+  injects nothing.
+
+Test matrix for a new init generation: systemd → sysvinit,
+sysvinit → sysvinit, sysvinit → systemd, each to an inactive slot and
+to the active slot.
+
+Assumptions in the **running** image that a sysvinit generation still
+has to resolve (`flash-backend-ofgwrite.sh` unless noted):
+
+- `autofs` is stopped only through `systemctl`.
+- Without systemd, Neutrino is stopped only with `pkill -x` or
+  `killall`; an init that respawns it brings it back. ofgwrite's
+  `init 2`/`init 3` switch assumes that runlevel 2 stops Neutrino
+  without a respawn.
+- The active-slot check `pkill -V` fails with busybox `pkill`, which
+  has no `-V`, and so blocks active-slot flashes.
+- `neutrino.sh_tuxbox` (meta-neutrino) powers off, reboots and
+  restarts through `systemctl`.
+- `ofgwrite.bbappend` inherits `systemd` unconditionally and ships the
+  unit in `FILES`; on sysvinit images it must not ship a systemd unit.
 
 **Delta vs the original concept:**
 
@@ -716,13 +774,13 @@ The restore flow shipped in two parts. Both are live on HD60 as of
   **not** built. The job it was supposed to do (stage backup + write
   marker into the target rootfs) is done inside ofgwrite via the
   inject flags. One fewer shell layer, no cross-slot coordination.
-- Restore is unattended (systemd service) instead of an opt-in
-  Neutrino prompt. Trade-off accepted for v1: the marker is only
-  present if the dispatcher just flashed this slot, so auto-restore
-  has the same effective scope as "prompt and user clicks yes".
-  Phase 2 can still add a Neutrino-side prompt by switching the unit
-  to write to an intermediate marker and letting Neutrino run the
-  extraction.
+- Restore is unattended (restore hook in the target image) instead
+  of an opt-in Neutrino prompt. Trade-off accepted for v1: the marker
+  is only present if the backend just flashed this slot, so
+  auto-restore has the same effective scope as "prompt and user
+  clicks yes". Phase 2 can still add a Neutrino-side prompt by
+  letting the hook write an intermediate marker and letting Neutrino
+  run the extraction.
 
 ### Internal libexec handoff helper
 

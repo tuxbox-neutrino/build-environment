@@ -302,8 +302,8 @@ Freigabe gilt nicht weiter: Jeder Lauf mit Befunden wird angehalten.
 
 | Befund | Was er bedeutet | Freigebbar? | Was zu tun ist |
 |---|---|---|---|
-| `backwards` | Ein Paket hat eine niedrigere Version als die höchste veröffentlichte. | nein | Wurde ein Layer-Stand zurückgenommen (ein Pin zurückgesetzt, ein Revert) und gibt der Shared-State-Cache den früheren Bau mit seiner niedrigeren Revision heraus: `renumber`. Wurde die Version selbst gesenkt: im Rezept die Epoche `PE` anheben. |
-| `same-version-changed` | Ein Paket kommt mit der höchsten veröffentlichten Version, aber anderem Inhalt. | nein | Im Rezept `PR` anheben (`PR:append` in einem `.bbappend`), damit das Paket eine höhere Version bekommt. |
+| `backwards` | Ein Paket hat eine niedrigere Version als die höchste veröffentlichte. | nein | Wurde ein Layer-Stand zurückgenommen (ein Pin zurückgesetzt, ein Revert) und gibt der Shared-State-Cache den früheren Bau mit seiner niedrigeren Revision heraus: `renumber`. Wurde die Version selbst gesenkt: im Rezept die Epoche `PE` anheben. Kam ein neuer Teil in `PR` hinzu (aus `r1.3.12` wurde `r1.3.1.0`): ihn wieder herausnehmen oder ihm eine Zahl über dem veröffentlichten Zähler geben, siehe `same-version-changed`. Ohne den Teil zählt der nächste Bau die alten Nummern weiter, außer er gibt einen früheren Stand aus dem Shared-State-Cache heraus: dann `renumber` wie oben. |
+| `same-version-changed` | Ein Paket kommt mit der höchsten veröffentlichten Version, aber anderem Inhalt. | nein | Im Rezept `PR` anheben, damit das Paket eine höhere Version bekommt, und zwar einen Teil, den `PR` schon hat: `r3` auf `r4` in einem `.bb`, `PR:append = ".1"` auf `".2"` in einem `.bbappend`. Gibt es keinen, bekommt ein neuer Teil eine Zahl über dem veröffentlichten Zähler, der letzten Zahl der Version: Bei `r1.3.12` ergibt `PR:append = ".13"` die Version `r1.3.13.0` und höher; `".1"` ergäbe `r1.3.1.0` und höher, das der Wächter als `backwards` anhält. |
 | `same-file-changed` | Eine Datei gleichen Namens ist mit anderem Inhalt veröffentlicht. | nein | Wie bei `same-version-changed`. |
 | `vanished` | Ein veröffentlichtes Paket ist nicht mehr im Feed und steht nicht auf der Entfernungsliste. | ja | Ging es absichtlich ohne Nachfolger: auf die Entfernungsliste setzen. Ersetzt es ein Nachfolger oder sollen Boxen es behalten: freigeben. Ging es versehentlich: den Layer korrigieren. |
 | `kernel-bound-changed` | Ein Paket, das an den laufenden Kernel gebunden ist, hat sich geändert: Es heißt `kernel` oder `kernel-*`, hängt von `kernel-<version>` ab oder hat Dateien unter `/lib/modules`. | ja | Freigeben, wenn das Paket weiter zum Kernel der Linie passt; sonst korrigieren. |
@@ -455,6 +455,22 @@ nächste Nummer in seiner Revision (das `N` in `r0.N`). Eine Datenbank
 nummeriert alle Maschinen der Installation, und jeder Bau der Linie muss
 dieselbe Datenbank fragen. Das Werkzeug reicht sie in jeden Build-Container,
 wenn `TUXBOX_PR_AUTHORITY` gesetzt ist.
+
+Der Dienst zählt je Rezept, Version, `PR` und Paketarchitektur. Eine
+Änderung am Rezept braucht deshalb keine Änderung an `PR`: Ändert sie die
+Signatur des Paketierschritts, bekommt der Bau von selbst die nächste Nummer
+seiner Zählung; sonst behält das Paket seine Nummer. Niedriger als eine
+veröffentlichte kann eine Version trotzdem ausfallen: Ein früherer
+Rezeptstand, dessen Bau aus dem Shared-State-Cache zurückkommt, behält seine
+alte Nummer (der `backwards`-Fall, den `renumber` behandelt); ein Rezept,
+das in eine andere Paketarchitektur wechselt, beginnt eine neue Zählung bei
+0, und ebenso ein neuer Teil in `PR`. Änderst du `PR` eines Rezepts, das der
+Feed schon führt, dann heb einen Teil an, den `PR` schon hat. Ein neuer
+Teil, etwa ein erstes `PR:append` in einem `.bbappend`, tritt an die Stelle
+des Zählers, und der Dienst beginnt dahinter eine neue Zählung: Aus
+`r1.3.12` wird `r1.3.1.0` und höher, eine niedrigere Version, die der
+Wächter als `backwards` anhält. Siehe `same-version-changed` unter
+[Der Wächter](#der-wächter).
 
 Die Datenbank liegt in `<work_root>/state/persist/prserv.sqlite3`. Nach den
 Bauten jedes Laufs kopiert der Lauf sie nach

@@ -289,8 +289,8 @@ every run with findings is held.
 
 | Finding | What it means | Approve? | What to do |
 |---|---|---|---|
-| `backwards` | A package has a lower version than the highest one published. | no | If a layer state was taken back (a pin moved back, a revert) and the shared-state cache hands out the earlier build with its lower revision: `renumber`. If the version itself was lowered: raise the epoch `PE` in the recipe. |
-| `same-version-changed` | A package comes with the highest published version but other content. | no | Raise `PR` in the recipe (`PR:append` in a `.bbappend`), so the package gets a higher version. |
+| `backwards` | A package has a lower version than the highest one published. | no | If a layer state was taken back (a pin moved back, a revert) and the shared-state cache hands out the earlier build with its lower revision: `renumber`. If the version itself was lowered: raise the epoch `PE` in the recipe. If a new part was added to `PR` (`r1.3.12` came back as `r1.3.1.0`): take it out again, or give it a number above the published counter, see `same-version-changed`. Without the part the next build continues the old numbers, unless it hands out an earlier state from the shared-state cache: then `renumber` as above. |
+| `same-version-changed` | A package comes with the highest published version but other content. | no | Raise `PR` in the recipe so the package gets a higher version, and raise a part `PR` already has: `r3` to `r4` in a `.bb`, `PR:append = ".1"` to `".2"` in a `.bbappend`. Where there is none, give a new part a number above the published counter, the last number of the version: for `r1.3.12`, `PR:append = ".13"` gives `r1.3.13.0` and up; `".1"` would give `r1.3.1.0` and up, which the guard holds as `backwards`. |
 | `same-file-changed` | A file of the same name is published with other content. | no | As for `same-version-changed`. |
 | `vanished` | A published package is no longer in the feed and not on the removal list. | yes | If it left without a successor on purpose: put it on the removal list. If a successor replaces it, or boxes should keep it: approve. If it left by mistake: fix the layer. |
 | `kernel-bound-changed` | A package bound to the running kernel changed: its name is `kernel` or `kernel-*`, it depends on `kernel-<version>`, or it has files below `/lib/modules`. | yes | Approve when the package still fits the kernel of the line; otherwise fix it. |
@@ -430,6 +430,20 @@ does that: it gives each new build of a recipe the next number in its
 revision (the `N` in `r0.N`). One database numbers all machines of the
 installation, and every build of the line must ask that same database. The
 tool hands it to each build container when `TUXBOX_PR_AUTHORITY` is set.
+
+The service counts per recipe, version, `PR` and package architecture. A
+recipe change therefore needs no change to `PR`: if it changes the signature
+of the packaging step, the build gets the next number of its count by
+itself; if not, the package keeps its number. A version can still come out
+lower than a published one: an earlier recipe state whose build comes back
+from the shared-state cache keeps its old number (the `backwards` case
+`renumber` handles); a recipe that moves to another package architecture
+starts a new count at 0; and so does a new part in `PR`. If you change `PR`
+of a recipe the feed already carries, raise a part it already has. A new
+part, such as a first `PR:append` in a `.bbappend`, takes the place of the
+counter, and the service starts a new count behind it: `r1.3.12` becomes
+`r1.3.1.0` and up, a lower version, which the guard holds as `backwards`.
+See `same-version-changed` under [the guard](#the-guard).
 
 The database lives in `<work_root>/state/persist/prserv.sqlite3`. After the
 builds of every run, the run copies it to

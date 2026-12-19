@@ -206,6 +206,12 @@ auf dem Server. Für jede Maschine
    gebaut, sichert der Lauf die PR-Datenbank;
 3. liest er `/etc/opkg/base-feeds.conf` aus dem Flash-Archiv des Images und
    lehnt die Maschine ab, wenn die Datei nicht genau den Feed der Linie nennt;
+   ebenso, wenn die Update-Adresse des Images (`/etc/image-version`,
+   `/etc/tuxbox/image-update.conf`) oder die eines `tuxbox-feed-config`-Pakets
+   im Feed nicht die Release-Seite mit `manifest-<machine>.json` ist oder wenn
+   das Image oder ein Paket `neutrino` oder `tuxbox-feed-config` den
+   Schlüssel des Image-Servers des Build-Hosts enthält
+   (`image-server/service-key`);
 4. liest er, was die Linie ausliefert (ihre Indizes, `highwater.json` und
    `line.json`), und führt es mit den eigenen Aufzeichnungen des Build-Hosts
    zusammen; so vergleicht auch ein Host, der seine Aufzeichnungen verloren
@@ -218,10 +224,12 @@ auf dem Server. Für jede Maschine
    (`unchanged`), nachdem er geprüft hat, dass jedes Paket da ist;
 7. nimmt er sonst die Paketdateien des freigegebenen Stands dazu, die der
    neue Index nicht mehr nennt, für `TUXBOX_FEED_KEEP_DAYS` Tage, nachdem ein
-   Index sie zuletzt nannte, und lädt den Baum nach
+   Index sie zuletzt nannte (eine Datei darunter, die an den Prüfungen aus
+   Schritt 3 scheitern würde, bleibt draußen), und lädt den Baum nach
    `<linie>/.gen/<machine>/<build id>/` hoch, neben die Generation, die die
    Boxen lesen; unveränderte Dateien werden Hardlinks auf die vorige
-   Generation;
+   Generation, und was ein abgebrochener Upload derselben Kennung dort
+   hinterließ, verschwindet;
 8. prüft er die neue Generation per HTTPS: jedes `Packages.gz` Byte für Byte,
    jedes Paket über seine Größe, `highwater.json` und `line.json`;
 9. vermerkt er die Generation im Feed-Zustand auf dem Build-Host
@@ -378,7 +386,9 @@ neuesten 30 Generationen
 (`<work_root>/state/feed/<linie>/<machine>/generations/`); die Paketdateien
 des Ziels müssen noch im Feed-Zustand liegen, der eine abgelöste Datei
 `TUXBOX_FEED_KEEP_DAYS` Tage behält. Die Hochwassertabelle
-bleibt, wie sie war.
+bleibt, wie sie war. Eine Generation, deren Pakete die Prüfungen aus Schritt 3
+auf Update-Adresse und Schlüssel nicht bestehen, wird abgelehnt, bevor etwas
+veröffentlicht ist.
 
 Ein Zurückdrehen bewahrt Boxen, die noch nicht aktualisiert haben, vor dem
 schlechten Stand. Boxen, die es schon getan haben, behalten ihre neueren

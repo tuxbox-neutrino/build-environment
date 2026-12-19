@@ -44,7 +44,8 @@ Die Datei wird erzeugt als:
   `make image-server-url` gesetzt. Die Build-Erzeugung ist mit dem
   WORK-135-Admin-WebIF-Review geplant.
 - `image_update_info_file`: Dateiname für Update-Info (Standard `imageversion`).
-- `image_manifest_file`: Dateiname des Online-Manifests (Standard `manifest.json`).
+- `image_manifest_file`: Dateiname des Online-Manifests (Standard `manifest.json`,
+  aus `TUXBOX_IMAGE_UPDATE_MANIFEST_FILE`).
 - `image_discovery_api_url`: optionaler API-Endpunkt für Discovery.
 - `image_service_key`: Build-Zeit-Seed für den Portal-Service-Key. Er kann
   für die Erstbefüllung der Neutrino-Einstellung und zur manuellen Prüfung
@@ -100,6 +101,18 @@ Diese Felder werden absichtlich für Legacy-Skripte/Plugins dupliziert:
 - `imagename` (aus `IMAGE_BASENAME`/`IMAGE_NAME`)
 - `imageversion` (aus `image_version`)
 
+## Update-Adresse aus dem Paket
+
+`tuxbox-feed-config` installiert `/etc/tuxbox/image-update.conf` mit
+`image_update_url` und `image_manifest_file` aus denselben Variablen wie
+`/etc/image-version`, dazu `image_service_key`, wenn der Bau einen echten
+`TUXBOX_SERVICE_KEY` setzt. Die Datei gehört zum Paket; eine Box, die aus dem
+Feed aktualisiert, erfährt so eine neue Adresse ohne neues Flashen. Der
+Flash-Manager von Neutrino liest sie zuerst: Nennt sie eine Adresse, kommen
+Adresse, Manifest-Name und Service-Key alle von dort, und der in Neutrino
+einkompilierte Key wird dorthin nicht gesendet. `/etc/image-version` bleibt
+der Rückfall.
+
 ## Klassen-Override-Variablen
 
 Die Klasse unterstützt folgende optionale Overrides:
@@ -130,7 +143,13 @@ Die Klasse unterstützt folgende optionale Overrides:
 - `TUXBOX_IMAGE_UPDATE_INFO_FILE` (Standard `imageversion`)
 - `TUXBOX_IMAGE_FILE_SUFFIX` (Standard `multi` bei `fastboot`-Maschinen, sonst `usb`)
 - `TUXBOX_IMAGE_FILE_NAME` (Standard `${IMAGE_NAME}_${TUXBOX_IMAGE_FILE_SUFFIX}.zip`)
-- `TUXBOX_IMAGE_MANIFEST_FILE` (Standard `manifest.json`)
+- `TUXBOX_IMAGE_MANIFEST_FILE` (Standard `manifest.json`): Name des
+  Deploy-Manifests
+- `TUXBOX_IMAGE_UPDATE_MANIFEST_FILE` (Standard `${TUXBOX_IMAGE_MANIFEST_FILE}`):
+  der Manifest-Name, den eine Box bei ihrer Update-Adresse erfragt. Die
+  Release-Automatik setzt `manifest-${MACHINE}.json`, weil alle Maschinen
+  eine Release-Seite teilen; dazu `TUXBOX_IMAGE_UPDATE_URL` auf die
+  Release-Seite und `LOCAL_IMAGE_SERVER=0`.
 - `TUXBOX_IMAGE_DISCOVERY_API_URL` (Standard leer)
 - `TUXBOX_SERVICE_KEY` (Distro-Standard; per `local.conf` überschreibbar;
   wird als `image_service_key=` nach `/etc/image-version` und als

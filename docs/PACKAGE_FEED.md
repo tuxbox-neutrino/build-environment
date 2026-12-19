@@ -198,7 +198,13 @@ the machine's feed on the server. For each machine the run:
    `<work_root>/artifacts/<build id>/feed/<machine>/`; once every machine is
    built, the run backs up the PR database;
 3. reads `/etc/opkg/base-feeds.conf` from the image's flash archive and
-   refuses the machine when it does not name exactly the line's feed;
+   refuses the machine when it does not name exactly the line's feed; it
+   refuses it as well when the image's update address
+   (`/etc/image-version`, `/etc/tuxbox/image-update.conf`) or that of a
+   `tuxbox-feed-config` package in the feed is not the release page with
+   `manifest-<machine>.json`, or when the image or a `neutrino` or
+   `tuxbox-feed-config` package holds the build host's image server key
+   (`image-server/service-key`);
 4. reads what the line serves (its indexes, `highwater.json` and `line.json`)
    and merges it with the build host's own record, so a host that lost its
    record or went back to an older copy still compares against what boxes
@@ -209,9 +215,12 @@ the machine's feed on the server. For each machine the run:
    (*unchanged*), after checking that every package is there;
 7. otherwise adds the package files of the released state that the new index
    no longer names, for `TUXBOX_FEED_KEEP_DAYS` days after an index last
-   named them, and uploads the tree to `<line>/.gen/<machine>/<build id>/`,
+   named them (a file among them that would fail the checks of step 3
+   stays out), and uploads the tree to
+   `<line>/.gen/<machine>/<build id>/`,
    next to the generation the boxes read; files that did not change become
-   hard links to the previous generation;
+   hard links to the previous generation, and whatever a stopped upload of
+   the same id left there goes;
 8. checks the new generation over HTTPS: every `Packages.gz` byte for byte,
    every package by its size, `highwater.json` and `line.json`;
 9. records the generation in the feed store on the build host
@@ -360,6 +369,8 @@ without the guard. The feed store keeps the indexes of the newest 30
 generations (`<work_root>/state/feed/<line>/<machine>/generations/`); the
 target's package files must still be in the store, which keeps a superseded
 file for `TUXBOX_FEED_KEEP_DAYS` days. The high-water table stays as it was.
+A generation whose packages fail the checks of step 3 on the update address
+or the key is refused before anything is published.
 
 A rollback stops boxes that have not updated yet from getting the bad state.
 Boxes that already did keep their newer packages, since the update does not

@@ -44,7 +44,8 @@ The file is generated as:
   set manually or by local tooling such as `make image-server-url`.
   Build-side generation is planned with the WORK-135 admin-WebIF review.
 - `image_update_info_file`: update info filename (default `imageversion`).
-- `image_manifest_file`: online manifest filename (default `manifest.json`).
+- `image_manifest_file`: online manifest filename (default `manifest.json`,
+  from `TUXBOX_IMAGE_UPDATE_MANIFEST_FILE`).
 - `image_discovery_api_url`: optional API endpoint for discovery.
 - `image_service_key`: build-time **seed** for the portal Service Key.
   Used on first boot to initialize the Neutrino setting if no user
@@ -105,6 +106,17 @@ These are intentionally duplicated for legacy scripts/plugins:
 - `imagename` (from `IMAGE_BASENAME`/`IMAGE_NAME`)
 - `imageversion` (from `image_version`)
 
+## Package-owned update address
+
+`tuxbox-feed-config` installs `/etc/tuxbox/image-update.conf` with
+`image_update_url` and `image_manifest_file` from the same variables as
+`/etc/image-version`, plus `image_service_key` when the build sets a real
+`TUXBOX_SERVICE_KEY`. The file belongs to the package, so a box that updates
+from the feed learns a new address without being flashed again. Neutrino's
+flash manager reads it first: when it names an address, address, manifest
+name and service key all come from it, and the key compiled into Neutrino
+is not sent there. `/etc/image-version` stays the fallback.
+
 ## Class override variables
 
 The class supports these optional overrides:
@@ -134,7 +146,13 @@ The class supports these optional overrides:
 - `TUXBOX_IMAGE_UPDATE_INFO_FILE` (default `imageversion`)
 - `TUXBOX_IMAGE_FILE_SUFFIX` (default `multi` for `fastboot` machines, else `usb`)
 - `TUXBOX_IMAGE_FILE_NAME` (default `${IMAGE_NAME}_${TUXBOX_IMAGE_FILE_SUFFIX}.zip`)
-- `TUXBOX_IMAGE_MANIFEST_FILE` (default `manifest.json`)
+- `TUXBOX_IMAGE_MANIFEST_FILE` (default `manifest.json`): name of the
+  deploy manifest
+- `TUXBOX_IMAGE_UPDATE_MANIFEST_FILE` (default `${TUXBOX_IMAGE_MANIFEST_FILE}`):
+  the manifest name a box asks its update address for. The release
+  automation sets `manifest-${MACHINE}.json`, because all machines share
+  one release page; it also sets `TUXBOX_IMAGE_UPDATE_URL` to the release
+  page and `LOCAL_IMAGE_SERVER=0`.
 - `TUXBOX_IMAGE_DISCOVERY_API_URL` (default empty)
 - `TUXBOX_SERVICE_KEY` (distro default; overridable via
   `local.conf`; propagated to `image_service_key=` in

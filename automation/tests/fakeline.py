@@ -57,9 +57,11 @@ class FakeLine:
             raise RuntimeError(f"Feed-Upload {machine} fehlgeschlagen (23): "
                                f"{source} -> {cfg.feed_dest}4.0/.gen/"
                                f"{build_id}: Permission denied")
-        # rsync writes into what a stopped upload left.
-        shutil.copytree(source, self.root / machine / build_id,
-                        dirs_exist_ok=True)
+        # rsync --delete: the generation holds exactly source, whatever a
+        # stopped upload left there.
+        target = self.root / machine / build_id
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(source, target)
 
     def verify_generation_online(self, cfg, machine, build_id, source):
         # As the production check: every index byte for byte, every ipk by

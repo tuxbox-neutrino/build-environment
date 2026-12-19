@@ -378,7 +378,8 @@ def render_notes(results: list[MachineArtifacts], tag: str,
                  feed: str = "",
                  held: list[str] | None = None,
                  feed_failed: list[str] | None = None,
-                 baselines: dict[str, Baseline] | None = None) -> str:
+                 baselines: dict[str, Baseline] | None = None,
+                 online_flash: bool = False) -> str:
     """The release page: downloads first, then what changed, details last.
 
     Written for whoever wants to flash a box. One row per box in every
@@ -389,7 +390,8 @@ def render_notes(results: list[MachineArtifacts], tag: str,
     named with the reason: not built (failed), its feed held (held) or
     its feed not published (feed_failed). baselines says per box what
     package_diffs was counted against; without it the table shows
-    package_diffs as given.
+    package_diffs as given. online_flash says that the release carries
+    the manifests the boxes' online flash asks for.
     """
     without_image = {"failed": failed or [], "held": held or [],
                      "feed_failed": feed_failed or []}
@@ -426,6 +428,11 @@ def render_notes(results: list[MachineArtifacts], tag: str,
             if release_repo else "`SHA256SUMS`")
     lines += ["", hint, "",
               f"Prüfsummen: {sums} – im Download-Ordner `sha256sum -c SHA256SUMS` ausführen."]
+    if online_flash and results:
+        lines += ["", "**Online-Flash:** Der Flash-Manager in Neutrino lädt das Image "
+                      "des Release, das GitHub als `latest` führt (eine Vorabversion "
+                      "nie), über dessen Datei `manifest-<box>.json`, mit "
+                      "SHA256-Prüfung."]
     if feed:
         update = ("**Neu flashen ist nicht nötig**, wenn die Box schon mit einem "
                   "Image dieser Linie läuft: *System aktualisieren* in Neutrinos "

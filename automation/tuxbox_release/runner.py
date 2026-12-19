@@ -19,10 +19,14 @@ from .build import (RECIPE, build_machine, clean_recipes, cleanup_tmpdir,
                     container_name, free_gb, keep_mirrored_objects,
                     remove_container)
 from .collect import (MachineArtifacts, archive_release, collect_machine,
-                      scan_build_log, write_sha256sums)
-from .config import Config, Machine
-from .feed import (collect_feed, feed_config_problem, feed_dest_path,
-                   image_feed_url, verify_image_feed)
+                      scan_build_log, write_release_manifest,
+                      write_sha256sums)
+from .config import Config, Machine, update_manifest_name
+from .feed import (collect_feed, drop_unsafe_leftovers, feed_config_problem,
+                   feed_dest_path, image_feed_url, local_service_key,
+                   verify_feed_secret,
+                   verify_feed_update, verify_image_feed,
+                   verify_image_update)
 from .feedguard import (APPROVABLE, Finding, GuardResult, evaluate,
                         fingerprint, indexed_control, is_approvable,
                         is_kernel_image, merge_highwater)
@@ -40,8 +44,9 @@ from .notes import (Baseline, fetch_appimage, find_baseline, package_diff,
 from .notify import (issue_fingerprint, log_excerpt, mail_subject,
                      mask_credentials, open_issue, send_mail)
 from .prdb import backup_pr_database
-from .publish import (foreign_machines, lookup_release, publish,
-                      published_releases, release_tag)
+from .publish import (foreign_machines, goes_out_as_prerelease,
+                      lookup_release, publish, published_releases,
+                      release_tag)
 from .state import (BuildState, acquire_lock, is_build_id, new_build_id,
                     run_mode, update_run)
 
@@ -572,6 +577,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
 
     assets: list[Path] = [a for r in ok_results for a in r.assets]
     if assets:
+        # What the boxes' online flash asks for, one per machine.
+        assets += [write_release_manifest(r, artefact_dir) for r in ok_results]
         assets.append(write_sha256sums(assets, artefact_dir))
     version = ok_results[0].image_version if ok_results else "0.0.0.0"
     tag = release_tag(version, today) if ok_results else f"dry-{today:%Y.%m}"
@@ -620,7 +627,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                          labels={m.machine: m.display_name for m in cfg.machines},
                          feed=f"{cfg.feed_base_url.rstrip('/')}/{cfg.feed_line}/"
                          if ok_results else "",
-                         baselines=baselines)
+                         baselines=baselines,
+                         online_flash=bool(ok_results))
     url = publish(cfg, tag, notes, assets, commit, dry_run=dry_run,
                   keep_draft=keep_draft, release=release)
     if ok_results and not dry_run:
@@ -632,7 +640,11 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
 
     state.start("finish")
     summary = (f"Lauf {build_id}\nTag: {tag}\nRelease: {url}\n"
-               f"Gebaut: {[m.machine for m in built]}\n"
+               + ("Vorabversion: ja (latest bleibt beim vorigen Release, "
+                  "bis sie von Hand freigegeben wird)\n"
+                  if not dry_run and not keep_draft and release is not None
+                  and goes_out_as_prerelease(cfg, release) else "")
+               + f"Gebaut: {[m.machine for m in built]}\n"
                f"Fehlgeschlagen: {build_failed}\n")
     if feeds:
         summary += f"\n{_feed_summary(state)}\n"
@@ -873,7 +885,8 @@ def _guard(cfg: Config, machine: str, source: Path, feed: Feed,
 
 
 def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
-                 today: date) -> tuple[str, GuardResult | None]:
+                 today: date, secret: bytes | None = None
+                 ) -> tuple[str, GuardResult | None]:
     """Guard the staged feed source of machine and release it as build_id.
 
     Returns "released", "unchanged" (the line already serves exactly this
@@ -883,6 +896,8 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
     exactly it. Any RuntimeError leaves the pointer where it was. An open
     approval is resolved before anything is judged (_resolve_approval);
     one that is still recorded after a release is obsolete and removed.
+    Superseded packages that hold secret or name a wrong update address
+    are not carried into the new generation (drop_unsafe_leftovers).
     """
     store = FeedStore(cfg.feed_state_dir / machine)
     _resolve_approval(cfg, machine, store)
@@ -897,11 +912,18 @@ def release_feed(cfg: Config, machine: str, build_id: str, source: Path,
         return "unchanged", result
 
     new_table = merge_highwater(table, feed, gone=result.removed)
-    store.stage(source, feed, today, cfg.feed_keep_days)
+    kept = store.stage(source, feed, today, cfg.feed_keep_days)
+    _drop_unsafe(cfg, machine, source, kept, secret)
     _publish_generation(cfg, machine, build_id, source, feed, today, store,
                         new_table, result.kernel_digest)
     store.clear_pending()
     return "released", result
+
+
+def _drop_unsafe(cfg: Config, machine: str, source: Path, kept: list[str],
+                 secret: bytes | None) -> None:
+    drop_unsafe_leftovers(source, kept, secret, cfg.image_update_url,
+                          update_manifest_name(machine))
 
 
 def _linked_copy(tree: Path) -> Path:
@@ -1043,12 +1065,20 @@ def release_held(cfg: Config, machine: str, run: str, given: str,
                            f"Lauf {run} geaendert (jetzt "
                            f"{result.fingerprint}); nichts freigegeben")
 
+    # The checks _release_feeds makes before a feed goes out; a feed kept
+    # by an earlier version of this program never had them.
+    secret = local_service_key(cfg)
+    verify_feed_update(tree, cfg.image_update_url, update_manifest_name(machine))
+    verify_feed_secret(tree, secret)
+
     gone = result.removed | {f.package for f in result.findings
                              if f.kind == "vanished"}
     new_table = merge_highwater(table, feed, gone=frozenset(gone))
     source = _linked_copy(tree)
     try:
-        store.stage(source, feed, today, cfg.feed_keep_days)
+        _drop_unsafe(cfg, machine, source,
+                     store.stage(source, feed, today, cfg.feed_keep_days),
+                     secret)
         records = _generation_records(store, run, new_table,
                                       result.kernel_digest, "")
         approval = Pending(run, records["highwater.json"],
@@ -1182,20 +1212,25 @@ def _repeat_approval(cfg: Config, machine: str, run: str, tree: Path,
     """Bring the open approval of run online that the store recorded.
 
     An earlier attempt uploaded, verified and recorded generation run and
-    stopped before the line served it; the line serves another
-    generation. The kept tree must still be there, and the line must not
-    serve a generation newer than run: switching back would take it below
-    what boxes may have installed. A copy of the tree with the record's
-    table and line record (_approval_copy) is checked at the generation's
-    own address (indexes, every package, both records) before the pointer
-    is switched; a switch that reports a failure counts as done only when
-    the line serves run then, and the pointer is checked against the copy
-    after it. The copy goes in any case; nothing is uploaded, the tree is
-    not judged again and nothing is settled: the caller settles the
-    approval (_approved).
+    stopped before the line served it; the line serves another generation.
+    The kept tree must still be there, and the line must not serve a
+    generation newer than run: switching back would take it below what boxes
+    may have installed. The store's released state, which is generation run
+    with the superseded packages it carries, must pass verify_feed_update
+    and verify_feed_secret, since an earlier version of this program
+    uploaded it without them. A copy of the tree with the record's table and
+    line record (_approval_copy) is checked at the generation's own address
+    (indexes, every package, both records) before the pointer is switched; a
+    switch that reports a failure counts as done only when the line serves
+    run then, and the pointer is checked against the copy after it. The copy
+    goes in any case; nothing is uploaded, the tree is not judged again and
+    nothing is settled: the caller settles the approval (_approved).
     """
     if not tree.is_dir():
         raise _tree_gone(machine, run)
+    verify_feed_update(store.released_dir, cfg.image_update_url,
+                       update_manifest_name(machine))
+    verify_feed_secret(store.released_dir, local_service_key(cfg))
     line = published_line(cfg, machine)
     serving = line["generation"] if line else ""
     if serving > run:
@@ -1536,7 +1571,10 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     interrupted read apart), it goes on with what the store holds, and
     each such record is passed to warn once as one line of text. An open
     approval is resolved first (_resolve_approval, as a rollback); one
-    still recorded after the rollback is obsolete and removed.
+    still recorded after the rollback is obsolete and removed. A
+    generation whose packages name another update address or hold the
+    build host's image server key is refused before anything is
+    published; superseded packages that would fail these checks stay out.
     """
     store = FeedStore(cfg.feed_state_dir / machine)
     if store.generation_indexes(generation) is None:
@@ -1563,7 +1601,14 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
                                        encoding="utf-8")
     store.restage(generation, source)
     feed = read_feed(source)
-    store.stage(source, feed, today, cfg.feed_keep_days)
+    # A generation from before these checks may name packages that ask
+    # the local image server or carry its key; those must not return.
+    secret = local_service_key(cfg)
+    verify_feed_update(source, cfg.image_update_url,
+                       update_manifest_name(machine))
+    verify_feed_secret(source, secret)
+    _drop_unsafe(cfg, machine, source,
+                 store.stage(source, feed, today, cfg.feed_keep_days), secret)
     store.set_rollback(generation)
     _publish_generation(cfg, machine, build_id, source, feed,
                         today, store, table, kernel_digest="",
@@ -1646,6 +1691,15 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
     staging = staging or {}
     unreported = [] if unreported is None else unreported
     packages = run_mode(state.read()) == "packages"
+    # The build host's own image server key; neither image nor feed may
+    # carry it. Never printed. A key that cannot be read fails every
+    # machine below.
+    secret: bytes | None = None
+    secret_error = ""
+    try:
+        secret = local_service_key(cfg)
+    except RuntimeError as exc:
+        secret_error = str(exc)
     feeds: dict[str, tuple[str, GuardResult | None]] = {}
     for artefacts in results:
         machine = artefacts.machine
@@ -1662,7 +1716,20 @@ def _release_feeds(cfg: Config, build_id: str, feed_dir: Path,
                 raise RuntimeError(f"Feed-Staging fuer {machine} fehlt: {source}")
             verify_image_feed(artefacts.assets[0], image_feed_url(cfg, machine),
                               {p.name for p in source.iterdir() if p.is_dir()})
-            status, result = release_feed(cfg, machine, build_id, source, today)
+            if secret_error:
+                raise RuntimeError(secret_error)
+            # The online flash of the image and of every box that takes
+            # this feed's update file asks the release page.
+            verify_image_update(artefacts.assets[0], cfg.image_update_url,
+                                update_manifest_name(machine), secret)
+            if artefacts.manifest.get("machine") != machine:
+                raise RuntimeError(f"Manifest von {machine} nennt die Maschine "
+                                   f"{artefacts.manifest.get('machine')!r}")
+            verify_feed_update(source, cfg.image_update_url,
+                               update_manifest_name(machine))
+            verify_feed_secret(source, secret)
+            status, result = release_feed(cfg, machine, build_id, source, today,
+                                          secret)
         except RunAborted:
             raise
         except (RuntimeError, OSError, ValueError) as exc:
@@ -1826,12 +1893,12 @@ def _published_files(artefact_dir: Path, ok_results: list[MachineArtifacts],
     for result in ok_results:
         if result.package_manifest:
             files.append(result.package_manifest)
-        files += [path for name in (f"manifest-{result.machine}.json",
+        files += [path for name in (update_manifest_name(result.machine),
                                     f"packages-{result.machine}.txt",
                                     f"sections-{result.machine}.txt",
                                     f"build-log-scan-{result.machine}.md",
                                     f"build-log-scan-{result.machine}.env")
-                  if (path := artefact_dir / name).is_file()]
+                  if (path := artefact_dir / name).is_file() and path not in files]
     return files
 
 

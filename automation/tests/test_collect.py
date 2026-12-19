@@ -4,7 +4,8 @@ import pytest
 from pathlib import Path
 from tuxbox_release.collect import (select_assets, write_sha256sums, IMAGE_SUFFIXES,
                                     EXTRA_SUFFIXES, _to_host_path,
-                                    read_package_sections, archive_release)
+                                    read_package_sections, archive_release,
+                                    write_release_manifest, MachineArtifacts)
 from tuxbox_release.build import cleanup_tmpdir, container_command, tmp_dir
 from tuxbox_release.config import Config, Machine
 
@@ -302,3 +303,40 @@ def test_a_failed_swap_puts_the_earlier_archive_back(tmp_path, monkeypatch):
     assert (earlier / "packages-hd51.txt").read_text() == "earlier"
     assert sorted(p.name for p in cfg.archive_root.iterdir()
                   if not p.name.startswith(".")) == ["20261101T060000Z"]
+
+
+# --- the manifest the boxes' online flash reads -----------------------------
+
+def test_the_release_manifest_lists_the_released_files(tmp_path):
+    import hashlib
+    image = tmp_path / "tuxbox-image-hd51_multi.zip"
+    image.write_bytes(b"image bytes")
+    recovery = tmp_path / "tuxbox-image-hd51_recovery_emmc.zip"
+    recovery.write_bytes(b"recovery")
+    build = {**MANIFEST, "files": [{"name": "stale.zip", "size": 1,
+                                    "sha256": "0" * 64}]}
+    result = MachineArtifacts(machine="hd51", image_version="4.0.35.501",
+                              assets=[image, recovery], manifest=build)
+    dest = tmp_path / "out"
+    dest.mkdir()
+    path = write_release_manifest(result, dest)
+    assert path == dest / "manifest-hd51.json"
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written["files"] == [
+        {"name": image.name, "size": 11,
+         "sha256": hashlib.sha256(b"image bytes").hexdigest(),
+         "md5": hashlib.md5(b"image bytes").hexdigest()},
+        {"name": recovery.name, "size": 8,
+         "sha256": hashlib.sha256(b"recovery").hexdigest(),
+         "md5": hashlib.md5(b"recovery").hexdigest()}]
+    assert {k: v for k, v in written.items() if k != "files"} == MANIFEST
+    assert build["files"][0]["name"] == "stale.zip", "the build manifest changed"
+
+
+def test_a_manifest_of_another_machine_is_refused(tmp_path):
+    image = tmp_path / "tuxbox-image-hd60_multi.zip"
+    image.write_bytes(b"image")
+    result = MachineArtifacts(machine="hd60", image_version="4.0.35.501",
+                              assets=[image], manifest=MANIFEST)
+    with pytest.raises(RuntimeError, match="hd51"):
+        write_release_manifest(result, tmp_path)

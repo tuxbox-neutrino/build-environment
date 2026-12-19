@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .config import Config, Machine
+from .config import UPDATE_MANIFEST_TEMPLATE, Config, Machine
 from .feed import image_feed_url
 
 #: A recipe name that bitbake takes and a shell line cannot misread.
@@ -166,6 +166,13 @@ def _container(cfg: Config, machine: Machine, inner: str,
         command += ["-v", mount]
     if feed_url:
         command += ["-e", f"LOCAL_FEED_BASE_URL={feed_url}"]
+    # The images are published on the release page, so they ask it for
+    # their online flash manifest. Without LOCAL_IMAGE_SERVER=0 cli.py
+    # bakes its own image server's address and service key into the image
+    # and into Neutrino, which then go out with the release and the feed.
+    command += ["-e", "LOCAL_IMAGE_SERVER=0",
+                "-e", f"TUXBOX_IMAGE_UPDATE_URL={cfg.image_update_url}",
+                "-e", f"TUXBOX_IMAGE_UPDATE_MANIFEST_FILE={UPDATE_MANIFEST_TEMPLATE}"]
     if cfg.pr_authority:
         command += ["-e", f"TUXBOX_PR_AUTHORITY={cfg.pr_authority}",
                     "-e", "TUXBOX_PERSIST_DIR=/work/persist"]

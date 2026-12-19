@@ -309,6 +309,40 @@ def verify_uploads(cfg: Config, tag: str, assets: list[Path]) -> None:
                 f"{expected} locally")
 
 
+def goes_out_as_prerelease(cfg: Config, release: Release) -> bool:
+    """Whether publish makes release a prerelease: with cfg.prerelease, a
+    release that goes out now; one that is out already keeps what it is,
+    a prerelease promoted by hand included."""
+    return cfg.prerelease and (release.state == "missing" or release.draft)
+
+
+def _upload_stage(asset: Path) -> int:
+    """When a rerun uploads asset: 0 for the images, 1 for the online flash
+    manifests that name them, 2 for SHA256SUMS, which lists both."""
+    if asset.name == "SHA256SUMS":
+        return 2
+    if asset.name.startswith("manifest-") and asset.name.endswith(".json"):
+        return 1
+    return 0
+
+
+# Uploads of a replaced name: --clobber deletes the live file first.
+_REPLACE_ATTEMPTS = 3
+
+
+def _upload_verified(cfg: Config, tag: str, batch: list[Path],
+                     attempts: int = 1) -> None:
+    for attempt in range(attempts):
+        try:
+            _run(gh_upload_command(cfg.publish_repo, tag,
+                                   [str(a) for a in batch]), cfg)
+            break
+        except RuntimeError:
+            if attempt + 1 == attempts:
+                raise
+    verify_uploads(cfg, tag, batch)
+
+
 def publish(cfg: Config, tag: str, notes: str, assets: list[Path],
             commit: str, dry_run: bool = False,
             keep_draft: bool = False, release: Release | None = None) -> str:
@@ -338,9 +372,18 @@ def publish(cfg: Config, tag: str, notes: str, assets: list[Path],
         # first; only then the notes are refreshed (they now describe more
         # machines than the first attempt's did) and the earlier attempt's
         # assets removed, so the release is never without its images.
-        # Equal names (SHA256SUMS) are replaced in place by the upload.
-        _run(gh_upload_command(cfg.publish_repo, tag,
-                               [str(a) for a in assets]), cfg)
+        # A file that names others goes up after them: the images, then
+        # the online flash manifests, then SHA256SUMS. For an equal name
+        # --clobber deletes the live file before the upload, so a failed
+        # manifest upload leaves online flash without that manifest; the
+        # upload is tried again, and if it keeps failing the run fails. A
+        # later successful run of the same tag that includes that machine
+        # puts the file back.
+        for stage in range(3):
+            batch = [a for a in assets if _upload_stage(a) == stage]
+            if batch:
+                _upload_verified(cfg, tag, batch,
+                                 _REPLACE_ATTEMPTS if stage else 1)
         verify_uploads(cfg, tag, assets)
         _run(["gh", "release", "edit", tag, "--repo", cfg.publish_repo,
               "--notes-file", str(notes_file)], cfg)
@@ -355,6 +398,9 @@ def publish(cfg: Config, tag: str, notes: str, assets: list[Path],
         verify_uploads(cfg, tag, assets)
     if keep_draft:
         return f"(draft) {tag} with {len(assets)} verified assets, not published"
-    _run(["gh", "release", "edit", tag, "--repo", cfg.publish_repo, "--draft=false"], cfg)
+    edit = ["gh", "release", "edit", tag, "--repo", cfg.publish_repo, "--draft=false"]
+    if goes_out_as_prerelease(cfg, release):
+        edit.append("--prerelease")
+    _run(edit, cfg)
     return _run(["gh", "release", "view", tag, "--repo", cfg.publish_repo,
                  "--json", "url", "--jq", ".url"], cfg)

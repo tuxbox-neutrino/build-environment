@@ -304,11 +304,18 @@ def _publishing_run_with(cfg: Config, tmp_path: Path, monkeypatch) -> dict:
     def fake_collect(cfg, machine, dest):
         dest.mkdir(parents=True, exist_ok=True)
         return MachineArtifacts(machine="hd51", image_version="4.0.35.501",
-                                assets=[image], manifest={"git_hash": "deadbee"},
+                                assets=[image],
+                                manifest={"git_hash": "deadbee", "machine": "hd51"},
                                 deploy_ipk=deploy.parent)
     monkeypatch.setattr("tuxbox_release.runner.collect_machine", fake_collect)
     monkeypatch.setattr("tuxbox_release.runner.verify_image_feed",
                         lambda *a: None)
+    monkeypatch.setattr("tuxbox_release.runner.verify_image_update",
+                        lambda *a: None)
+    monkeypatch.setattr("tuxbox_release.runner.verify_feed_secret",
+                        lambda *a: None)
+    monkeypatch.setattr("tuxbox_release.runner.local_service_key",
+                        lambda cfg: None)
     monkeypatch.setattr("tuxbox_release.runner.release_feed",
                         lambda *a: ("released", None))
     monkeypatch.setattr("tuxbox_release.runner.scan_build_log",
@@ -382,7 +389,8 @@ def test_the_notes_count_package_changes_per_section(tmp_path, monkeypatch):
         dest.mkdir(parents=True, exist_ok=True)
         return MachineArtifacts(
             machine="hd51", image_version="4.0.35.501", assets=[image],
-            manifest={"git_hash": "deadbee"}, package_manifest=manifest,
+            manifest={"git_hash": "deadbee", "machine": "hd51"},
+            package_manifest=manifest,
             package_sections={"neutrino": "libs", "newbie": "neutrino-plugin"})
     monkeypatch.setattr("tuxbox_release.runner.collect_machine", fake_collect)
     published = {}
@@ -810,6 +818,108 @@ def test_a_repeated_approval_takes_the_kernel_baseline_it_recorded(
     assert store.kernel_baseline() == baseline
 
 
+LOCAL_KEY = b"LocalKey0123456789"
+
+
+def _keyed(version: str, key: bytes = LOCAL_KEY) -> dict:
+    """neutrino in version, its binary holding key (b"" for none)."""
+    return {"name": "neutrino", "version": version,
+            "files": {"./usr/bin/neutrino": b"ELF" + key + b"\0"}}
+
+
+def _release_with_key(tmp_path: Path, build_id: str, spec: dict):
+    cfg = _line_config(tmp_path)
+    source = make_feed(_tree(tmp_path, build_id), spec)
+    return release_feed(cfg, "hd51", build_id, source, date(2026, 11, 1),
+                        LOCAL_KEY)
+
+
+def test_a_superseded_package_with_the_key_is_not_served_again(tmp_path,
+                                                              line):
+    # Released before the key was checked; its successor is clean.
+    _release(tmp_path, ID1, _spec(extra=[_keyed("1.0-r0")]))
+    status, _ = _release_with_key(tmp_path, ID2,
+                                  _spec(a="1.1-r0", extra=[_keyed("1.1-r0", b"")]))
+    assert status == "released"
+    served = line.served("hd51") / "all"
+    assert (served / "a_1.0-r0_all.ipk").is_file(), "other leftovers stay"
+    assert not (served / "neutrino_1.0-r0_all.ipk").exists()
+    status, _ = _release_with_key(tmp_path, ID3,
+                                  _spec(a="1.2-r0", extra=[_keyed("1.1-r0", b"")]))
+    assert status == "released"
+    assert not (line.served("hd51") / "all" / "neutrino_1.0-r0_all.ipk").exists()
+
+
+def test_a_rollback_to_a_generation_with_the_key_is_refused(tmp_path, line,
+                                                            monkeypatch):
+    # Both released before the key was checked, so the store still holds
+    # the old package for a rollback.
+    _release(tmp_path, ID1, _spec(extra=[_keyed("1.0-r0")]))
+    _release(tmp_path, ID2, _spec(extra=[_keyed("1.1-r0", b"")]))
+    monkeypatch.setattr("tuxbox_release.runner.local_service_key",
+                        lambda cfg: LOCAL_KEY)
+    with pytest.raises(RuntimeError, match="Schluessel"):
+        runner_module.rollback_feed(_line_config(tmp_path), "hd51", ID1,
+                                    date(2026, 11, 2))
+    assert line.pointer == {"hd51": ID2}
+    assert _store(tmp_path).rollback() == ""
+
+
+def test_a_repeated_approval_checks_the_key_first(tmp_path, line,
+                                                  monkeypatch):
+    # The first attempt ran before the key was checked and carried the
+    # superseded keyed package into its generation; the kept tree is clean.
+    _release(tmp_path, ID1, _spec(extra=[_keyed("1.0-r0")]))
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None,
+                                                 extra=[_keyed("1.1-r0", b"")]))
+    line.fail_switch.add("hd51")
+    with pytest.raises(RuntimeError, match="Umschalten"):
+        _approve(tmp_path, ID2, held.fingerprint)
+    line.fail_switch.clear()
+    assert (line.root / "hd51" / ID2 / "all" / "neutrino_1.0-r0_all.ipk").is_file()
+    monkeypatch.setattr("tuxbox_release.runner.local_service_key",
+                        lambda cfg: LOCAL_KEY)
+    with pytest.raises(RuntimeError, match="Schluessel"):
+        _approve(tmp_path, ID2, held.fingerprint)
+    assert line.pointer == {"hd51": ID1}
+
+
+def test_an_approval_retried_after_a_stopped_upload_serves_no_leftover(
+        tmp_path, line, monkeypatch):
+    # An attempt before the key was checked stopped after it had uploaded
+    # the superseded keyed package, before any index.
+    _release(tmp_path, ID1, _spec(extra=[_keyed("1.0-r0")]))
+    (_, held), _ = _release(tmp_path, ID2, _spec(b=None,
+                                                 extra=[_keyed("1.1-r0", b"")]))
+    stale = line.root / "hd51" / ID2 / "all"
+    stale.mkdir(parents=True)
+    shutil.copy(line.served("hd51") / "all" / "neutrino_1.0-r0_all.ipk", stale)
+    monkeypatch.setattr("tuxbox_release.runner.local_service_key",
+                        lambda cfg: LOCAL_KEY)
+    _approve(tmp_path, ID2, held.fingerprint)
+    assert line.pointer == {"hd51": ID2}
+    assert not (line.served("hd51") / "all" / "neutrino_1.0-r0_all.ipk").exists()
+
+
+def test_a_superseded_feed_package_asking_elsewhere_is_not_served_again(
+        tmp_path, line):
+    cfg = _line_config(tmp_path)
+
+    def feed_config(version: str, url: str) -> dict:
+        return {"name": "tuxbox-feed-config", "version": version,
+                "files": {"./etc/tuxbox/image-update.conf":
+                          f"image_update_url={url}\n"
+                          f"image_manifest_file=manifest-hd51.json\n".encode()}}
+    _release(tmp_path, ID1,
+             _spec(extra=[feed_config("1.0-r6", "http://192.0.2.1:33334/feed")]))
+    status, _ = _release_with_key(
+        tmp_path, ID2, _spec(extra=[feed_config("1.0-r7", cfg.image_update_url)]))
+    assert status == "released"
+    served = line.served("hd51") / "all"
+    assert (served / "tuxbox-feed-config_1.0-r7_all.ipk").is_file()
+    assert not (served / "tuxbox-feed-config_1.0-r6_all.ipk").exists()
+
+
 def test_a_lost_local_state_is_rebuilt_from_the_published_line(tmp_path, line):
     _release(tmp_path, ID1, _spec())
     shutil.rmtree(_line_config(tmp_path).feed_state_dir)
@@ -1014,7 +1124,8 @@ class LineRun:
                 for entry in entries))
             return MachineArtifacts(machine=machine.machine,
                                     image_version="4.0.35.501", assets=[image],
-                                    manifest={"git_hash": "deadbee"},
+                                    manifest={"git_hash": "deadbee",
+                                              "machine": machine.machine},
                                     package_manifest=package_manifest,
                                     package_sections={"a": "libs"},
                                     deploy_ipk=self.deploy[machine.machine])
@@ -1034,6 +1145,10 @@ class LineRun:
             "keep_mirrored_objects": lambda cfg: (0, 0),
             "verify_image_feed": lambda image, url, archs:
                 self.events.append(("image-feed", url, sorted(archs))),
+            "verify_image_update": lambda image, url, manifest, secret:
+                self.events.append(("image-update", url, manifest)),
+            "verify_feed_secret": lambda feed, secret: None,
+            "local_service_key": lambda cfg: None,
             "publish": publish,
             "published_releases": lambda cfg: (list(self.releases), ""),
             "send_mail": lambda c, s, b: self.mails.append((s, b)),
@@ -1091,7 +1206,8 @@ def test_a_failed_upload_spares_the_other_machine(tmp_path, monkeypatch):
     assert lr.run(ID1) == 2
     assert lr.line.pointer == {"hd60": ID1}
     [release] = lr.published
-    assert _asset_names(release) == ["SHA256SUMS", "tuxbox-image-hd60_multi.zip"]
+    assert _asset_names(release) == ["SHA256SUMS", "manifest-hd60.json",
+                                     "tuxbox-image-hd60_multi.zip"]
     assert "hd51" not in (release["assets"][-1].read_text())
     [(title, body, _)] = lr.issues
     assert title == "[feed] hd51 fehlgeschlagen"
@@ -1114,7 +1230,8 @@ def test_a_held_machine_gets_no_image_release(tmp_path, monkeypatch):
                            "architecture": "all"}})
     assert lr.run(ID1) == 2
     [release] = lr.published
-    assert _asset_names(release) == ["SHA256SUMS", "tuxbox-image-hd60_multi.zip"]
+    assert _asset_names(release) == ["SHA256SUMS", "manifest-hd60.json",
+                                     "tuxbox-image-hd60_multi.zip"]
     assert ("**Ohne Image:** hd51 – der Paketfeed wurde angehalten"
             in release["notes"]), "the held machine is not named"
     assert "Nicht gebaut" not in release["notes"]
@@ -1238,6 +1355,30 @@ def test_the_held_tree_of_an_image_run_is_kept_until_it_is_approved(
             "bleibt, bis er freigegeben oder von Hand geloescht wird.") in body
 
 
+def test_approving_a_kept_tree_checks_its_update_file(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    assert lr.run(ID1, packages_only=True) == 0
+    lr.specs["hd51"] = _spec(b=None)
+    assert lr.run(ID2, packages_only=True) == 2
+    held_fp = lr.machines(ID2)["hd51"]["fingerprint"]
+    tree = lr.cfg.artifacts_dir / ID2 / "feed" / "hd51"
+    checked = []
+
+    def old_address(feed, url, manifest):
+        # A tree kept before the run checked update files.
+        checked.append((feed, url, manifest))
+        raise RuntimeError("tuxbox-feed-config_1.0-r6_hd51.ipk: "
+                           "etc/tuxbox/image-update.conf nennt die "
+                           "Update-Adresse http://172.17.0.3:33334/x")
+    monkeypatch.setattr("tuxbox_release.runner.verify_feed_update",
+                        old_address)
+    with pytest.raises(RuntimeError, match="Update-Adresse"):
+        runner_module.release_held(lr.cfg, "hd51", ID2, held_fp,
+                                   date(2026, 11, 1))
+    assert checked == [(tree, lr.cfg.image_update_url, "manifest-hd51.json")]
+    assert lr.line.pointer == {"hd51": ID1}
+
+
 def test_each_night_held_alike_names_its_own_run(tmp_path, monkeypatch):
     lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
     assert lr.run(ID1, packages_only=True) == 0
@@ -1299,6 +1440,94 @@ def test_an_image_run_releases_feeds_before_the_image(tmp_path, monkeypatch):
     assert not (lr.cfg.artifacts_dir / ID1 / "feed").exists()
     assert (lr.cfg.archive_root / ID1).is_dir()
     assert last_state(lr.cfg.state_dir, mode="image")["build_id"] == ID1
+
+
+def test_an_image_run_releases_the_manifests_the_online_flash_reads(
+        tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    assert lr.run(ID1) == 0
+    for machine in ("hd51", "hd60"):
+        assert ("image-update", lr.cfg.image_update_url,
+                f"manifest-{machine}.json") in lr.events
+    [release] = lr.published
+    assets = {a.name: a for a in release["assets"]}
+    manifest = json.loads(assets["manifest-hd51.json"].read_text())
+    image = assets["tuxbox-image-hd51_multi.zip"]
+    assert manifest["machine"] == "hd51"
+    assert [f["name"] for f in manifest["files"]] == [image.name]
+    assert manifest["files"][0]["size"] == image.stat().st_size
+    sums = assets["SHA256SUMS"].read_text()
+    assert "manifest-hd51.json" in sums and "manifest-hd60.json" in sums
+    assert "**Online-Flash:**" in release["notes"]
+
+
+def test_an_image_carrying_the_local_key_gets_neither_feed_nor_image(
+        tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+
+    def leaky(image, url, manifest, secret):
+        if "hd51" in image.name:
+            raise RuntimeError(f"{image.name}: 1 Datei(en) enthalten den "
+                               "Schluessel des lokalen Image-Servers, "
+                               "z. B. usr/bin/neutrino")
+    monkeypatch.setattr("tuxbox_release.runner.verify_image_update", leaky)
+    assert lr.run(ID1) == 2
+    assert lr.line.pointer == {"hd60": ID1}
+    [release] = lr.published
+    assert "tuxbox-image-hd51_multi.zip" not in _asset_names(release)
+    [(title, body, _)] = lr.issues
+    assert title == "[feed] hd51 fehlgeschlagen"
+    assert "usr/bin/neutrino" in body
+
+
+def test_an_unreadable_local_key_releases_no_machine(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+
+    def unreadable(cfg):
+        raise RuntimeError("Schluessel des lokalen Image-Servers (x) nicht "
+                           "lesbar: PermissionError")
+    monkeypatch.setattr("tuxbox_release.runner.local_service_key", unreadable)
+    assert lr.run(ID1) == 1
+    assert lr.line.pointer == {}
+    assert lr.published == []
+    assert {m: e["feed"] for m, e in lr.machines(ID1).items()} == {
+        "hd51": "failed", "hd60": "failed"}
+
+
+@pytest.mark.parametrize("found, said", [
+    (Release("missing"), True),
+    (Release("found", draft=False,
+             assets=("tuxbox-image-hd51-4.0.35.501-1_multi.zip",
+                     "tuxbox-image-hd60-4.0.35.501-1_multi.zip")),
+     False),
+])
+def test_the_mail_says_prerelease_only_for_one_that_goes_out(
+        tmp_path, monkeypatch, found, said):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.cfg = Config(**{**lr.cfg.__dict__, "prerelease": True})
+    monkeypatch.setattr("tuxbox_release.runner.lookup_release",
+                        lambda cfg, tag: found)
+    assert lr.run(ID1) == 0
+    body = "\n".join(b for _, b in lr.mails)
+    assert ("Vorabversion: ja" in body) is said
+
+
+def test_a_manifest_of_another_machine_stops_that_machine(tmp_path,
+                                                         monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    real = runner_module.collect_machine
+
+    def collect(cfg, machine, dest):
+        result = real(cfg, machine, dest)
+        if machine.machine == "hd51":
+            result.manifest["machine"] = "hd60"
+        return result
+    monkeypatch.setattr("tuxbox_release.runner.collect_machine", collect)
+    assert lr.run(ID1) == 2
+    assert lr.line.pointer == {"hd60": ID1}
+    [(title, body, _)] = lr.issues
+    assert title == "[feed] hd51 fehlgeschlagen"
+    assert "nennt die Maschine 'hd60'" in body
 
 
 def test_a_packages_only_run_never_releases_an_image(tmp_path, monkeypatch):
@@ -1459,7 +1688,8 @@ def test_a_staging_error_of_one_machine_spares_the_other(tmp_path,
     assert lr.run(ID1) == 2
     assert lr.line.pointer == {"hd60": ID1}
     [release] = lr.published
-    assert _asset_names(release) == ["SHA256SUMS", "tuxbox-image-hd60_multi.zip"]
+    assert _asset_names(release) == ["SHA256SUMS", "manifest-hd60.json",
+                                     "tuxbox-image-hd60_multi.zip"]
     [(title, body, _)] = lr.issues
     assert title == "[feed] hd51 fehlgeschlagen"
     assert "Feed-Staging fuer hd51 fehlgeschlagen" in body
@@ -1506,7 +1736,8 @@ def test_a_cleanup_error_keeps_the_release_and_is_mailed(tmp_path,
     assert lr.run(ID1) == 0
     assert lr.line.pointer == {"hd51": ID1, "hd60": ID1}
     [release] = lr.published
-    assert _asset_names(release) == ["SHA256SUMS",
+    assert _asset_names(release) == ["SHA256SUMS", "manifest-hd51.json",
+                                     "manifest-hd60.json",
                                      "tuxbox-image-hd51_multi.zip",
                                      "tuxbox-image-hd60_multi.zip"]
     assert {m: e["feed"] for m, e in lr.machines(ID1).items()} == {
@@ -1611,7 +1842,8 @@ def test_a_failing_issue_does_not_stop_the_other_machines(tmp_path,
     assert lr.run(ID1) == 2
     assert lr.line.pointer == {"hd60": ID1}
     [release] = lr.published
-    assert _asset_names(release) == ["SHA256SUMS", "tuxbox-image-hd60_multi.zip"]
+    assert _asset_names(release) == ["SHA256SUMS", "manifest-hd60.json",
+                                     "tuxbox-image-hd60_multi.zip"]
     [error] = lr.machines(ID1)["hd51"]["notification_errors"]
     assert "hd51" in error and "No such file or directory" in error
     assert error in lr.mails[-1][1]
@@ -1914,7 +2146,8 @@ def test_a_release_not_found_is_created_as_before(tmp_path, monkeypatch):
     _gh_answers(monkeypatch, (1, "", "release not found"))
     assert lr.run(ID1) == 0
     [release] = lr.published
-    assert _asset_names(release) == ["SHA256SUMS",
+    assert _asset_names(release) == ["SHA256SUMS", "manifest-hd51.json",
+                                     "manifest-hd60.json",
                                      "tuxbox-image-hd51_multi.zip",
                                      "tuxbox-image-hd60_multi.zip"]
 
@@ -2312,7 +2545,8 @@ def test_the_restarted_run_is_a_normal_run(tmp_path, monkeypatch):
                            ("build", "ok"), ("collect", "ok"),
                            ("publish", "ok"), ("finish", "ok")]
     [release] = lr.published
-    assert _asset_names(release) == ["SHA256SUMS",
+    assert _asset_names(release) == ["SHA256SUMS", "manifest-hd51.json",
+                                     "manifest-hd60.json",
                                      "tuxbox-image-hd51_multi.zip",
                                      "tuxbox-image-hd60_multi.zip"]
     assert (tmp_path / "shutdown").exists()

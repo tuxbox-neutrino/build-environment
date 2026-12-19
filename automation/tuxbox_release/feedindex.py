@@ -373,6 +373,39 @@ def _members(path: Path, tar: tarfile.TarFile
     return members
 
 
+def contains_bytes(stream, needle: bytes, chunk: int = 1 << 20) -> bool:
+    """Whether needle occurs in what stream yields, read chunk by chunk.
+
+    A match across two chunks is found as well; needle must not be empty.
+    """
+    tail = b""
+    while True:
+        block = stream.read(chunk)
+        if not block:
+            return False
+        data = tail + block
+        if needle in data:
+            return True
+        tail = data[-(len(needle) - 1):] if len(needle) > 1 else b""
+
+
+def ipk_contains(path: Path, needle: bytes) -> list[str]:
+    """The files of an ipk's data archive whose content holds needle."""
+    found: list[str] = []
+    with _open_data(path) as tar:
+        try:
+            for entry in tar:
+                if not entry.isfile():
+                    continue
+                stream = tar.extractfile(entry)
+                if stream is not None and contains_bytes(stream, needle):
+                    found.append(_normalise(entry.name))
+        except _TAR_ERRORS as error:
+            raise RuntimeError(f"{path.name}: Datenarchiv unlesbar ({error})") \
+                from None
+    return found
+
+
 def ipk_members(path: Path) -> list[str]:
     """Normalised names of everything but directories in the data archive."""
     with _open_data(path) as tar:
@@ -430,6 +463,13 @@ def ipk_manifest(path: Path, with_members: bool = True
     with _open_tar(path, parts["data"]) as tar:
         return control, [name for name, entry in _members(path, tar)
                          if not entry.isdir()]
+
+
+def ipk_has(path: Path, member: str) -> bool:
+    """Whether the data archive holds member, of any kind."""
+    wanted = _normalise(member)
+    with _open_data(path) as tar:
+        return any(name == wanted for name, _ in _members(path, tar))
 
 
 def ipk_read(path: Path, member: str) -> bytes | None:

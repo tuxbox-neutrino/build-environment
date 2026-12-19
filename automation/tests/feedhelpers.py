@@ -29,8 +29,9 @@ Entries = dict[str, bytes] | list[tuple[str, bytes]]
 
 def _tar(entries: Entries, compression: str,
          links: dict[str, str] | None = None,
-         hardlinks: dict[str, str] | None = None) -> bytes:
-    """A tar of entries (a list may name a path twice) and links."""
+         hardlinks: dict[str, str] | None = None,
+         dirs: list[str] | None = None) -> bytes:
+    """A tar of entries (a list may name a path twice), links and dirs."""
     raw = io.BytesIO()
     pairs = entries.items() if isinstance(entries, dict) else entries
     with tarfile.open(fileobj=raw, mode="w") as tar:
@@ -43,6 +44,11 @@ def _tar(entries: Entries, compression: str,
             info.size = len(content)
             info.mode = 0o644
             tar.addfile(info, io.BytesIO(content))
+        for path in dirs or []:
+            info = tarfile.TarInfo("./" + path)
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            tar.addfile(info)
         for path, target in (links or {}).items():
             info = tarfile.TarInfo("./" + path)
             info.type = tarfile.SYMTYPE
@@ -69,7 +75,8 @@ def make_ipk(directory: Path, name: str, version: str, arch: str,
              files: Entries | None = None, depends: str = "",
              compression: str = "xz", pre_depends: str = "",
              links: dict[str, str] | None = None,
-             hardlinks: dict[str, str] | None = None, oe: str = "") -> Path:
+             hardlinks: dict[str, str] | None = None, oe: str = "",
+             dirs: list[str] | None = None) -> Path:
     """Write <name>_<version without epoch>_<arch>.ipk and return its path.
 
     oe is the recipe the control data names in its OE field; none if "".
@@ -87,7 +94,7 @@ def make_ipk(directory: Path, name: str, version: str, arch: str,
         data_member, data = "data.tar.zst", b"not a real zstd stream"
     else:
         data_member = f"data.tar.{compression}"
-        data = _tar(files or {}, compression, links, hardlinks)
+        data = _tar(files or {}, compression, links, hardlinks, dirs)
     file_version = version.split(":", 1)[1] if ":" in version else version
     path = directory / f"{name}_{file_version}_{arch}.ipk"
     path.write_bytes(_AR_MAGIC + _ar_member("debian-binary", b"2.0\n") +

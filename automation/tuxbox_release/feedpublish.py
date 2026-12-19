@@ -95,14 +95,17 @@ def upload_generation(cfg: Config, machine: str, build_id: str, source: Path,
 
     With a previous generation, files equal to its copy become hard links
     on the server instead of new uploads. --fsync makes the receiver sync
-    every file before the pointer can name the generation.
+    every file before the pointer can name the generation. --delete makes
+    the generation hold exactly source: package files that a stopped
+    upload of the same id left behind (require_new_generation lets them
+    pass) do not stay beside it.
     """
     for name in (build_id, previous) if previous else (build_id,):
         if not _GENERATION.fullmatch(name):
             raise RuntimeError(
                 f"Feed-Upload {machine}: ungueltige Generation {name!r}")
-    cmd = ["rsync", "-a", "--checksum", "--chmod=D755,F644", "--mkpath",
-           "--fsync", f"--timeout={IO_TIMEOUT}"]
+    cmd = ["rsync", "-a", "--checksum", "--delete", "--chmod=D755,F644",
+           "--mkpath", "--fsync", f"--timeout={IO_TIMEOUT}"]
     if previous:
         cmd.append(f"--link-dest={_link_dest(cfg, machine, previous)}")
     cmd += [f"{source}/",

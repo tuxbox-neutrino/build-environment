@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .build import tmp_dir
-from .config import Config, Machine
+from .config import Config, Machine, update_manifest_name
 
 #: The image a user flashes, in order of preference: multiboot boxes ship a
 #: _multi.zip, others a _usb.zip. One of them has to exist.
@@ -128,6 +128,37 @@ def select_assets(deploy_images: Path, manifest: dict) -> list[Path]:
     return [image, *(extra for extra in extras if extra.exists())]
 
 
+def _digest(path: Path, name: str) -> str:
+    digest = hashlib.new(name)
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def write_release_manifest(result: MachineArtifacts, dest: Path) -> Path:
+    """The machine's manifest as release asset, its files those released.
+
+    A box's online flash asks the release for manifest-<machine>.json,
+    takes files[0] and downloads it from beside the manifest, checked
+    against its sha256. So files lists the machine's release assets as
+    uploaded, the image first; everything else is the build's manifest.
+    """
+    if result.manifest.get("machine") != result.machine:
+        raise RuntimeError(f"Manifest von {result.machine} nennt die Maschine "
+                           f"{result.manifest.get('machine')!r}")
+    manifest = dict(result.manifest)
+    manifest["files"] = [{"name": asset.name,
+                          "size": asset.stat().st_size,
+                          "sha256": _digest(asset, "sha256"),
+                          "md5": _digest(asset, "md5")}
+                         for asset in result.assets]
+    target = dest / update_manifest_name(result.machine)
+    target.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+                      encoding="utf-8")
+    return target
+
+
 def write_sha256sums(files: list[Path], dest: Path) -> Path:
     """One checksum file with bare names, so sha256sum -c works after download."""
     lines = []
@@ -151,7 +182,7 @@ def collect_machine(cfg: Config, machine: Machine, dest: Path) -> MachineArtifac
         target = dest / source.name
         shutil.copy2(source, target)
         copied.append(target)
-    shutil.copy2(Path(info["manifest"]), dest / f"manifest-{machine.machine}.json")
+    shutil.copy2(Path(info["manifest"]), dest / update_manifest_name(machine.machine))
 
     # The Yocto image manifest carries the package list the release notes
     # diff against. It is written by every build, unlike buildhistory.

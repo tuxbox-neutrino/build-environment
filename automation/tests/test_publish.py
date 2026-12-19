@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import subprocess
 from datetime import date
@@ -675,3 +676,129 @@ def test_an_endless_release_list_is_not_read_to_the_end(tmp_path, monkeypatch):
     ("tuxbox-image-vuduo4k-4.0.35.501-20261001_usb.zip", None)])
 def test_asset_belongs_to_the_longest_machine_name(name, owner):
     assert machine_of_asset(name, ["hd51", "hd51-se"]) == owner
+
+
+# --- a prerelease --------------------------------------------------------------
+
+def _final_edit(calls: list) -> list:
+    [edit] = [cmd for cmd in calls if "--draft=false" in cmd]
+    return edit
+
+
+@pytest.mark.parametrize("found, flagged", [
+    (MISSING, True),
+    (Release("found", draft=True, assets=("image.zip",)), True),
+    (Release("found", draft=False, assets=("image.zip",)), False),
+])
+def test_a_prerelease_run_flags_only_what_it_puts_out(tmp_path, monkeypatch,
+                                                      found, flagged):
+    asset = tmp_path / "image.zip"
+    asset.write_bytes(b"payload")
+    calls: list = []
+    monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
+    monkeypatch.setattr(publish_mod, "prune_assets", lambda *a: None)
+    cfg = dataclasses.replace(make_config(tmp_path), prerelease=True)
+    publish(cfg, "v4.0.35.501-2026.10", "notes", [asset], "277d6b8",
+            release=found)
+    assert ("--prerelease" in _final_edit(calls)) is flagged
+
+
+def test_a_normal_run_is_no_prerelease(tmp_path, monkeypatch):
+    asset = tmp_path / "image.zip"
+    asset.write_bytes(b"payload")
+    calls: list = []
+    monkeypatch.setattr(publish_mod, "_run", _recording_run(calls, asset))
+    publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes", [asset],
+            "277d6b8", release=MISSING)
+    assert "--prerelease" not in _final_edit(calls)
+
+
+def test_a_rerun_replaces_manifests_and_sums_after_the_images(tmp_path,
+                                                             monkeypatch):
+    # A published release serves its manifests to the boxes at once; one
+    # replaced before its image is up would name a missing file.
+    image = tmp_path / "tuxbox-image-hd51-1_multi.zip"
+    image.write_bytes(b"image")
+    manifest = tmp_path / "manifest-hd51.json"
+    manifest.write_text("{}")
+    sums = tmp_path / "SHA256SUMS"
+    sums.write_text("x")
+    calls: list = []
+
+    def fake_run(cmd, cfg):
+        calls.append(cmd)
+        if "view" in cmd and "assets" in " ".join(cmd):
+            return "\n".join(f"{a.name} {a.stat().st_size}"
+                             for a in (image, manifest, sums))
+        return "https://github.invalid/releases/tag/v1"
+    monkeypatch.setattr(publish_mod, "_run", fake_run)
+    monkeypatch.setattr(publish_mod, "prune_assets", lambda *a: None)
+    publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
+            [image, manifest, sums], "277d6b8",
+            release=Release("found", assets=("old.zip",)))
+    uploads = [cmd for cmd in calls if cmd[:3] == ["gh", "release", "upload"]]
+    assert len(uploads) == 3
+    assert str(image) in uploads[0] and str(manifest) not in uploads[0]
+    assert str(manifest) in uploads[1]
+    assert str(image) not in uploads[1] and str(sums) not in uploads[1]
+    assert str(sums) in uploads[2] and str(manifest) not in uploads[2]
+    checks = [i for i, cmd in enumerate(calls) if "--json" in cmd]
+    assert calls.index(uploads[1]) > checks[0], "manifests before the check"
+    assert calls.index(uploads[2]) > checks[1], "sums before the manifests"
+
+
+def test_a_failed_manifest_upload_is_tried_again(tmp_path, monkeypatch):
+    # --clobber deletes the live manifest before the upload; one failure
+    # must not leave online flash without it.
+    image = tmp_path / "tuxbox-image-hd51-1_multi.zip"
+    image.write_bytes(b"image")
+    manifest = tmp_path / "manifest-hd51.json"
+    manifest.write_text("{}")
+    calls: list = []
+    failures = [1]
+
+    def fake_run(cmd, cfg):
+        calls.append(cmd)
+        if cmd[:3] == ["gh", "release", "upload"] and str(manifest) in cmd \
+                and failures:
+            failures.pop()
+            raise RuntimeError("gh release upload failed: 502")
+        if "view" in cmd and "assets" in " ".join(cmd):
+            return "\n".join(f"{a.name} {a.stat().st_size}"
+                             for a in (image, manifest))
+        return "https://github.invalid/releases/tag/v1"
+    monkeypatch.setattr(publish_mod, "_run", fake_run)
+    monkeypatch.setattr(publish_mod, "prune_assets", lambda *a: None)
+    publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
+            [image, manifest], "277d6b8",
+            release=Release("found", assets=("old.zip",)))
+    uploads = [cmd for cmd in calls if cmd[:3] == ["gh", "release", "upload"]]
+    assert sum(str(manifest) in cmd for cmd in uploads) == 2
+
+
+def test_a_manifest_upload_that_keeps_failing_fails_the_run(tmp_path,
+                                                            monkeypatch):
+    image = tmp_path / "tuxbox-image-hd51-1_multi.zip"
+    image.write_bytes(b"image")
+    manifest = tmp_path / "manifest-hd51.json"
+    manifest.write_text("{}")
+    calls: list = []
+
+    def fake_run(cmd, cfg):
+        calls.append(cmd)
+        if cmd[:3] == ["gh", "release", "upload"] and str(manifest) in cmd:
+            raise RuntimeError("gh release upload failed: 502")
+        if "view" in cmd and "assets" in " ".join(cmd):
+            return f"{image.name} {image.stat().st_size}"
+        return "https://github.invalid/releases/tag/v1"
+    monkeypatch.setattr(publish_mod, "_run", fake_run)
+    pruned: list = []
+    monkeypatch.setattr(publish_mod, "prune_assets",
+                        lambda *a: pruned.append(a))
+    with pytest.raises(RuntimeError):
+        publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
+                [image, manifest], "277d6b8",
+                release=Release("found", assets=("old.zip",)))
+    uploads = [cmd for cmd in calls if cmd[:3] == ["gh", "release", "upload"]]
+    assert sum(str(manifest) in cmd for cmd in uploads) == 3
+    assert pruned == [] and not any("--draft=false" in cmd for cmd in calls)

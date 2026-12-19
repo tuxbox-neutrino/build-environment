@@ -178,3 +178,24 @@ def test_the_state_directories_follow_the_work_root_and_the_line(tmp_path):
     cfg = load_config(write_env(tmp_path, TUXBOX_FEED_LINE="4.0"))
     assert cfg.persist_dir == cfg.state_dir / "persist"
     assert cfg.feed_state_dir == cfg.state_dir / "feed" / "4.0"
+
+
+def test_a_release_is_no_prerelease_unless_switched_on(tmp_path):
+    assert load_config(write_env(tmp_path)).prerelease is False
+    assert load_config(write_env(tmp_path, TUXBOX_RELEASE_PRERELEASE="0")).prerelease is False
+    assert load_config(write_env(tmp_path, TUXBOX_RELEASE_PRERELEASE="1")).prerelease is True
+
+
+@pytest.mark.parametrize("value", ["yes", "true", "2", "on"])
+def test_the_prerelease_switch_takes_0_or_1_only(tmp_path, value):
+    with pytest.raises(ValueError, match="TUXBOX_RELEASE_PRERELEASE"):
+        load_config(write_env(tmp_path, TUXBOX_RELEASE_PRERELEASE=value))
+
+
+def test_the_images_ask_the_latest_release_of_the_release_repo(tmp_path):
+    cfg = load_config(write_env(tmp_path))
+    assert cfg.image_update_url == ("https://github.com/tuxbox-neutrino/"
+                                    "build-environment/releases/latest/download")
+    cfg = load_config(write_env(tmp_path, TUXBOX_RELEASE_REPO="tuxbox-neutrino/images"))
+    assert cfg.image_update_url == ("https://github.com/tuxbox-neutrino/"
+                                    "images/releases/latest/download")

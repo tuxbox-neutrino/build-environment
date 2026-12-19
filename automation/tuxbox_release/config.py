@@ -50,6 +50,10 @@ class Config:
     #: publication may carry.
     feed_keep_days: int = 60
     feed_change_limit: int = 300
+    #: Publish the release as a prerelease: its files are public under its
+    #: tag, but latest/download, which the images' online flash asks, keeps
+    #: answering with the previous release until it is promoted by hand.
+    prerelease: bool = False
 
     @property
     def publish_repo(self) -> str:
@@ -61,6 +65,15 @@ class Config:
         the built commit stay with repo either way.
         """
         return self.release_repo or self.repo
+
+    @property
+    def image_update_url(self) -> str:
+        """Where the images look for their online flash manifest.
+
+        latest/download/<name> answers with the asset of the newest release
+        that is neither a draft nor a prerelease.
+        """
+        return f"https://github.com/{self.publish_repo}/releases/latest/download"
 
     @property
     def checkout(self) -> Path:
@@ -87,6 +100,23 @@ class Config:
     @property
     def artifacts_dir(self) -> Path:
         return self.work_root / "artifacts"
+
+
+#: The name an image asks its update address for, as BitBake writes it.
+UPDATE_MANIFEST_TEMPLATE = "manifest-${MACHINE}.json"
+
+
+def update_manifest_name(machine: str) -> str:
+    """UPDATE_MANIFEST_TEMPLATE for one machine: the release asset's name."""
+    return UPDATE_MANIFEST_TEMPLATE.replace("${MACHINE}", machine)
+
+
+def _parse_switch(values: dict[str, str], key: str) -> bool:
+    """An on/off value: 1 or 0, empty or missing is off."""
+    raw = values.get(key, "").strip()
+    if raw not in ("", "0", "1"):
+        raise ValueError(f"{key} must be 0 or 1 (got {raw!r})")
+    return raw == "1"
 
 
 #: A machine names directories, a container and feed paths; a machine
@@ -190,4 +220,5 @@ def load_config(path: Path, require_secrets: bool = True) -> Config:
         pr_authority=values.get("TUXBOX_PR_AUTHORITY", ""),
         feed_keep_days=_parse_count(values, "TUXBOX_FEED_KEEP_DAYS", 60),
         feed_change_limit=_parse_count(values, "TUXBOX_FEED_CHANGE_LIMIT", 300),
+        prerelease=_parse_switch(values, "TUXBOX_RELEASE_PRERELEASE"),
     )

@@ -471,7 +471,18 @@ def test_the_feed_address_is_handed_to_the_build():
 
 
 def test_without_a_feed_no_address_is_set():
-    assert "-e" not in container_command(make_config(), Machine("hd51", "mutant51"))
+    cmd = container_command(make_config(), Machine("hd51", "mutant51"))
+    assert not any(arg.startswith("LOCAL_FEED_BASE_URL=") for arg in cmd)
+
+
+def test_the_image_asks_the_release_page_not_the_build_host():
+    cfg = make_config()
+    cmd = container_command(cfg, Machine("hd51", "mutant51"))
+    env = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-e"]
+    assert "LOCAL_IMAGE_SERVER=0" in env
+    assert f"TUXBOX_IMAGE_UPDATE_URL={cfg.image_update_url}" in env
+    assert "TUXBOX_IMAGE_UPDATE_MANIFEST_FILE=manifest-${MACHINE}.json" in env
+    assert max(i for i, arg in enumerate(cmd) if arg == "-e") < cmd.index(cfg.image)
 
 
 def test_pr_service_is_handed_into_the_container_when_configured():

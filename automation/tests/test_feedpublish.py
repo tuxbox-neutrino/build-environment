@@ -78,8 +78,8 @@ def test_a_generation_goes_up_in_one_rsync(tmp_path, monkeypatch):
     upload_generation(make_config(tmp_path), "hd51", BUILD_ID, source, "")
 
     assert [cmd for cmd, _ in calls] == [[
-        "rsync", "-a", "--checksum", "--chmod=D755,F644", "--mkpath",
-        "--fsync", "--timeout=120", f"{source}/",
+        "rsync", "-a", "--checksum", "--delete", "--chmod=D755,F644",
+        "--mkpath", "--fsync", "--timeout=120", f"{source}/",
         f"feed-host:4.0/.gen/hd51/{BUILD_ID}/"]]
     assert calls[0][1]["timeout"] == 3600
     assert calls[0][1]["errors"] == "replace"
@@ -104,8 +104,8 @@ def test_unchanged_files_are_linked_to_the_previous_generation(
     upload_generation(cfg, "hd51", BUILD_ID, source, "20261201T030000Z")
 
     assert [cmd for cmd, _ in calls] == [[
-        "rsync", "-a", "--checksum", "--chmod=D755,F644", "--mkpath",
-        "--fsync", "--timeout=120", f"--link-dest={link_dest}", f"{source}/",
+        "rsync", "-a", "--checksum", "--delete", "--chmod=D755,F644",
+        "--mkpath", "--fsync", "--timeout=120", f"--link-dest={link_dest}", f"{source}/",
         f"{dest}4.0/.gen/hd51/{BUILD_ID}/"]]
     assert ".." not in link_dest
 

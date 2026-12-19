@@ -101,6 +101,14 @@ def test_the_log_excerpt_masks_secrets(tmp_path):
      "ghp_tokenonly", "https://***@github.example.org/x failed"),
     ('ERROR: export password="a\\"b c" failed', 'b c', "password=*** failed"),
     ("ERROR: secret='it\\'s mine' failed", "s mine", "secret=*** failed"),
+    ("ERROR: configure --with-service-key=k3yv4lue failed", "k3yv4lue",
+     "--with-service-key=*** failed"),
+    ('ERROR: TUXBOX_SERVICE_KEY = "k3y v4lue" failed', "k3y v4lue",
+     "TUXBOX_SERVICE_KEY = *** failed"),
+    ("ERROR: image_service_key=k3yv4lue failed", "k3yv4lue",
+     "image_service_key=*** failed"),
+    ("ERROR: header X-Tuxbox-Service-Key: k3yv4lue failed", "k3yv4lue",
+     "X-Tuxbox-Service-Key: *** failed"),
 ])
 def test_the_log_excerpt_masks_every_form_of_credential(tmp_path, line,
                                                         secret, kept):

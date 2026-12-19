@@ -19,7 +19,7 @@ EXCERPT_WIDTH = 300
 #: A key whose value is a credential, also as the end of a longer name
 #: such as GH_TOKEN.
 _KEY = (r"[a-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|"
-        r"credentials?)")
+        r"service[_-]?key|credentials?)")
 #: A value: quoted up to its closing quote, past escaped quotes (or to
 #: the end of the line), else one word.
 _VALUE = r"""(?:"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|\S+)"""

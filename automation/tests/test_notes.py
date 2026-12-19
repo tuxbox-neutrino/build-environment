@@ -561,3 +561,12 @@ def test_without_a_source_the_notes_link_no_feed_guide():
     notes = render_notes([artifacts()], "v1-2026.11", {},
                          feed="https://feed.example.org/ipk/4.0/")
     assert "PACKAGE_FEED.md" not in notes
+
+
+def test_the_online_flash_is_mentioned_only_with_its_manifests():
+    plain = render_notes([artifacts()], "v1-2026.10", {})
+    assert "Online-Flash" not in plain
+    notes = render_notes([artifacts()], "v1-2026.10", {}, online_flash=True)
+    assert "**Online-Flash:**" in notes and "`manifest-<box>.json`" in notes
+    assert "Online-Flash" not in render_notes([], "v1-2026.10", {},
+                                              online_flash=True)

@@ -6,6 +6,7 @@ import pytest
 from feedhelpers import make_feed, make_ipk, write_indexes
 
 from tuxbox_release.feedindex import (Package, compare_versions,
+                                      contains_bytes, ipk_contains,
                                       epoch_in_range, flatten, ipk_links,
                                       ipk_manifest, ipk_members, ipk_read,
                                       parse_index, read_feed)
@@ -568,3 +569,24 @@ def test_an_index_with_invalid_utf8_names_its_architecture(tmp_path):
         gzip.compress(b"Package: \xff\xfe\n"))
     with pytest.raises(RuntimeError, match=r"Feed hd51: Index unlesbar"):
         read_feed(tmp_path)
+
+
+# --- searching packages for a value -----------------------------------------
+
+@pytest.mark.parametrize("offset", [0, 3, 4, 5, 9, 15])
+def test_a_needle_is_found_wherever_the_chunks_cut_it(offset):
+    import io
+    data = b"." * offset + b"needle" + b"." * 7
+    assert contains_bytes(io.BytesIO(data), b"needle", chunk=4)
+    assert not contains_bytes(io.BytesIO(data.replace(b"needle", b"needl.")),
+                              b"needle", chunk=4)
+
+
+def test_an_ipk_names_the_files_that_hold_a_value(tmp_path):
+    ipk = make_ipk(tmp_path, "neutrino", "1.0", "hd51",
+                   files={"./usr/bin/neutrino": b"..value..",
+                          "./etc/other": b"nothing",
+                          "./etc/tuxbox/image-update.conf": b"value"})
+    assert sorted(ipk_contains(ipk, b"value")) == [
+        "etc/tuxbox/image-update.conf", "usr/bin/neutrino"]
+    assert ipk_contains(ipk, b"absent") == []

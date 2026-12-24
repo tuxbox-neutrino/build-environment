@@ -631,12 +631,14 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                          online_flash=bool(ok_results))
     url = publish(cfg, tag, notes, assets, commit, dry_run=dry_run,
                   keep_draft=keep_draft, release=release)
+    archive_error = ""
     if ok_results and not dry_run:
-        archive_release(cfg, build_id,
-                        _published_files(artefact_dir, ok_results, assets))
+        archive_error = _archive(cfg, build_id, _published_files(
+            artefact_dir, ok_results, assets))
     _note_cleanup(run_dir, cleanup)
     state.finish("publish", "ok", tag=tag, url=url, feed=feed_status,
-                 **baseline_state, **_cleanup_state(cleanup))
+                 **baseline_state, **_cleanup_state(cleanup),
+                 **({"archive_error": archive_error} if archive_error else {}))
 
     state.start("finish")
     summary = (f"Lauf {build_id}\nTag: {tag}\nRelease: {url}\n"
@@ -648,7 +650,8 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
                f"Fehlgeschlagen: {build_failed}\n")
     if feeds:
         summary += f"\n{_feed_summary(state)}\n"
-    extra_lines = _cleanup_lines(cleanup) + _unreported_lines(unreported)
+    extra_lines = (_archive_lines(archive_error) + _cleanup_lines(cleanup) +
+                   _unreported_lines(unreported))
     if extra_lines:
         summary += "\n".join(extra_lines) + "\n"
     _report_mail(cfg, state, mail_subject(f"Monatsbuild {tag}"), summary)
@@ -1788,6 +1791,14 @@ def _feed_line(machine: str, entry: dict) -> str:
     return line
 
 
+def _archive_lines(error: str) -> list[str]:
+    """Mail lines for a release that could not be archived."""
+    if not error:
+        return []
+    return ["", "Archivieren fehlgeschlagen (das Release bleibt, wie es ist):",
+            f"  {error}"]
+
+
 def _cleanup_lines(cleanup: list[str]) -> list[str]:
     """Mail lines for what could not be removed; none when all went."""
     if not cleanup:
@@ -1869,7 +1880,8 @@ def _notes_baselines(cfg: Config, ok_results: list[MachineArtifacts],
     releases, error = published_releases(cfg)
     machines = [m.machine for m in cfg.machines]
     baselines = {r.machine: find_baseline(r.machine, machines, releases,
-                                          cfg.archive_root, tag)
+                                          cfg.archive_root, tag,
+                                          cfg.artifacts_dir)
                  for r in ok_results}
     record = {"notes_baseline": {
         machine: (base.release.tag if not base.reason else
@@ -1900,6 +1912,21 @@ def _published_files(artefact_dir: Path, ok_results: list[MachineArtifacts],
                                     f"build-log-scan-{result.machine}.env")
                   if (path := artefact_dir / name).is_file() and path not in files]
     return files
+
+
+def _archive(cfg: Config, build_id: str, files: list[Path]) -> str:
+    """Archive files of a release that is out; return what went wrong.
+
+    A failed copy is reported, never raised: it does not undo the release.
+    The files are still where they were built, and find_baseline reads the
+    package lists there.
+    """
+    try:
+        archive_release(cfg, build_id, files)
+    except OSError as exc:
+        print(f"Archivieren fehlgeschlagen: {exc}", file=sys.stderr)
+        return str(exc)
+    return ""
 
 
 def _remove(path: Path) -> None:

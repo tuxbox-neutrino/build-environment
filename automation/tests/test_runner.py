@@ -1182,9 +1182,9 @@ class LineRun:
 
     def publish_release(self, tag: str, build_id: str) -> None:
         """tg publishes the release of build_id by hand."""
-        images = tuple(sorted(p.name for p in
-                              (self.cfg.archive_root / build_id).iterdir()
-                              if p.name.endswith("_multi.zip")))
+        sums = self.cfg.artifacts_dir / build_id / "images" / "SHA256SUMS"
+        images = tuple(name for line in sums.read_text().splitlines()
+                       if (name := line.split()[1]).endswith("_multi.zip"))
         self.releases.insert(0, PublishedRelease(
             tag, "2026-10-01", f"https://github.invalid/{tag}", images))
 
@@ -1750,6 +1750,58 @@ def test_a_cleanup_error_keeps_the_release_and_is_mailed(tmp_path,
                for error in phases["publish"]["cleanup_errors"])
     assert "Read-only file system" in (lr.cfg.runs_dir / ID1 /
                                        "cleanup.log").read_text()
+
+
+def _archive_fails(monkeypatch) -> None:
+    """Every copy into the archive fails, as on a full disk."""
+    def full(cfg, build_id, files):
+        raise OSError(28, "No space left on device", str(cfg.archive_root))
+    monkeypatch.setattr("tuxbox_release.runner.archive_release", full)
+
+
+def test_an_archive_error_keeps_the_release_and_is_mailed(tmp_path,
+                                                          monkeypatch):
+    # The release is out by the time it is archived.
+    lr = LineRun(tmp_path, monkeypatch)
+    _archive_fails(monkeypatch)
+    assert lr.run(ID1) == 0
+    assert len(lr.published) == 1
+    phase = lr.publish_phase(ID1)
+    assert (phase["status"], phase["url"]) == ("ok",
+                                               "https://github.invalid/release")
+    assert "No space left on device" in phase["archive_error"]
+    state = last_state(lr.cfg.state_dir, mode="image")
+    assert (state["phases"][-1]["phase"], state["phases"][-1]["status"]) == (
+        "finish", "ok")
+    assert deadman_message(state, date(2026, 11, 20)) is None
+    [(subject, body)] = lr.mails
+    assert "Monatsbuild v4.0.35.501-2026.11" in subject
+    assert "https://github.invalid/release" in body
+    assert "Archiv" in body and "No space left on device" in body
+
+
+def test_a_run_that_was_archived_names_no_archive_error(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    assert lr.run(ID1) == 0
+    assert "archive_error" not in lr.publish_phase(ID1)
+    assert "Archiv" not in lr.mails[-1][1]
+
+
+def test_the_next_notes_compare_with_a_run_that_was_not_archived(tmp_path,
+                                                                 monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    with monkeypatch.context() as patch:
+        _archive_fails(patch)
+        assert lr.run(ID1) == 0
+    assert not (lr.cfg.archive_root / ID1).exists()
+    lr.publish_release("v4.0.35.501-2026.10", ID1)
+    lr.specs["hd51"] = _spec(a="1.1-r0")
+    assert lr.run(ID2) == 0
+    notes = lr.published[-1]["notes"]
+    assert "| hd51 | 1 | 0 | 0 |" in notes, notes
+    assert "| hd60 | 0 | 0 | 0 |" in notes, notes
+    assert lr.publish_phase(ID2)["notes_baseline"] == {
+        "hd51": "v4.0.35.501-2026.10", "hd60": "v4.0.35.501-2026.10"}
 
 
 def test_a_cleanup_error_of_an_unchanged_package_run_is_mailed(tmp_path,

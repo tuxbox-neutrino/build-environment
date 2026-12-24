@@ -88,9 +88,10 @@ class Baseline:
 
     reason is "" when release is the published release whose run gave
     packages and sections; "first" when no published release carries an
-    image of the box; "no-archive" when the archive lacks the run of
-    release or its package list; "unreadable" when the archive could not
-    be read; "lookup" when the list of releases could not be fetched.
+    image of the box; "no-archive" when no copy of the run of release is
+    left, or none with its package list; "unreadable" when a copy could
+    not be read and no other took its place; "lookup" when the list of
+    releases could not be fetched.
     """
     release: PublishedRelease | None
     packages: dict[str, str]
@@ -98,17 +99,44 @@ class Baseline:
     reason: str
 
 
+def _lists_of_run(machine: str, images: list[str], root: Path,
+                  below: str = "") -> tuple[dict[str, str],
+                                            dict[str, str]] | None:
+    """Packages and sections of the newest run that built one of images.
+
+    Each directory in root is a run; its files lie in it, or in below. One
+    that starts with a dot is a copy still being made. None when no run
+    has such an image or the newest one lacks the package list; OSError
+    or ValueError when that list cannot be read or is empty.
+    """
+    runs = sorted(run / below for run in root.iterdir()
+                  if not run.name.startswith(".") and
+                  any((run / below / name).is_file() for name in images)) \
+        if root.is_dir() else []
+    if not runs or not (runs[-1] / f"packages-{machine}.txt").exists():
+        return None
+    packages = _read_package_file(runs[-1] / f"packages-{machine}.txt")
+    if not packages:
+        # An empty list would count every package as new.
+        raise ValueError(f"no package in the list of {machine}")
+    sections_file = runs[-1] / f"sections-{machine}.txt"
+    return packages, (_read_sections_file(sections_file)
+                      if sections_file.exists() else {})
+
+
 def find_baseline(machine: str, machines: list[str],
                   releases: list[PublishedRelease] | None,
-                  archive_root: Path, exclude_tag: str) -> Baseline:
+                  archive_root: Path, exclude_tag: str,
+                  artifacts_dir: Path | None = None) -> Baseline:
     """The baseline of machine: the image boxes got last.
 
     That is the newest of releases (published ones, newest first) that
     carries an image of machine, leaving out exclude_tag, the release this
     run publishes. The archive also keeps runs that stayed drafts, so the
     run is found by the file name of that image, which carries the build
-    time; with several matching runs the newest wins. A directory starting
-    with a dot is an archive copy still being made. Reading errors never
+    time; with several matching runs the newest wins. A run whose copy is
+    missing or unusable is read where it was built, below artifacts_dir:
+    archiving can fail after the release went out. Reading errors never
     escape: a box without numbers is better than a month without release.
     """
     if releases is None:
@@ -123,24 +151,19 @@ def find_baseline(machine: str, machines: list[str],
             break
     else:
         return Baseline(None, {}, {}, "first")
-    try:
-        root = Path(archive_root)
-        runs = sorted(run for run in root.iterdir()
-                      if not run.name.startswith(".") and
-                      any((run / name).is_file() for name in images)) \
-            if root.is_dir() else []
-        if not runs or not (runs[-1] / f"packages-{machine}.txt").exists():
-            return Baseline(release, {}, {}, "no-archive")
-        packages = _read_package_file(runs[-1] / f"packages-{machine}.txt")
-        if not packages:
-            # An empty list would count every package as new.
-            return Baseline(release, {}, {}, "unreadable")
-        sections_file = runs[-1] / f"sections-{machine}.txt"
-        sections = (_read_sections_file(sections_file)
-                    if sections_file.exists() else {})
-    except (OSError, ValueError):
-        return Baseline(release, {}, {}, "unreadable")
-    return Baseline(release, packages, sections, "")
+    places = [(archive_root, "")]
+    if artifacts_dir is not None:
+        places.append((artifacts_dir, "images"))
+    reason = "no-archive"
+    for root, below in places:
+        try:
+            lists = _lists_of_run(machine, images, Path(root), below)
+        except (OSError, ValueError):
+            reason = "unreadable"
+            continue
+        if lists is not None:
+            return Baseline(release, *lists, "")
+    return Baseline(release, {}, {}, reason)
 
 
 def package_diff(previous: dict[str, str], current: dict[str, str]) -> dict:

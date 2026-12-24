@@ -252,6 +252,64 @@ def test_baseline_reads_packages_and_sections_of_that_run(tmp_path):
     assert base.sections == {"gone": "x11"}
 
 
+def _built_run(artifacts: Path, build_id: str, *args, **kw) -> Path:
+    """One run where it was built: the same files, in images/ of its own
+    directory."""
+    return _archive_run(artifacts / build_id, "images", *args, **kw)
+
+
+def test_a_run_that_is_not_in_the_archive_is_read_where_it_was_built(tmp_path):
+    archive, artifacts = tmp_path / "archive", tmp_path / "artifacts"
+    _archive_run(archive, "20261101T090000Z", [_img("hd51", "1101")], {"a": "1"})
+    _built_run(artifacts, "20261101T090000Z", [_img("hd51", "1101")], {"a": "1"})
+    _built_run(artifacts, "20261201T090000Z", [_img("hd51", "1201")], {"a": "2"},
+               {"a": "libs"})
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201"))]
+    assert find_baseline("hd51", MACHINES, releases, archive, "v",
+                         artifacts) == \
+        Baseline(releases[0], {"a": "2"}, {"a": "libs"}, "")
+    assert find_baseline("hd51", MACHINES, releases, tmp_path / "gone", "v",
+                         artifacts).packages == {"a": "2"}
+
+
+@pytest.mark.parametrize("content", [None, b"", b"neutrino \xff\xfe\n"])
+def test_an_archive_copy_without_a_usable_list_does_not_hide_the_run(tmp_path,
+                                                                    content):
+    archive, artifacts = tmp_path / "archive", tmp_path / "artifacts"
+    copy = _archive_run(archive, "20261201T090000Z", [_img("hd51", "1201")])
+    if content is not None:
+        (copy / "packages-hd51.txt").write_bytes(content)
+    _built_run(artifacts, "20261201T090000Z", [_img("hd51", "1201")], {"a": "2"})
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201"))]
+    assert find_baseline("hd51", MACHINES, releases, archive, "v",
+                         artifacts) == Baseline(releases[0], {"a": "2"}, {}, "")
+
+
+def test_the_archive_is_read_before_the_run_s_own_directory(tmp_path):
+    archive, artifacts = tmp_path / "archive", tmp_path / "artifacts"
+    _archive_run(archive, "20261201T090000Z", [_img("hd51", "1201")], {"a": "1"})
+    _built_run(artifacts, "20261201T090000Z", [_img("hd51", "1201")], {"a": "2"})
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201"))]
+    assert find_baseline("hd51", MACHINES, releases, archive, "v",
+                         artifacts).packages == {"a": "1"}
+
+
+@pytest.mark.parametrize("archived, built, reason", [
+    (None, None, "no-archive"), ("\n", None, "unreadable"),
+    (None, "\n", "unreadable"), ("\n", "\n", "unreadable")])
+def test_without_a_usable_list_anywhere_there_is_a_reason(tmp_path, archived,
+                                                          built, reason):
+    archive, artifacts = tmp_path / "archive", tmp_path / "artifacts"
+    runs = [_archive_run(archive, "20261201T090000Z", [_img("hd51", "1201")]),
+            _built_run(artifacts, "20261201T090000Z", [_img("hd51", "1201")])]
+    for run, content in zip(runs, (archived, built)):
+        if content is not None:
+            (run / "packages-hd51.txt").write_text(content)
+    releases = [_pub("v-2026.12", "2026-12-01", _img("hd51", "1201"))]
+    assert find_baseline("hd51", MACHINES, releases, archive, "v",
+                         artifacts) == Baseline(releases[0], {}, {}, reason)
+
+
 # --- the notes say what they compare with ---------------------------------
 
 R514 = _pub("v4.0.35.514-2026.12", "2026-12-01", _img("hd51", "1201"))

@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .collect import IMAGE_SUFFIXES, MachineArtifacts
-from .publish import PublishedRelease, machine_of_asset
+from .publish import CALL_TIMEOUT, PublishedRelease, machine_of_asset
 
 #: GitHub rejects release bodies beyond this many characters.
 MAX_BODY = 125000
@@ -180,8 +180,8 @@ def fetch_appimage(repo: str, token: str) -> dict | None:
             ["gh", "release", "view", "--repo", repo,
              "--json", "tagName,url,publishedAt,assets"],
             capture_output=True, text=True, check=False,
-            env=dict(os.environ, GH_TOKEN=token))
-    except OSError:
+            env=dict(os.environ, GH_TOKEN=token), timeout=CALL_TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
     return parse_appimage_release(result.stdout)
 

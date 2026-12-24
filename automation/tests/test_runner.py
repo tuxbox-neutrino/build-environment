@@ -2116,14 +2116,12 @@ def test_a_partial_rerun_leaves_a_complete_published_release_untouched(
 
 def test_a_failed_release_lookup_leaves_the_release_alone(tmp_path,
                                                           monkeypatch):
-    # The lookup fails once; asked again it would answer. One lookup
-    # decides, so nothing is uploaded, edited or pruned.
+    # GitHub answers no attempt, so nothing is uploaded, edited or pruned.
     lr = LineRun(tmp_path, monkeypatch)
     lr.build_rc["hd60"] = 1
-    seen = _gh_answers(monkeypatch, (1, "", "HTTP 502: Bad Gateway"),
-                       (0, RELEASE_LISTING, ""))
+    seen = _gh_answers(monkeypatch, (1, "", "HTTP 502: Bad Gateway"))
     assert lr.run(ID1) == 2
-    assert [cmd[:3] for cmd in seen] == [["gh", "release", "view"]]
+    assert {tuple(cmd[:3]) for cmd in seen} == {("gh", "release", "view")}
     assert lr.published == []
     assert lr.line.pointer == {"hd51": ID1}
     phases = {p["phase"]: p for p in last_state(lr.cfg.state_dir)["phases"]}
@@ -2139,6 +2137,17 @@ def test_a_failed_release_lookup_leaves_the_release_alone(tmp_path,
     assert "liess sich nicht abfragen" in body and "unveraendert" in body
     assert ("Das Image-Release des Monats ist damit noch offen; den Lauf "
             "wiederholen, sobald GitHub antwortet.") in body
+
+
+def test_a_release_lookup_that_fails_once_is_repeated(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.build_rc["hd60"] = 1
+    _gh_answers(monkeypatch, (1, "", "HTTP 502: Bad Gateway"),
+                (0, RELEASE_LISTING, ""))
+    assert lr.run(ID1) == 2
+    assert lr.published == [], "the release was touched"
+    assert lr.publish_phase(ID1)["release_kept_for"] == ["hd60"]
+    assert last_state(lr.cfg.state_dir)["phases"][-1]["status"] == "ok"
 
 
 def test_a_release_not_found_is_created_as_before(tmp_path, monkeypatch):

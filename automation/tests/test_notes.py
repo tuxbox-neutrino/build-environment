@@ -1,3 +1,5 @@
+import subprocess
+
 import pytest
 from pathlib import Path
 from tuxbox_release.notes import (parse_appimage_release, package_diff,
@@ -391,21 +393,26 @@ def test_no_configured_repo_means_no_lookup(monkeypatch):
     assert called == [], "a lookup happened without a configured repository"
 
 
-def test_a_failing_lookup_is_no_reference(monkeypatch):
+@pytest.mark.parametrize("error", [
+    OSError("gh not found"), subprocess.TimeoutExpired("gh", 60),
+    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")])
+def test_a_failing_lookup_is_no_reference(monkeypatch, error):
     # gh not installed, no network, repo gone - the monthly build carries
     # on regardless. A missing side note is not a failure.
     def boom(*a, **k):
-        raise OSError("gh not found")
+        raise error
     monkeypatch.setattr("tuxbox_release.notes.subprocess.run", boom)
     assert fetch_appimage("org/pc-build", "token") is None
 
 
 def test_a_successful_lookup_is_parsed(monkeypatch):
-    import subprocess as sp
+    asked = []
     monkeypatch.setattr("tuxbox_release.notes.subprocess.run",
-                        lambda *a, **k: sp.CompletedProcess(a, 0, stdout=GH_ANSWER))
+                        lambda cmd, **k: asked.append(k) or
+                        subprocess.CompletedProcess(cmd, 0, stdout=GH_ANSWER))
     ref = fetch_appimage("org/pc-build", "token")
     assert ref is not None and ref["asset"].endswith(".AppImage")
+    assert asked[0]["timeout"] > 0, "the release waits for this answer"
 
 
 # --- the built source state is linked, not attached ------------------------

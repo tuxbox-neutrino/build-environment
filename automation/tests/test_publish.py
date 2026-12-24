@@ -6,7 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from tuxbox_release import publish as publish_mod
+from fakegithub import (ALWAYS, DELETED, DONE, STARTER, UNTOUCHED,
+                        FakeGitHub, FakeRelease)
+from tuxbox_release import publish as publish_mod, retry
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.publish import (PublishedRelease, Release, release_tag,
                                     gh_create_draft_command, gh_upload_command,
@@ -62,12 +64,46 @@ def make_config(tmp_path: Path) -> Config:
     )
 
 
+@pytest.fixture
+def github(tmp_path, monkeypatch) -> FakeGitHub:
+    fake = FakeGitHub(make_config(tmp_path).publish_repo)
+    fake.install(monkeypatch)
+    return fake
+
+
+def _release_files(tmp_path: Path) -> list[Path]:
+    """What a run of two machines publishes, in the order it hands it over."""
+    contents = {"tuxbox-image-hd51-4.0.35.501-1_multi.zip": b"image hd51",
+                "tuxbox-image-hd60-4.0.35.501-2_multi.zip": b"image hd60",
+                "manifest-hd51.json": b"{1}", "manifest-hd60.json": b"{2}",
+                "SHA256SUMS": b"sums"}
+    for name, content in contents.items():
+        (tmp_path / name).write_bytes(content)
+    return [tmp_path / name for name in contents]
+
+
+def _contents(files: list[Path]) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in files}
+
+
+def _publish(tmp_path: Path, files: list[Path], **kw) -> str:
+    return publish(make_config(tmp_path), TAG, "notes", files, "277d6b8", **kw)
+
+
+def _is_out(github: FakeGitHub, files: list[Path]) -> bool:
+    """One release, published, with exactly files, each one complete."""
+    release = github.only_release()
+    return (not release.draft and release.notes == "notes" and
+            release.assets == _contents(files))
+
+
 def _recording_run(calls: list, asset: Path):
-    """Stand-in for _run that answers the asset listing plausibly."""
+    """Stand-in for _run that lists asset once it was uploaded."""
     def fake_run(cmd, cfg):
         calls.append(cmd)
         if "view" in cmd and "assets" in " ".join(cmd):
-            return f"{asset.name} {asset.stat().st_size}"
+            uploaded = any("upload" in call for call in calls)
+            return f"{asset.name} {asset.stat().st_size}" if uploaded else ""
         return "https://github.invalid/releases/tag/v4.0.35.501-2026.10"
     return fake_run
 
@@ -181,7 +217,8 @@ def _rerun_run(calls: list, remote: list, asset: Path):
         if "view" in cmd and ".assets[].name" in joined:
             return "\n".join(remote)
         if "view" in cmd and "assets" in joined:
-            return f"{asset.name} {asset.stat().st_size}"
+            uploaded = any("upload" in call for call in calls)
+            return f"{asset.name} {asset.stat().st_size}" if uploaded else ""
         return "https://github.invalid/releases/tag/v4.0.35.501-2026.10"
     return fake_run
 
@@ -222,56 +259,36 @@ def test_a_rerun_keeps_what_it_uploads_itself(tmp_path, monkeypatch):
         f"this run deleted its own asset: {deleted}"
 
 
-def _kind(cmd: list[str]) -> str:
-    joined = " ".join(cmd)
-    if cmd[:3] == ["gh", "release", "upload"]:
-        return "upload"
-    if "delete-asset" in cmd:
-        return "delete"
-    if "--notes-file" in cmd:
-        return "notes"
-    if "view" in cmd and ".size" in joined:
-        return "verify"
-    return " ".join(cmd[1:3])
-
-
 def test_a_rerun_removes_old_assets_only_after_the_new_ones_are_verified(
-        tmp_path, monkeypatch):
+        tmp_path, github, monkeypatch):
     # A published release must never be without its images: the earlier
     # attempt's assets go only once the new ones are up and complete.
-    asset = tmp_path / "image-20260924.zip"
-    asset.write_bytes(b"payload")
-    calls: list = []
-    monkeypatch.setattr(publish_mod, "_run",
-                        _rerun_run(calls, ["image-20260923.zip", asset.name],
-                                   asset))
-    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: FOUND)
+    files = _release_files(tmp_path)
+    old = {"tuxbox-image-hd51-4.0.35.501-0_multi.zip": b"old"}
+    github.releases.append(FakeRelease(TAG, draft=False, assets=dict(old)))
+    delete, held = github._delete_asset, []
 
-    publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
-            [asset], "277d6b8")
-
-    kinds = [_kind(cmd) for cmd in calls]
-    assert kinds.index("upload") < kinds.index("verify") < kinds.index("notes")
-    assert kinds.index("verify") < kinds.index("delete")
+    def noted(cmd):
+        held.append(dict(github.only_release().assets))
+        return delete(cmd)
+    monkeypatch.setattr(github, "_delete_asset", noted)
+    _publish(tmp_path, files)
+    assert held == [{**old, **_contents(files)}]
 
 
-def test_a_failed_upload_into_a_rerun_removes_nothing(tmp_path, monkeypatch):
-    asset = tmp_path / "image-20260924.zip"
-    asset.write_bytes(b"payload")
-    calls: list = []
-    rerun = _rerun_run(calls, ["image-20260923.zip"], asset)
-
-    def failing(cmd, cfg):
-        if cmd[:3] == ["gh", "release", "upload"]:
-            calls.append(cmd)
-            raise RuntimeError("gh release upload failed: timeout")
-        return rerun(cmd, cfg)
-    monkeypatch.setattr(publish_mod, "_run", failing)
-    monkeypatch.setattr(publish_mod, "lookup_release", lambda cfg, tag: FOUND)
+@pytest.mark.parametrize("leaves", [UNTOUCHED, DELETED, STARTER])
+@pytest.mark.parametrize("name", ["tuxbox-image-hd60", "manifest-hd51.json",
+                                  "SHA256SUMS"])
+def test_a_failed_upload_into_a_rerun_removes_nothing(tmp_path, github, name,
+                                                      leaves):
+    old = {"tuxbox-image-hd51-4.0.35.501-0_multi.zip": b"old"}
+    github.releases.append(FakeRelease(TAG, draft=False, notes="old",
+                                       assets=dict(old)))
+    github.fail("upload", name, times=ALWAYS, leaves=leaves)
     with pytest.raises(RuntimeError, match="upload"):
-        publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
-                [asset], "277d6b8")
-    assert [_kind(cmd) for cmd in calls] == ["upload"]
+        _publish(tmp_path, _release_files(tmp_path))
+    release = github.only_release()
+    assert release.notes == "old" and old.items() <= release.assets.items()
 
 
 # --- a published release is never shrunk ----------------------------------------
@@ -713,92 +730,308 @@ def test_a_normal_run_is_no_prerelease(tmp_path, monkeypatch):
     assert "--prerelease" not in _final_edit(calls)
 
 
-def test_a_rerun_replaces_manifests_and_sums_after_the_images(tmp_path,
-                                                             monkeypatch):
+@pytest.mark.parametrize("out_already", [False, True])
+def test_manifests_and_sums_go_up_after_the_images(tmp_path, github,
+                                                   out_already):
     # A published release serves its manifests to the boxes at once; one
     # replaced before its image is up would name a missing file.
-    image = tmp_path / "tuxbox-image-hd51-1_multi.zip"
-    image.write_bytes(b"image")
-    manifest = tmp_path / "manifest-hd51.json"
-    manifest.write_text("{}")
-    sums = tmp_path / "SHA256SUMS"
-    sums.write_text("x")
-    calls: list = []
-
-    def fake_run(cmd, cfg):
-        calls.append(cmd)
-        if "view" in cmd and "assets" in " ".join(cmd):
-            return "\n".join(f"{a.name} {a.stat().st_size}"
-                             for a in (image, manifest, sums))
-        return "https://github.invalid/releases/tag/v1"
-    monkeypatch.setattr(publish_mod, "_run", fake_run)
-    monkeypatch.setattr(publish_mod, "prune_assets", lambda *a: None)
-    publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
-            [image, manifest, sums], "277d6b8",
-            release=Release("found", assets=("old.zip",)))
-    uploads = [cmd for cmd in calls if cmd[:3] == ["gh", "release", "upload"]]
-    assert len(uploads) == 3
-    assert str(image) in uploads[0] and str(manifest) not in uploads[0]
-    assert str(manifest) in uploads[1]
-    assert str(image) not in uploads[1] and str(sums) not in uploads[1]
-    assert str(sums) in uploads[2] and str(manifest) not in uploads[2]
-    checks = [i for i, cmd in enumerate(calls) if "--json" in cmd]
-    assert calls.index(uploads[1]) > checks[0], "manifests before the check"
-    assert calls.index(uploads[2]) > checks[1], "sums before the manifests"
+    files = _release_files(tmp_path)
+    if out_already:
+        github.releases.append(FakeRelease(TAG, draft=False,
+                                           assets={"old.zip": b"old"}))
+    _publish(tmp_path, files[::-1])
+    assert _is_out(github, files)
+    stages = [2 if name == "SHA256SUMS" else int(name.endswith(".json"))
+              for name in github.uploads()]
+    assert stages == [0, 0, 1, 1, 2]
 
 
-def test_a_failed_manifest_upload_is_tried_again(tmp_path, monkeypatch):
-    # --clobber deletes the live manifest before the upload; one failure
-    # must not leave online flash without it.
-    image = tmp_path / "tuxbox-image-hd51-1_multi.zip"
-    image.write_bytes(b"image")
-    manifest = tmp_path / "manifest-hd51.json"
-    manifest.write_text("{}")
-    calls: list = []
-    failures = [1]
+@pytest.mark.parametrize("cut, sent", [
+    ("tuxbox-image-hd60", ["tuxbox-image-hd51", "tuxbox-image-hd60"]),
+    ("manifest-hd51.json", ["tuxbox-image-hd51", "tuxbox-image-hd60",
+                            "manifest-hd51.json"])])
+def test_nothing_goes_up_after_a_file_that_is_not_complete(
+        tmp_path, github, monkeypatch, cut, sent):
+    # gh reports success every time, GitHub never holds the whole file.
+    files = _release_files(tmp_path)
+    upload = github._upload
 
-    def fake_run(cmd, cfg):
-        calls.append(cmd)
-        if cmd[:3] == ["gh", "release", "upload"] and str(manifest) in cmd \
-                and failures:
-            failures.pop()
-            raise RuntimeError("gh release upload failed: 502")
-        if "view" in cmd and "assets" in " ".join(cmd):
-            return "\n".join(f"{a.name} {a.stat().st_size}"
-                             for a in (image, manifest))
-        return "https://github.invalid/releases/tag/v1"
-    monkeypatch.setattr(publish_mod, "_run", fake_run)
-    monkeypatch.setattr(publish_mod, "prune_assets", lambda *a: None)
-    publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
-            [image, manifest], "277d6b8",
-            release=Release("found", assets=("old.zip",)))
-    uploads = [cmd for cmd in calls if cmd[:3] == ["gh", "release", "upload"]]
-    assert sum(str(manifest) in cmd for cmd in uploads) == 2
+    def cut_short(cmd):
+        answer = upload(cmd)
+        if cut in cmd[4]:
+            github.only_release().assets[Path(cmd[4]).name] = b""
+        return answer
+    monkeypatch.setattr(github, "_upload", cut_short)
+    with pytest.raises(RuntimeError, match="upload incomplete"):
+        _publish(tmp_path, files)
+    names = list(dict.fromkeys(github.uploads()))
+    assert len(names) == len(sent) and all(
+        name.startswith(start) for name, start in zip(names, sent))
+    assert github.only_release().draft
 
 
-def test_a_manifest_upload_that_keeps_failing_fails_the_run(tmp_path,
-                                                            monkeypatch):
-    image = tmp_path / "tuxbox-image-hd51-1_multi.zip"
-    image.write_bytes(b"image")
-    manifest = tmp_path / "manifest-hd51.json"
-    manifest.write_text("{}")
-    calls: list = []
+# --- GitHub answers with an error now and then ----------------------------------
 
-    def fake_run(cmd, cfg):
-        calls.append(cmd)
-        if cmd[:3] == ["gh", "release", "upload"] and str(manifest) in cmd:
-            raise RuntimeError("gh release upload failed: 502")
-        if "view" in cmd and "assets" in " ".join(cmd):
-            return f"{image.name} {image.stat().st_size}"
-        return "https://github.invalid/releases/tag/v1"
-    monkeypatch.setattr(publish_mod, "_run", fake_run)
-    pruned: list = []
-    monkeypatch.setattr(publish_mod, "prune_assets",
-                        lambda *a: pruned.append(a))
-    with pytest.raises(RuntimeError):
-        publish(make_config(tmp_path), "v4.0.35.501-2026.10", "notes",
-                [image, manifest], "277d6b8",
-                release=Release("found", assets=("old.zip",)))
-    uploads = [cmd for cmd in calls if cmd[:3] == ["gh", "release", "upload"]]
-    assert sum(str(manifest) in cmd for cmd in uploads) == 3
-    assert pruned == [] and not any("--draft=false" in cmd for cmd in calls)
+def test_a_release_goes_out_with_all_its_files(tmp_path, github):
+    files = _release_files(tmp_path)
+    _publish(tmp_path, files)
+    assert _is_out(github, files)
+    assert github.uploads() == [path.name for path in files]
+
+
+@pytest.mark.parametrize("leaves", [UNTOUCHED, STARTER, DONE])
+@pytest.mark.parametrize("name", [
+    "tuxbox-image-hd51-4.0.35.501-1_multi.zip",
+    "tuxbox-image-hd60-4.0.35.501-2_multi.zip",
+    "manifest-hd60.json", "SHA256SUMS"])
+def test_one_failed_upload_does_not_end_the_release(tmp_path, github, name,
+                                                    leaves):
+    # Seen on 2026-12-14: one file of seven ran into this 408, gh gave the
+    # other uploads up as well, and the month had no release.
+    files = _release_files(tmp_path)
+    github.fail("upload", name, leaves=leaves,
+                stderr="HTTP 408: Upload body timed out due to inactivity")
+    _publish(tmp_path, files)
+    assert _is_out(github, files)
+
+
+def test_only_the_file_that_failed_is_sent_again(tmp_path, github):
+    first, second, *rest = _release_files(tmp_path)
+    github.fail("upload", second.name, leaves=STARTER)
+    _publish(tmp_path, [first, second, *rest])
+    assert github.uploads() == [first.name, second.name, second.name,
+                                *(path.name for path in rest)]
+
+
+def test_an_image_that_arrived_despite_the_error_is_not_sent_again(tmp_path,
+                                                                  github):
+    files = _release_files(tmp_path)
+    github.fail("upload", files[0].name, leaves=DONE)
+    _publish(tmp_path, files)
+    assert _is_out(github, files)
+    assert github.uploads().count(files[0].name) == 1
+
+
+def test_an_upload_gh_calls_done_is_checked_and_repeated(tmp_path, github,
+                                                         monkeypatch):
+    # gh reports success, GitHub holds an empty file.
+    files = _release_files(tmp_path)
+    upload = github._upload
+    truncated = []
+
+    def cut_short(cmd):
+        answer = upload(cmd)
+        if files[1].name in cmd[4] and not truncated:
+            truncated.append(cmd)
+            github.only_release().assets[files[1].name] = b""
+        return answer
+    monkeypatch.setattr(github, "_upload", cut_short)
+    _publish(tmp_path, files)
+    assert truncated and _is_out(github, files)
+
+
+@pytest.mark.parametrize("draft", [True, False])
+def test_a_release_with_part_of_its_files_is_completed(tmp_path, github,
+                                                       draft):
+    # What a run that ended half way leaves: one image, one empty asset, and
+    # a file of an earlier attempt.
+    files = _release_files(tmp_path)
+    github.releases.append(FakeRelease(TAG, draft=draft, assets={
+        files[0].name: files[0].read_bytes(), files[1].name: None,
+        "tuxbox-image-hd51-4.0.35.501-0_multi.zip": b"old"}))
+    _publish(tmp_path, files)
+    assert _is_out(github, files)
+    assert files[0].name not in github.uploads(), "a complete image went again"
+
+
+def test_an_empty_asset_never_counts_as_complete(tmp_path, github,
+                                                 monkeypatch):
+    # An asset in state "starter" is no file, whatever size it carries.
+    files = _release_files(tmp_path)
+    github.releases.append(FakeRelease(TAG, assets={files[0].name: None}))
+    fields = github._fields
+
+    def sized(release):
+        view = fields(release)
+        for asset in view["assets"]:
+            if asset["state"] == "starter":
+                asset["size"] = files[0].stat().st_size
+        return view
+    monkeypatch.setattr(github, "_fields", sized)
+    _publish(tmp_path, files)
+    assert _is_out(github, files)
+
+
+@pytest.mark.parametrize("draft", [True, False])
+def test_manifests_and_sums_always_go_up(tmp_path, github, draft):
+    # Their names stay the same from run to run, so one that is there may be
+    # an earlier run's, of the same size too.
+    files = _release_files(tmp_path)
+    github.releases.append(FakeRelease(TAG, draft=draft, assets={
+        "manifest-hd51.json": b"{9}", "SHA256SUMS": b"smus"}))
+    _publish(tmp_path, files)
+    assert _is_out(github, files)
+
+
+@pytest.mark.parametrize("leaves", [UNTOUCHED, DONE])
+def test_a_failed_create_leaves_one_draft(tmp_path, github, leaves):
+    # GitHub takes a second draft for the same tag: when the answer to the
+    # first one is lost, the draft has to be found, not made again.
+    files = _release_files(tmp_path)
+    github.fail("create", leaves=leaves, stderr="HTTP 504: Gateway Timeout")
+    _publish(tmp_path, files)
+    assert _is_out(github, files)
+
+
+def test_no_draft_is_made_while_nobody_knows_whether_there_is_one(tmp_path,
+                                                                 github):
+    files = _release_files(tmp_path)
+    github.fail("create", leaves=DONE)
+    github.fail("view", "isDraft,assets", times=2)
+    _publish(tmp_path, files, release=MISSING)
+    assert _is_out(github, files)
+
+
+@pytest.mark.parametrize("words", [
+    ("view", "isDraft,assets"), ("view", "select"), ("edit", "--notes-file"),
+    ("view", ".assets[].name"), ("delete-asset", "old-1.zip"),
+    ("delete-asset", "old-2.zip"), ("edit", "--draft=false")])
+@pytest.mark.parametrize("leaves", [UNTOUCHED, DONE])
+def test_every_step_of_a_release_is_tried_again(tmp_path, github, words,
+                                                leaves):
+    files = _release_files(tmp_path)
+    github.releases.append(FakeRelease(TAG, assets={
+        "old-1.zip": b"1", "old-2.zip": b"2"}))
+    github.fail(*words, leaves=leaves)
+    _publish(tmp_path, files)
+    assert _is_out(github, files)
+
+
+@pytest.mark.parametrize("leaves", [UNTOUCHED, DONE])
+@pytest.mark.parametrize("draft", [False, True])
+def test_whichever_call_fails_the_release_goes_out(tmp_path, monkeypatch,
+                                                   draft, leaves):
+    # Going through all of them also reaches those that differ in nothing
+    # but their place, such as the last look at all files.
+    files = _release_files(tmp_path)
+
+    def calls_until_out(times: int, after: int = 0) -> int:
+        github = FakeGitHub(make_config(tmp_path).publish_repo)
+        github.install(monkeypatch)
+        if draft:
+            github.releases.append(FakeRelease(TAG, assets={"old.zip": b"1"}))
+        github.fail(times=times, after=after, leaves=leaves)
+        _publish(tmp_path, files)
+        assert _is_out(github, files), after
+        return len(github.calls)
+    for place in range(calls_until_out(times=0)):
+        calls_until_out(times=1, after=place)
+
+
+@pytest.mark.parametrize("words", [
+    ("create",), ("upload", "tuxbox-image-hd60"), ("upload", "SHA256SUMS"),
+    ("edit", "--draft=false")])
+def test_a_step_that_keeps_failing_ends_in_a_draft(tmp_path, github, words):
+    github.fail(*words, times=ALWAYS)
+    with pytest.raises(RuntimeError, match="HTTP 502"):
+        _publish(tmp_path, _release_files(tmp_path))
+    tried = [cmd for cmd in github.calls
+             if all(any(word in arg for arg in cmd) for word in words)]
+    assert len(tried) == len(retry.PAUSES) + 1
+    assert all(release.draft for release in github.releases)
+
+
+def test_the_pause_grows_and_says_what_it_waits_for(tmp_path, github,
+                                                    monkeypatch, capsys):
+    monkeypatch.setattr(retry, "PAUSES", (10, 30, 60))
+    slept: list = []
+    monkeypatch.setattr(retry.time, "sleep", slept.append)
+    github.fail("create", times=2, stderr="HTTP 401: token=abc123secret")
+    files = _release_files(tmp_path)
+    _publish(tmp_path, files)
+    assert _is_out(github, files) and slept == [10, 30]
+    said = capsys.readouterr().err
+    assert "HTTP 401" in said and "10 s" in said and "30 s" in said
+    assert "abc123secret" not in said
+
+
+def test_a_signal_ends_the_waiting(tmp_path, github, monkeypatch):
+    # systemctl stop must not have to wait for the last attempt.
+    from tuxbox_release.runner import RunAborted
+
+    def stopped(seconds):
+        raise RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr(retry.time, "sleep", stopped)
+    github.fail("create", times=ALWAYS)
+    with pytest.raises(RunAborted):
+        _publish(tmp_path, _release_files(tmp_path))
+    assert [cmd[2] for cmd in github.calls] == ["view", "create"]
+
+
+@pytest.mark.parametrize("error", [
+    lambda cmd: subprocess.TimeoutExpired(cmd, 60),
+    lambda cmd: OSError(11, "Resource temporarily unavailable"),
+    lambda cmd: UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start")])
+@pytest.mark.parametrize("word", ["view", "create", "upload", "edit"])
+def test_a_call_without_a_readable_answer_is_tried_again(
+        tmp_path, github, monkeypatch, capsys, word, error):
+    failed: list = []
+
+    def once(cmd, **kwargs):
+        if word in cmd and not failed:
+            failed.append(cmd)
+            raise error(cmd)
+        return github.run(cmd, **kwargs)
+    monkeypatch.setattr(publish_mod.subprocess, "run", once)
+    files = _release_files(tmp_path)
+    _publish(tmp_path, files)
+    assert failed and _is_out(github, files)
+    # The reason names the call, never the whole command.
+    assert "--repo" not in capsys.readouterr().err
+
+
+def test_no_call_can_hang_for_good(tmp_path, github):
+    files = _release_files(tmp_path)
+    github.releases.append(FakeRelease(TAG, assets={"old.zip": b"old"}))
+    _publish(tmp_path, files)
+    assert all(kwargs.get("timeout") for kwargs in github.kwargs)
+    uploads = [kwargs["timeout"] for cmd, kwargs
+               in zip(github.calls, github.kwargs) if cmd[2] == "upload"]
+    others = [kwargs["timeout"] for cmd, kwargs
+              in zip(github.calls, github.kwargs) if cmd[2] != "upload"]
+    assert min(uploads) > max(others), "a slow line needs time for an image"
+
+
+def test_nothing_is_left_to_fail_once_the_release_is_out(tmp_path, github):
+    url = _publish(tmp_path, _release_files(tmp_path))
+    assert "--draft=false" in github.calls[-1]
+    assert url == f"https://github.com/{github.repo}/releases/tag/{TAG}"
+
+
+def test_a_lookup_is_repeated_until_github_answers(tmp_path, github, capsys):
+    cfg = make_config(tmp_path)
+    github.releases.append(FakeRelease(TAG, draft=False,
+                                       assets={"a_multi.zip": b"a"}))
+    github.fail("view", times=len(retry.PAUSES))
+    assert lookup_release(cfg, TAG) == _found("a_multi.zip")
+    assert "gh release view: HTTP 502: Bad Gateway; neuer Versuch" in (
+        capsys.readouterr().err)
+    github.calls.clear()
+    github.fail("view", times=ALWAYS)
+    assert lookup_release(cfg, TAG) == Release(
+        "unknown", error="gh release view: HTTP 502: Bad Gateway")
+    assert len(github.calls) == len(retry.PAUSES) + 1
+
+
+def test_a_clear_answer_to_a_lookup_is_asked_for_once(tmp_path, github):
+    assert lookup_release(make_config(tmp_path), TAG) == MISSING
+    assert len(github.calls) == 1
+
+
+def test_a_page_of_the_release_list_is_asked_for_again(tmp_path, github):
+    cfg = make_config(tmp_path)
+    github.releases.append(FakeRelease(TAG, draft=False,
+                                       assets={"a_multi.zip": b"a"}))
+    github.fail("api", times=2)
+    releases, reason = published_releases(cfg)
+    assert [release.tag for release in releases] == [TAG] and reason == ""

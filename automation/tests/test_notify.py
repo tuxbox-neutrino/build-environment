@@ -35,6 +35,28 @@ def test_alarms_when_this_months_run_failed():
     assert msg is not None
 
 
+def test_the_alarm_names_the_command_for_a_release_left_open():
+    failed = {**state("20261001T060000Z", status="release-open"),
+              "release": {"tag": "v4.0.35.501-2026.10"}}
+    command = "tuxbox-release publish --run 20261001T060000Z"
+    assert command in deadman_message(failed, date(2026, 10, 15))
+    # With only its copy in the archive missing, the release is out.
+    failed["phases"].append({"phase": "publish", "status": "ok",
+                             "archive_error": "No space left"})
+    assert "publish" not in deadman_message(failed, date(2026, 10, 15))
+    failed["phases"].pop()
+    del failed["release"]
+    assert "publish" not in deadman_message(failed, date(2026, 10, 15))
+
+
+def test_the_alarm_asks_for_a_new_run_after_a_rollback():
+    withdrawn = {**state("20261001T060000Z", status="release-open"),
+                 "release": {"tag": "v4.0.35.501-2026.10"},
+                 "machines": {"hd51": {"rolled_back": "20260901T060000Z"}}}
+    text = deadman_message(withdrawn, date(2026, 10, 15))
+    assert "publish" not in text and text.endswith("neuen Monatsbuild.")
+
+
 def test_missing_wakeup_is_named_as_the_likely_cause():
     msg = deadman_message(state("20260901T060000Z"), date(2026, 10, 15))
     assert "aufgewacht" in msg

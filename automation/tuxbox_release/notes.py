@@ -73,8 +73,11 @@ def _read_package_file(path: Path) -> dict[str, str]:
     return versions
 
 
-def _read_sections_file(path: Path) -> dict[str, str]:
+def read_sections_file(path: Path) -> dict[str, str]:
+    """The sections write_package_sections kept; {} without the file."""
     sections: dict[str, str] = {}
+    if not path.exists():
+        return sections
     for line in path.read_text(encoding="utf-8").splitlines():
         name, _, section = line.partition("\t")
         if name:
@@ -119,9 +122,7 @@ def _lists_of_run(machine: str, images: list[str], root: Path,
     if not packages:
         # An empty list would count every package as new.
         raise ValueError(f"no package in the list of {machine}")
-    sections_file = runs[-1] / f"sections-{machine}.txt"
-    return packages, (_read_sections_file(sections_file)
-                      if sections_file.exists() else {})
+    return packages, read_sections_file(runs[-1] / f"sections-{machine}.txt")
 
 
 def find_baseline(machine: str, machines: list[str],

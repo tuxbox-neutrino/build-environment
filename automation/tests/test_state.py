@@ -9,7 +9,7 @@ import pytest
 from tuxbox_release import state as state_module
 from tuxbox_release.state import (LOCK_ATTEMPTS, BuildState, acquire_lock,
                                   is_build_id, last_state, new_build_id,
-                                  update_run)
+                                  release_gap, update_run)
 
 
 def test_build_id_is_sortable_utc():
@@ -303,3 +303,44 @@ def test_a_lock_file_that_keeps_being_replaced_is_given_up(tmp_path,
         with acquire_lock(tmp_path):
             pass
     assert len(replaced) == LOCK_ATTEMPTS == 5
+
+
+# --- what a run left open of its image release ---------------------------------
+
+@pytest.mark.parametrize("phases, gap", [
+    ([], "release"),
+    ([("running", {})], "release"),
+    ([("failed", {"error": "HTTP 408"})], "release"),
+    ([("kept", {"release_lookup_failed": "HTTP 502"})], "release"),
+    ([("kept", {"release_kept_for": ["hd60"]})], ""),
+    ([("ok", {})], ""),
+    ([("ok", {"archive_error": "No space left"})], "archive"),
+    ([("failed", {"error": "HTTP 408"}), ("ok", {})], ""),
+    ([("failed", {"error": "HTTP 408"}),
+      ("ok", {"archive_error": "No space left"})], "archive"),
+], ids=["not reached", "killed", "failed", "not asked", "left on purpose",
+        "out", "not archived", "finished", "finished, not archived"])
+def test_the_newest_publish_phase_says_what_is_open(tmp_path, phases, gap):
+    state = BuildState(tmp_path, "20261001T060000Z")
+    state.finish("build", "failed", error="kein Bezug zum Release")
+    for status, extra in phases:
+        state.finish("publish", status, was="none", **extra)
+    state.finish("finish", "ok")
+    assert release_gap(state.read()) == "", "nothing was prepared"
+    state.set("release", {"tag": "v4.0.35.501-2026.10"})
+    assert release_gap(state.read()) == gap
+    assert state.read()["release"] == {"tag": "v4.0.35.501-2026.10"}
+
+
+@pytest.mark.parametrize("extra, gap", [
+    ({"error": "HTTP 408"}, "withdrawn"),
+    ({"release_kept_for": ["hd60"]}, "")],
+    ids=["open", "left on purpose"])
+def test_a_rollback_withdraws_a_release_that_is_open(tmp_path, extra, gap):
+    state = BuildState(tmp_path, "20261001T060000Z")
+    state.set("release", {"tag": "v4.0.35.501-2026.10"})
+    state.finish("publish", "failed", **extra)
+    state.update_machine("hd60", generation="20261001T060000Z")
+    state.update_machine("hd51", generation="20261001T060000Z",
+                         rolled_back="20260901T060000Z")
+    assert release_gap(state.read()) == gap

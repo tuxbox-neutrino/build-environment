@@ -11,6 +11,7 @@ from datetime import date
 from pathlib import Path
 
 from .config import Config
+from .state import WITHDRAWN, finish_command, release_gap
 
 #: Day of month after which a missing run counts as a failure.
 GRACE_DAYS = 5
@@ -149,5 +150,12 @@ def deadman_message(state: dict | None, today: date) -> str | None:
         return (f"Im Monat {month} hat kein Build stattgefunden. Letzter Lauf: "
                 f"{build_id or 'unbekannt'}. Vermutlich ist der Host nicht "
                 f"aufgewacht - Weckalarm und Timer pruefen.")
-    return (f"Der Buildlauf {build_id} im Monat {month} war nicht erfolgreich. "
+    text = (f"Der Buildlauf {build_id} im Monat {month} war nicht erfolgreich. "
             f"Log und Statusdatei pruefen.")
+    gap = release_gap(state)
+    if gap == "release":
+        text += (f" Gebaut ist er; das Release laesst sich ohne neuen Bau "
+                 f"fertigstellen: {finish_command(build_id)}")
+    elif gap == "withdrawn":
+        text += f" Sein Release {WITHDRAWN}."
+    return text

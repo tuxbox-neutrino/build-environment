@@ -13,11 +13,14 @@ from types import SimpleNamespace
 import pytest
 
 from entryscript import SCRIPT, _load_cli
+from fakegithub import FakeGitHub, FakeRelease
 from fakeline import FakeLine
 from feedhelpers import make_feed
+from tuxbox_release import publish as publish_mod, retry
 from tuxbox_release import runner as runner_module
 from tuxbox_release.runner import (should_power_off, preflight, PHASES,
                                    MIN_FREE_GB, commit_is_published, run,
+                                   finish_release,
                                    install_signal_handlers, release_feed,
                                    RESTARTED_ENV)
 from tuxbox_release.build import container_name
@@ -26,8 +29,9 @@ from tuxbox_release.feedguard import fingerprint
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import (deadman_message, issue_fingerprint,
                                    mail_subject)
-from tuxbox_release.publish import PublishedRelease, Release
-from tuxbox_release.state import BuildState, acquire_lock, last_state
+from tuxbox_release.publish import GhError, PublishedRelease, Release
+from tuxbox_release.state import (BuildState, acquire_lock, last_state,
+                                  release_gap)
 
 #: The real update step; _prepared_config replaces it for most tests.
 _REAL_UPDATE = runner_module._update
@@ -428,6 +432,7 @@ def test_a_run_keeps_what_it_took_from_the_mirror(tmp_path, monkeypatch):
 # --- the package feed: one release per machine --------------------------------
 
 ID1, ID2, ID3 = "20261101T060000Z", "20261102T060000Z", "20261103T060000Z"
+ID4, ID5 = "20261104T060000Z", "20261105T060000Z"
 KERNEL = "kernel-image-4.10.12"
 
 
@@ -1111,13 +1116,12 @@ class LineRun:
 
         def collect(cfg, machine, dest):
             dest.mkdir(parents=True, exist_ok=True)
-            image = dest / (
-                f"tuxbox-image-{machine.machine}-4.0.35.501-{self.build_id}"
-                "_multi.zip" if unique_images
-                else f"tuxbox-image-{machine.machine}_multi.zip")
+            name = f"tuxbox-image-{machine.machine}" + (
+                f"-4.0.35.501-{self.build_id}" if unique_images else "")
+            image = dest / f"{name}_multi.zip"
             image.write_bytes(b"image " + machine.machine.encode())
             # The image's package list follows the feed it was built with.
-            package_manifest = dest / f"img-{machine.machine}.tuxbox.manifest"
+            package_manifest = dest / f"{name}.tuxbox.manifest"
             package_manifest.write_text("".join(
                 f"{entry['name']} {arch} {entry['version']}\n"
                 for arch, entries in self.specs[machine.machine].items()
@@ -1125,9 +1129,12 @@ class LineRun:
             return MachineArtifacts(machine=machine.machine,
                                     image_version="4.0.35.501", assets=[image],
                                     manifest={"git_hash": "deadbee",
-                                              "machine": machine.machine},
+                                              "machine": machine.machine,
+                                              "image_name": name,
+                                              "image_version": "4.0.35.501"},
                                     package_manifest=package_manifest,
-                                    package_sections={"a": "libs"},
+                                    package_sections={"a": "libs",
+                                                      "new": "multimedia"},
                                     deploy_ipk=self.deploy[machine.machine])
 
         def publish(cfg, tag, notes, assets, commit, **kw):
@@ -1778,6 +1785,7 @@ def test_an_archive_error_keeps_the_release_and_is_mailed(tmp_path,
     assert "Monatsbuild v4.0.35.501-2026.11" in subject
     assert "https://github.invalid/release" in body
     assert "Archiv" in body and "No space left on device" in body
+    assert f"    tuxbox-release publish --run {ID1}\n" in body
 
 
 def test_a_run_that_was_archived_names_no_archive_error(tmp_path, monkeypatch):
@@ -2125,7 +2133,6 @@ def test_the_docker_calls_of_a_run_name_the_container_of_its_work_root(
 
 def _gh_answers(monkeypatch, *answers) -> list:
     """gh as the release lookup sees it: one answer per call, then the last."""
-    from tuxbox_release import publish as publish_mod
     seen = []
 
     def fake_run(cmd, **kw):
@@ -2187,8 +2194,9 @@ def test_a_failed_release_lookup_leaves_the_release_alone(tmp_path,
     subject, body = lr.mails[-1]
     assert "nicht aktualisiert" in subject
     assert "liess sich nicht abfragen" in body and "unveraendert" in body
-    assert ("Das Image-Release des Monats ist damit noch offen; den Lauf "
-            "wiederholen, sobald GitHub antwortet.") in body
+    assert ("Das Image-Release des Monats ist damit noch offen. Sobald "
+            "GitHub antwortet, ohne neuen Bau fertigstellen:\n\n"
+            f"    tuxbox-release publish --run {ID1}\n") in body
 
 
 def test_a_release_lookup_that_fails_once_is_repeated(tmp_path, monkeypatch):
@@ -2211,6 +2219,515 @@ def test_a_release_not_found_is_created_as_before(tmp_path, monkeypatch):
                                      "manifest-hd60.json",
                                      "tuxbox-image-hd51_multi.zip",
                                      "tuxbox-image-hd60_multi.zip"]
+
+
+# --- an image release is finished without a build ------------------------------
+
+#: As often as one step of publish calls gh before it gives up.
+ATTEMPTS = len(retry.PAUSES) + 1
+
+
+def _on_github(lr: LineRun, monkeypatch) -> FakeGitHub:
+    """Let lr publish into a fake GitHub instead of recording the call."""
+    github = FakeGitHub(lr.cfg.publish_repo)
+    github.install(monkeypatch)
+    for name in ("publish", "lookup_release", "published_releases"):
+        monkeypatch.setattr(f"tuxbox_release.runner.{name}",
+                            getattr(publish_mod, name))
+    return github
+
+
+def _refused_run(tmp_path: Path, monkeypatch, *words: str,
+                 **kw) -> tuple[LineRun, FakeGitHub]:
+    """Run ID1, which GitHub fails for good in the call that carries words;
+    after that it answers again."""
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    github = _on_github(lr, monkeypatch)
+    github.fail(*(words or ("upload", "image-hd60")), times=ATTEMPTS)
+    assert lr.run(ID1, aborts=True, **kw) == 1
+    return lr, github
+
+
+def _state(lr: LineRun, build_id: str = ID1) -> dict:
+    return json.loads((lr.cfg.state_dir / f"{build_id}.json").read_text())
+
+
+def _archived(lr: LineRun, build_id: str = ID1) -> dict[str, bytes]:
+    root = lr.cfg.archive_root / build_id
+    return ({path.name: path.read_bytes() for path in root.iterdir()}
+            if root.is_dir() else {})
+
+
+def _nothing_done(lr: LineRun, github: FakeGitHub, match: str,
+                  build_id: str = ID1) -> None:
+    """finish_release refuses with match; GitHub was not even asked."""
+    files = {path: path.read_bytes()
+             for path in sorted(lr.cfg.state_dir.glob("*.json"))}
+    calls = len(github.calls)
+    with pytest.raises(RuntimeError, match=match):
+        finish_release(lr.cfg, build_id)
+    assert github.calls[calls:] == []
+    assert files == {path: path.read_bytes()
+                     for path in sorted(lr.cfg.state_dir.glob("*.json"))}
+
+
+def test_a_release_finished_later_equals_an_undisturbed_one(tmp_path,
+                                                            monkeypatch):
+    # One box of every kind: with a change, without one, not built, held.
+    outcomes = []
+    for refused in (False, True):
+        lr = LineRun(tmp_path / str(refused), monkeypatch, unique_images=True,
+                     machines=("hd51", "hd60", "h7", "multiboxse"))
+        github = _on_github(lr, monkeypatch)
+        assert lr.run(ID1) == 0
+        github.only_release().tag = "v4.0.35.501-2026.10"
+        lr.specs["hd51"] = _spec(a="1.1-r0", extra=[
+            {"name": "new", "version": "1.0-r0"}])
+        lr.specs["multiboxse"] = _spec(b=None)
+        lr.build_rc["h7"] = 1
+        if refused:
+            github.fail("upload", "image-hd60", times=ATTEMPTS)
+            assert lr.run(ID2, aborts=True) == 1
+            assert github.releases[-1].draft
+            before = list(lr.events), dict(lr.line.pointer), len(lr.mails)
+            assert (f"https://github.com/{lr.cfg.publish_repo}/releases/tag/"
+                    f"v4.0.35.501-2026.11") in finish_release(lr.cfg, ID2)
+            assert before == (lr.events, lr.line.pointer, len(lr.mails)), \
+                "something was built, sent to the line or mailed"
+        else:
+            assert lr.run(ID2) == 2
+        phase = lr.publish_phase(ID2)
+        outcomes.append((github.releases, _archived(lr, ID2), {
+            key: phase[key] for key in ("status", "tag", "url",
+                                        "notes_baseline")}))
+    assert outcomes[0] == outcomes[1]
+    (_, release), archived, phase = outcomes[1]
+    assert not release.draft and phase["status"] == "ok"
+    assert "| hd51 | 1 | 1 | 0 | libs 1 · multimedia 1 |" in release.notes, \
+        release.notes
+    assert "**Nicht gebaut:** h7" in release.notes
+    assert "**Ohne Image:** multiboxse" in release.notes
+    assert archived.keys() >= release.assets.keys()
+
+
+def test_finishing_a_release_says_what_it_uploads_before_it_does(
+        tmp_path, monkeypatch, capsys):
+    # The upload takes minutes, and somebody waits for the command.
+    lr, _ = _refused_run(tmp_path, monkeypatch)
+    said = []
+    monkeypatch.setattr("tuxbox_release.runner.lookup_release",
+                        lambda *args: said.append(capsys.readouterr().out) or
+                        publish_mod.lookup_release(*args))
+    finish_release(lr.cfg, ID1)
+    assert "v4.0.35.501-2026.11" in said[0] and "5 Dateien" in said[0]
+
+
+def test_a_finished_release_closes_the_month(tmp_path, monkeypatch):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    assert deadman_message(_state(lr), date(2026, 11, 20)) is not None
+    finish_release(lr.cfg, ID1)
+    state = _state(lr)
+    assert [(p["phase"], p["status"]) for p in state["phases"]][-3:] == [
+        ("publish", "failed"), ("publish", "ok"), ("finish", "ok")]
+    assert release_gap(state) == ""
+    assert deadman_message(state, date(2026, 11, 20)) is None
+    assert not lr.tmp.joinpath("shutdown").exists(), \
+        "a command given by hand powers the host off"
+    # A second time there is nothing left to do, and nothing is asked.
+    calls = len(github.calls)
+    assert "nichts offen" in finish_release(lr.cfg, ID1)
+    assert len(github.calls) == calls and _state(lr) == state
+
+
+def test_finishing_an_earlier_run_leaves_last_json_alone(tmp_path,
+                                                         monkeypatch):
+    # It shows the newest run, which may have ended weeks after this one.
+    lr, _ = _refused_run(tmp_path, monkeypatch)
+    lr.run(ID2, packages_only=True, aborts=True)
+    last = lr.cfg.state_dir / "last.json"
+    newest = last.read_bytes()
+    assert json.loads(newest)["build_id"] == ID2
+    finish_release(lr.cfg, ID1)
+    assert last.read_bytes() == newest
+
+
+def test_a_run_killed_while_publishing_is_finished(tmp_path, monkeypatch):
+    # Nothing closes the phase of a run that was killed.
+    lr = LineRun(tmp_path, monkeypatch)
+
+    class Killed(BaseException):
+        pass
+
+    def killed(*args, **kw):
+        raise Killed
+    github = _on_github(lr, monkeypatch)
+    monkeypatch.setattr("tuxbox_release.runner.publish", killed)
+    with pytest.raises(Killed):
+        lr.run(ID1)
+    assert lr.publish_phase(ID1)["status"] == "running"
+    monkeypatch.setattr("tuxbox_release.runner.publish", publish_mod.publish)
+    finish_release(lr.cfg, ID1)
+    assert not github.only_release().draft
+    assert {p["status"] for p in _state(lr)["phases"]} == {"ok"}
+
+
+def test_the_mail_of_a_run_without_its_release_names_the_command(
+        tmp_path, monkeypatch):
+    lr, _ = _refused_run(tmp_path, monkeypatch)
+    [(subject, body)] = lr.mails
+    assert "abgebrochen" in subject and "HTTP 502" in body
+    assert "v4.0.35.501-2026.11" in body
+    assert f"    tuxbox-release publish --run {ID1}\n" in body
+
+
+def test_a_run_that_prepared_no_release_names_no_command(tmp_path,
+                                                         monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr("tuxbox_release.runner.write_sha256sums", full)
+    assert lr.run(ID1, aborts=True) == 1
+    assert "publish --run" not in lr.mails[-1][1]
+
+
+def test_a_release_left_open_is_finished_when_github_answers(tmp_path,
+                                                             monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    github = _on_github(lr, monkeypatch)
+    github.fail("view", times=ATTEMPTS)
+    assert lr.run(ID1) == 2
+    assert github.releases == [] and lr.publish_phase(ID1)["status"] == "kept"
+    finish_release(lr.cfg, ID1)
+    assert not github.only_release().draft
+    assert github.only_release().assets.keys() <= _archived(lr).keys()
+    assert deadman_message(_state(lr), date(2026, 11, 20)) is None
+
+
+def test_a_release_left_for_another_machine_is_not_open(tmp_path,
+                                                        monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    github = _on_github(lr, monkeypatch)
+    assert lr.run(ID1) == 0
+    lr.build_rc["hd60"] = 1
+    assert lr.run(ID2) == 2
+    assert lr.publish_phase(ID2)["release_kept_for"] == ["hd60"]
+    calls = len(github.calls)
+    assert "nichts offen" in finish_release(lr.cfg, ID2)
+    assert len(github.calls) == calls
+
+
+def test_a_release_that_got_other_machines_meanwhile_is_left(tmp_path,
+                                                             monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    lr.build_rc["hd60"] = 1
+    github = _on_github(lr, monkeypatch)
+    github.fail("view", times=ATTEMPTS)
+    assert lr.run(ID1) == 2
+    tag = _state(lr)["release"]["tag"]
+    github.releases.append(FakeRelease(tag, draft=False, assets={
+        "tuxbox-image-hd60-4.0.35.501-1_multi.zip": b"image hd60"}))
+    with pytest.raises(RuntimeError, match="Nichts geaendert: .*enthaelt "
+                                           "Images von hd60"):
+        finish_release(lr.cfg, ID1)
+    assert list(github.only_release().assets) == [
+        "tuxbox-image-hd60-4.0.35.501-1_multi.zip"]
+    # The month has its release, as when the run itself leaves it.
+    phase = lr.publish_phase(ID1)
+    assert (phase["status"], phase["tag"], phase["release_kept_for"]) == (
+        "kept", tag, ["hd60"])
+    assert _state(lr)["phases"][-1]["status"] == "ok"
+    assert deadman_message(_state(lr), date(2026, 11, 20)) is None
+    calls = len(github.calls)
+    assert "nichts offen" in finish_release(lr.cfg, ID1)
+    assert len(github.calls) == calls
+
+
+def test_a_command_that_github_does_not_answer_leaves_the_release_open(
+        tmp_path, monkeypatch):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    state = _state(lr)
+    github.fail("view", times=ATTEMPTS)
+    with pytest.raises(RuntimeError, match="Nichts geaendert: .*HTTP 502"):
+        finish_release(lr.cfg, ID1)
+    assert _state(lr) == state
+    finish_release(lr.cfg, ID1)
+    assert not github.only_release().draft
+
+
+def test_a_command_that_fails_leaves_the_release_open(tmp_path, monkeypatch):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    state = _state(lr)
+    github.fail("upload", "SHA256SUMS", times=ATTEMPTS)
+    with pytest.raises(GhError, match="HTTP 502"):
+        finish_release(lr.cfg, ID1)
+    assert _state(lr) == state and github.only_release().draft
+    finish_release(lr.cfg, ID1)
+    assert not github.only_release().draft
+
+
+@pytest.mark.parametrize("prerelease", [False, True])
+def test_a_draft_run_is_finished_as_a_draft(tmp_path, monkeypatch,
+                                            prerelease):
+    lr, github = _refused_run(tmp_path, monkeypatch, keep_draft=True)
+    lr.cfg = Config(**{**lr.cfg.__dict__, "prerelease": prerelease})
+    done = finish_release(lr.cfg, ID1)
+    assert "not published" in done and "Vorabversion" not in done
+    assert github.only_release().draft
+    assert len(github.only_release().assets) == 5
+    assert release_gap(_state(lr)) == ""
+
+
+def test_a_prerelease_is_finished_as_one_and_said_so(tmp_path, monkeypatch):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    lr.cfg = Config(**{**lr.cfg.__dict__, "prerelease": True})
+    assert "Vorabversion" in finish_release(lr.cfg, ID1)
+    assert github.only_release().prerelease
+
+
+@pytest.mark.parametrize("name, damage", [
+    (f"tuxbox-image-hd51-4.0.35.501-{ID1}_multi.zip",
+     lambda path: path.write_bytes(b"image")),
+    (f"tuxbox-image-hd60-4.0.35.501-{ID1}_multi.zip",
+     lambda path: path.unlink()),
+    ("manifest-hd51.json", lambda path: path.write_text("{}")),
+    ("manifest-hd60.json", lambda path: path.unlink()),
+    ("SHA256SUMS", lambda path: path.unlink()),
+    ("SHA256SUMS", lambda path: path.write_text("")),
+    ("SHA256SUMS", lambda path: path.write_text("kaputt\n")),
+    ("SHA256SUMS", lambda path: path.write_text(
+        path.read_text().split("\n", 1)[1])),
+], ids=["changed image", "missing image", "changed manifest",
+        "missing manifest", "no list", "empty list", "unreadable list",
+        "short list"])
+def test_only_the_files_the_run_prepared_are_published(tmp_path, monkeypatch,
+                                                       name, damage):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    damage(lr.cfg.artifacts_dir / ID1 / "images" / name)
+    _nothing_done(lr, github, "die SHA256SUMS nennt")
+
+
+def test_a_later_release_is_not_replaced_by_an_earlier_run(tmp_path,
+                                                           monkeypatch):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    # Neither of these prepared a release.
+    lr.run(ID2, packages_only=True, aborts=True)
+    lr.run(ID3, dry_run=True, aborts=True)
+    later = BuildState(lr.cfg.state_dir, ID4)
+    later.finish("update", "failed")
+    github.fail("upload", "image-hd60", times=ATTEMPTS)
+    assert lr.run(ID5, aborts=True) == 1
+    _nothing_done(lr, github, ID5)
+    finish_release(lr.cfg, ID5)
+    _nothing_done(lr, github, ID5)
+    (lr.cfg.state_dir / f"{ID5}.json").unlink()
+    finish_release(lr.cfg, ID1)
+
+
+def test_a_later_run_with_an_unreadable_state_may_have_a_release(
+        tmp_path, monkeypatch):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    (lr.cfg.state_dir / f"{ID2}.json").write_text("{")
+    _nothing_done(lr, github, f"{ID2}.json ist nicht lesbar")
+
+
+def test_an_image_of_a_feed_that_was_rolled_back_is_not_published(
+        tmp_path, monkeypatch):
+    # The image has the packages that were taken back from the boxes.
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    lr.store("hd51").set_rollback("20261015T060000Z")
+    _nothing_done(lr, github, "hd51.*zurueckgedreht")
+
+
+def _rolled_back(lr: LineRun, build_id: str, generation: str) -> list[str]:
+    """Take hd51 back to generation, as build_id; returns the warnings."""
+    warnings: list[str] = []
+    lr.mp.setattr("tuxbox_release.runner.new_build_id", lambda: build_id)
+    assert runner_module.rollback_feed(
+        lr.cfg, "hd51", generation, date(2026, 11, 5),
+        warn=warnings.append) == build_id
+    assert lr.line.pointer["hd51"] == build_id
+    return warnings
+
+
+def _open_release(tmp_path: Path, monkeypatch,
+                  version: str = "1.1-r0") -> tuple[LineRun, FakeGitHub]:
+    """ID1 releases the packages of hd51. ID2, an image run, builds a in
+    version, releases it to the line, and GitHub refuses its images."""
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    github = _on_github(lr, monkeypatch)
+    assert lr.run(ID1, packages_only=True) == 0
+    lr.specs["hd51"] = _spec(a=version)
+    github.fail("upload", "image-hd51", times=ATTEMPTS)
+    assert lr.run(ID2, aborts=True) == 1
+    return lr, github
+
+
+def test_an_image_stays_refused_when_the_line_goes_on_after_a_rollback(
+        tmp_path, monkeypatch):
+    # The next approved feed ends the hold; the image still has what the
+    # rollback took back.
+    lr, github = _open_release(tmp_path, monkeypatch)
+    [withdrawn] = _rolled_back(lr, ID3, ID1)
+    assert ID2 in withdrawn and _state(lr, ID2)["release"]["tag"] in withdrawn
+    _nothing_done(lr, github, f"hd51.*{ID1} zurueckgedreht", ID2)
+    lr.specs["hd51"] = _spec(a="1.2-r0")
+    lr.run(ID4, packages_only=True, aborts=True)
+    runner_module.release_held(lr.cfg, "hd51", ID4,
+                               lr.machines(ID4)["hd51"]["fingerprint"],
+                               date(2026, 11, 5))
+    assert lr.store("hd51").rollback() == ""
+    _nothing_done(lr, github, f"(?s)hd51.*{ID1} zurueckgedreht.*neuen Lauf",
+                  ID2)
+
+
+@pytest.mark.parametrize("version, generation", [("1.1-r0", ID2),
+                                                 ("1.0-r0", ID1)],
+                         ids=["its own", "the one it left unchanged"])
+def test_an_image_goes_out_after_a_rollback_to_its_own_packages(
+        tmp_path, monkeypatch, version, generation):
+    lr, github = _open_release(tmp_path, monkeypatch, version)
+    assert lr.machines(ID2)["hd51"]["generation"] == generation
+    lr.specs["hd51"] = _spec(a="1.2-r0")
+    assert lr.run(ID3, packages_only=True, aborts=True) == 0
+    assert _rolled_back(lr, ID4, generation) == []
+    finish_release(lr.cfg, ID2)
+    assert not github.only_release().draft
+
+
+def test_a_withdrawn_release_is_named_once(tmp_path, monkeypatch):
+    lr, _ = _open_release(tmp_path, monkeypatch)
+    assert len(_rolled_back(lr, ID3, ID1)) == 1
+    assert _rolled_back(lr, ID4, ID1) == []
+
+
+def test_a_rollback_of_a_machine_without_an_image_refuses_nothing(
+        tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    github = _on_github(lr, monkeypatch)
+    assert lr.run(ID1, packages_only=True) == 0
+    lr.line.fail_upload.add("hd51")
+    lr.specs["hd51"] = _spec(a="1.1-r0")
+    github.fail("upload", "image-hd60", times=ATTEMPTS)
+    assert lr.run(ID2, aborts=True) == 1
+    lr.line.fail_upload.clear()
+    assert _rolled_back(lr, ID3, ID1) == []
+    finish_release(lr.cfg, ID2)
+    assert not github.only_release().draft
+
+
+def test_a_rollback_that_fails_withdraws_the_image_with_the_hold(
+        tmp_path, monkeypatch):
+    # The line may serve the old packages all the same.
+    lr, github = _open_release(tmp_path, monkeypatch)
+    lr.line.fail_upload.add("hd51")
+    with pytest.raises(RuntimeError, match="Feed-Upload hd51"):
+        _rolled_back(lr, ID3, ID1)
+    lr.store("hd51").clear_rollback()
+    _nothing_done(lr, github, f"hd51.*{ID1} zurueckgedreht", ID2)
+
+
+def test_a_rollback_goes_on_when_a_run_cannot_be_marked(tmp_path,
+                                                        monkeypatch):
+    lr, github = _open_release(tmp_path, monkeypatch)
+
+    def full(*args, **kw):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr("tuxbox_release.runner.update_run", full)
+    [warning] = _rolled_back(lr, ID3, ID1)
+    assert ID2 in warning and "No space left on device" in warning
+    assert release_gap(_state(lr, ID2)) == "release"
+    # The hold is there all the same.
+    _nothing_done(lr, github, f"hd51.*{ID1} zurueckgedreht", ID2)
+
+
+@pytest.mark.parametrize("text", [
+    "{", "[]", '{"release": null}', '{"release": {"released": ["hd51"]}}',
+    '{"release": {"released": ["hd51"]}, "phases": [1]}',
+    '{"release": {"released": ["hd51"]}, "machines": {"hd51": 1}}'])
+def test_a_rollback_goes_on_beside_a_damaged_state(tmp_path, monkeypatch,
+                                                   text):
+    lr, _ = _open_release(tmp_path, monkeypatch)
+    path = lr.cfg.state_dir / f"{ID2}.json"
+    path.write_text(text)
+    [warning] = _rolled_back(lr, ID3, ID1)
+    assert ID2 in warning
+    assert path.read_text() == text
+
+
+def test_a_rollback_leaves_the_state_of_a_finished_release_alone(tmp_path,
+                                                                 monkeypatch):
+    lr, _ = _open_release(tmp_path, monkeypatch)
+    finish_release(lr.cfg, ID2)
+    state = _state(lr, ID2)
+    assert _rolled_back(lr, ID3, ID1) == []
+    assert _state(lr, ID2) == state
+
+
+@pytest.mark.parametrize("kw", [{"packages_only": True}, {"dry_run": True}],
+                         ids=["packages", "dry run"])
+def test_a_run_without_a_release_has_nothing_to_finish(tmp_path, monkeypatch,
+                                                       kw):
+    lr = LineRun(tmp_path, monkeypatch)
+    github = _on_github(lr, monkeypatch)
+    assert lr.run(ID1, **kw) == 0
+    _nothing_done(lr, github, "kein Image-Release vorbereitet")
+
+
+@pytest.mark.parametrize("change", [
+    lambda release: release.pop("held"),
+    lambda release: release.update(platform="wrynose")],
+    ids=["less", "more"])
+def test_a_release_prepared_by_another_version_is_refused(tmp_path,
+                                                          monkeypatch, change):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    release = _state(lr)["release"]
+    change(release)
+    BuildState(lr.cfg.state_dir, ID1).set("release", release)
+    _nothing_done(lr, github, "anderen Fassung der Automatik")
+
+
+def test_an_unknown_run_has_nothing_to_finish(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    _nothing_done(lr, _on_github(lr, monkeypatch), "unbekannt")
+    assert not (lr.cfg.state_dir / f"{ID1}.json").exists()
+
+
+def test_a_missing_archive_copy_is_made_later(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch)
+    github = _on_github(lr, monkeypatch)
+    with monkeypatch.context() as patch:
+        _archive_fails(patch)
+        assert lr.run(ID1) == 0
+        assert _archived(lr) == {}
+        _nothing_done(lr, github, "No space left on device")
+    calls = len(github.calls)
+    assert "archiviert" in finish_release(lr.cfg, ID1)
+    assert len(github.calls) == calls, "GitHub was asked for a local copy"
+    assert _archived(lr).keys() >= {
+        *github.only_release().assets, "packages-hd51.txt",
+        "sections-hd51.txt", "tuxbox-image-hd51.tuxbox.manifest"}
+    # The entry of the release itself says so, not one beside it.
+    [phase] = [p for p in _state(lr)["phases"] if p["phase"] == "publish"]
+    assert phase["tag"] in phase["url"] and phase["archive_error"] == ""
+    assert release_gap(_state(lr)) == ""
+    assert "nichts offen" in finish_release(lr.cfg, ID1)
+
+
+def test_a_release_finished_without_its_archive_copy_says_so(tmp_path,
+                                                             monkeypatch):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    with monkeypatch.context() as patch:
+        _archive_fails(patch)
+        with pytest.raises(RuntimeError, match=r"(?s)releases/tag/v4\.0\.35"
+                                               r"\.501-2026\.11.*No space"):
+            finish_release(lr.cfg, ID1)
+    assert not github.only_release().draft
+    state = _state(lr)
+    assert release_gap(state) == "archive"
+    assert deadman_message(state, date(2026, 11, 20)) is None
+    finish_release(lr.cfg, ID1)
+    assert _archived(lr) and release_gap(_state(lr)) == ""
 
 
 # --- text that becomes public ---------------------------------------------------

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -19,7 +20,7 @@ from .build import (RECIPE, build_machine, clean_recipes, cleanup_tmpdir,
                     container_name, free_gb, keep_mirrored_objects,
                     remove_container)
 from .collect import (MachineArtifacts, archive_release, collect_machine,
-                      scan_build_log, write_release_manifest,
+                      scan_build_log, stored_release, write_release_manifest,
                       write_sha256sums)
 from .config import Config, Machine, update_manifest_name
 from .feed import (collect_feed, drop_unsafe_leftovers, feed_config_problem,
@@ -39,16 +40,17 @@ from .feedpublish import (GenerationExists, RecordUnreadable,
                           verify_pointer_online)
 from .feedstore import Feed, FeedStore, Pending
 from .notes import (Baseline, fetch_appimage, find_baseline, package_diff,
-                    read_package_list, render_notes, source_url,
-                    write_package_list, write_package_sections)
+                    read_package_list, read_sections_file, render_notes,
+                    source_url, write_package_list, write_package_sections)
 from .notify import (issue_fingerprint, log_excerpt, mail_subject,
                      mask_credentials, open_issue, send_mail)
 from .prdb import backup_pr_database
 from .publish import (foreign_machines, goes_out_as_prerelease,
                       lookup_release, publish, published_releases,
                       release_tag)
-from .state import (BuildState, acquire_lock, is_build_id, new_build_id,
-                    run_mode, update_run)
+from .state import (WITHDRAWN, BuildState, acquire_lock, finish_command,
+                    is_build_id, new_build_id, release_gap, run_mode,
+                    update_run)
 
 #: Phases in the order they run. Verification is not a phase of its own:
 #: deploy-info refuses missing images or manifests and select_assets refuses
@@ -71,6 +73,9 @@ KEEP_PACKAGE_RUNS = 3
 MAIL_CHANGES = 40
 #: Marks the artefact directory of a rollback; it stays after a failure.
 ROLLBACK_STAGE = "rollback-stage"
+#: What mail and command say of a release that went out as a prerelease.
+PRERELEASE_LINE = ("Vorabversion: ja (latest bleibt beim vorigen Release, bis "
+                   "sie von Hand freigegeben wird)")
 
 
 #: Set in the environment of a run that replaced itself because its update
@@ -422,7 +427,6 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
     # The feed is staged beside the images and leaves once it is online.
     feed_dir = cfg.artifacts_dir / build_id / "feed"
     built, failed, results = [], list(stuck), []
-    packages_by_machine: dict[str, dict[str, str]] = {}
     # Machines whose feed could not be staged: they fail on their own.
     staging: dict[str, str] = {}
 
@@ -472,15 +476,13 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         # a log scan.
         report, criticals = scan_build_log(cfg, machine, artefact_dir)
 
-        packages = read_package_list(result.package_manifest) \
-            if result.package_manifest else {}
+        packages = _image_packages(result)
         if packages:
             write_package_list(packages, artefact_dir, machine.machine)
             write_package_sections(
                 {name: result.package_sections[name] for name in packages
                  if name in result.package_sections},
                 artefact_dir, machine.machine)
-        packages_by_machine[machine.machine] = packages
 
         built.append(machine)
         results.append(result)
@@ -582,76 +584,36 @@ def _run_phases(cfg: Config, today: date, state: BuildState,
         assets.append(write_sha256sums(assets, artefact_dir))
     version = ok_results[0].image_version if ok_results else "0.0.0.0"
     tag = release_tag(version, today) if ok_results else f"dry-{today:%Y.%m}"
-
-    # One lookup decides whether the release exists and what it holds. A
-    # lookup that failed, or a published release with images of a machine
-    # this run does not release, leaves the release as it is; the feeds of
-    # this run are online already.
-    release = None if dry_run else lookup_release(cfg, tag)
-    if release is not None and release.state == "unknown":
-        return _leave_release(
-            cfg, state, run_dir, build_id, tag, feed_status, cleanup,
-            unreported, keep_draft,
-            f"das Release {tag} liess sich nicht abfragen ({release.error})",
-            release_open=True, release_lookup_failed=release.error)
-    kept_for = (foreign_machines(cfg, release,
-                                 [r.machine for r in ok_results])
-                if release is not None else [])
-    if kept_for:
-        return _leave_release(
-            cfg, state, run_dir, build_id, tag, feed_status, cleanup,
-            unreported, keep_draft,
-            f"das veroeffentlichte Release {tag} enthaelt Images von "
-            f"{', '.join(kept_for)}, die dieser Lauf nicht veroeffentlicht",
-            release_kept_for=kept_for)
-    baselines, baseline_state = _notes_baselines(cfg, ok_results, tag,
-                                                 dry_run)
-    diffs: dict[str, dict] = {}
-    sections: dict[str, dict[str, str]] = {}
-    for result in ok_results:
-        baseline = (baselines or {}).get(result.machine)
-        if baseline is None or baseline.reason:
-            continue
-        diffs[result.machine] = package_diff(
-            baseline.packages, packages_by_machine.get(result.machine, {}))
-        # Removed packages are usually gone from this month's feed as well.
-        sections[result.machine] = {**baseline.sections,
-                                    **result.package_sections}
-    notes = render_notes(ok_results, tag, diffs,
-                         failed=build_failed, held=held,
-                         feed_failed=feed_failed,
-                         appimage=fetch_appimage(cfg.appimage_repo, cfg.token),
-                         source=source_url(cfg.repo, commit) if commit else "",
-                         sections=sections,
-                         release_repo=cfg.publish_repo,
-                         labels={m.machine: m.display_name for m in cfg.machines},
-                         feed=f"{cfg.feed_base_url.rstrip('/')}/{cfg.feed_line}/"
-                         if ok_results else "",
-                         baselines=baselines,
-                         online_flash=bool(ok_results))
-    url = publish(cfg, tag, notes, assets, commit, dry_run=dry_run,
-                  keep_draft=keep_draft, release=release)
-    archive_error = ""
-    if ok_results and not dry_run:
-        archive_error = _archive(cfg, build_id, _published_files(
-            artefact_dir, ok_results, assets))
+    prepared = PreparedRelease(
+        tag=tag, commit=commit, keep_draft=keep_draft,
+        released=[r.machine for r in ok_results], failed=build_failed,
+        held=held, feed_failed=feed_failed)
+    if not dry_run:
+        # From here on finish_release can do the rest without a build.
+        state.set("release", asdict(prepared))
+    # The feeds of this run are online already, whatever becomes of it.
+    release = _release_images(cfg, build_id, prepared, ok_results, assets,
+                              dry_run)
+    if release.left:
+        return _leave_release(cfg, state, run_dir, build_id, tag, feed_status,
+                              cleanup, unreported, keep_draft, release)
+    url = release.url
+    archive_error = release.record.get("archive_error", "")
+    if archive_error:
+        print(f"Archivieren fehlgeschlagen: {archive_error}", file=sys.stderr)
     _note_cleanup(run_dir, cleanup)
     state.finish("publish", "ok", tag=tag, url=url, feed=feed_status,
-                 **baseline_state, **_cleanup_state(cleanup),
-                 **({"archive_error": archive_error} if archive_error else {}))
+                 **release.record, **_cleanup_state(cleanup))
 
     state.start("finish")
     summary = (f"Lauf {build_id}\nTag: {tag}\nRelease: {url}\n"
-               + ("Vorabversion: ja (latest bleibt beim vorigen Release, "
-                  "bis sie von Hand freigegeben wird)\n"
-                  if not dry_run and not keep_draft and release is not None
-                  and goes_out_as_prerelease(cfg, release) else "")
+               + (f"{PRERELEASE_LINE}\n" if release.prerelease else "")
                + f"Gebaut: {[m.machine for m in built]}\n"
                f"Fehlgeschlagen: {build_failed}\n")
     if feeds:
         summary += f"\n{_feed_summary(state)}\n"
-    extra_lines = (_archive_lines(archive_error) + _cleanup_lines(cleanup) +
-                   _unreported_lines(unreported))
+    extra_lines = (_archive_lines(build_id, archive_error) +
+                   _cleanup_lines(cleanup) + _unreported_lines(unreported))
     if extra_lines:
         summary += "\n".join(extra_lines) + "\n"
     _report_mail(cfg, state, mail_subject(f"Monatsbuild {tag}"), summary)
@@ -670,23 +632,24 @@ def _notices_failed(state: BuildState, unreported: list[str]) -> bool:
 def _leave_release(cfg: Config, state: BuildState, run_dir: Path,
                    build_id: str, tag: str, feed_status: dict,
                    cleanup: list[str], unreported: list[str],
-                   keep_draft: bool, why: str, release_open: bool = False,
-                   **kept) -> int:
+                   keep_draft: bool, release: ImageRelease) -> int:
     """End a run that leaves the release of tag as it is, and say why.
 
-    release_open says that nobody knows whether the month has its image
-    release: the finish phase then records "release-open", which the
-    dead man's switch does not count as a finished month.
+    When nobody knows whether the month has its image release, the finish
+    phase records "release-open", which the dead man's switch does not
+    count as a finished month.
     """
     _note_cleanup(run_dir, cleanup)
-    state.finish("publish", "kept", tag=tag, feed=feed_status, **kept,
-                 **_cleanup_state(cleanup))
+    state.finish("publish", "kept", tag=tag, feed=feed_status,
+                 **release.record, **_cleanup_state(cleanup))
+    release_open = bool(release_gap(state.read()))
     state.start("finish")
-    lines = [f"Lauf {build_id}: {why}. Es bleibt unveraendert; die "
+    lines = [f"Lauf {build_id}: {release.left}. Es bleibt unveraendert; die "
              f"Paketfeeds sind veroeffentlicht."]
     if release_open:
-        lines.append("Das Image-Release des Monats ist damit noch offen; den "
-                     "Lauf wiederholen, sobald GitHub antwortet.")
+        lines.append(f"Das Image-Release des Monats ist damit noch offen. "
+                     f"Sobald GitHub antwortet, ohne neuen Bau fertigstellen:"
+                     f"\n\n    {finish_command(build_id)}")
     _report_mail(cfg, state,
                  mail_subject(f"Monatsbuild {tag} nicht aktualisiert"),
                  "\n".join([*lines, "", _feed_summary(state),
@@ -696,6 +659,202 @@ def _leave_release(cfg: Config, state: BuildState, run_dir: Path,
         SHUTDOWN_MARKER.touch()
     state.finish("finish", "release-open" if release_open else "ok")
     return 2
+
+
+# --- the image release --------------------------------------------------------
+
+@dataclass
+class PreparedRelease:
+    """The image release a run is about to make; its state keeps this.
+
+    With the files in the run's artefact directory it is all that is
+    needed to make the release: the machines whose image is in it, and
+    those the notes name as missing, by reason.
+    """
+    tag: str
+    commit: str
+    keep_draft: bool
+    released: list[str]
+    failed: list[str]
+    held: list[str]
+    feed_failed: list[str]
+
+
+@dataclass
+class ImageRelease:
+    """What an attempt at the image release of a run came to."""
+    #: Its page; for a draft or a dry run a description instead.
+    url: str = ""
+    #: Why it was left as it is; "" when it was made.
+    left: str = ""
+    prerelease: bool = False
+    #: What the publish phase of the run's state says about it.
+    record: dict = field(default_factory=dict)
+
+
+def _image_packages(result: MachineArtifacts) -> dict[str, str]:
+    return (read_package_list(result.package_manifest)
+            if result.package_manifest else {})
+
+
+def _release_images(cfg: Config, build_id: str, prepared: PreparedRelease,
+                    results: list[MachineArtifacts], assets: list[Path],
+                    dry_run: bool = False) -> ImageRelease:
+    """Publish assets, the images of results, as prepared, and archive them.
+
+    One lookup decides whether the release exists and what it holds. A
+    lookup that failed, or a published release with images of a machine
+    this one does not have, leaves the release as it is.
+    """
+    tag = prepared.tag
+    release = None if dry_run else lookup_release(cfg, tag)
+    if release is not None and release.state == "unknown":
+        return ImageRelease(
+            left=f"das Release {tag} liess sich nicht abfragen "
+                 f"({release.error})",
+            record={"release_lookup_failed": release.error})
+    kept_for = (foreign_machines(cfg, release, prepared.released)
+                if release is not None else [])
+    if kept_for:
+        return ImageRelease(
+            left=f"das veroeffentlichte Release {tag} enthaelt Images von "
+                 f"{', '.join(kept_for)}, die dieser Lauf nicht "
+                 f"veroeffentlicht",
+            record={"release_kept_for": kept_for})
+    baselines, record = _notes_baselines(cfg, results, tag, dry_run)
+    diffs: dict[str, dict] = {}
+    sections: dict[str, dict[str, str]] = {}
+    for result in results:
+        baseline = (baselines or {}).get(result.machine)
+        if baseline is None or baseline.reason:
+            continue
+        diffs[result.machine] = package_diff(baseline.packages,
+                                             _image_packages(result))
+        # Removed packages are usually gone from this month's feed as well.
+        sections[result.machine] = {**baseline.sections,
+                                    **result.package_sections}
+    notes = render_notes(results, tag, diffs,
+                         failed=prepared.failed, held=prepared.held,
+                         feed_failed=prepared.feed_failed,
+                         appimage=fetch_appimage(cfg.appimage_repo, cfg.token),
+                         source=source_url(cfg.repo, prepared.commit)
+                         if prepared.commit else "",
+                         sections=sections,
+                         release_repo=cfg.publish_repo,
+                         labels={m.machine: m.display_name for m in cfg.machines},
+                         feed=f"{cfg.feed_base_url.rstrip('/')}/{cfg.feed_line}/"
+                         if results else "",
+                         baselines=baselines,
+                         online_flash=bool(results))
+    url = publish(cfg, tag, notes, assets, prepared.commit, dry_run=dry_run,
+                  keep_draft=prepared.keep_draft, release=release)
+    if results and not dry_run:
+        error = _archive(cfg, build_id, results, assets)
+        if error:
+            record["archive_error"] = error
+    return ImageRelease(url, record=record, prerelease=(
+        release is not None and not prepared.keep_draft and
+        goes_out_as_prerelease(cfg, release)))
+
+
+def finish_release(cfg: Config, run: str) -> str:
+    """Do what run left open of its image release, without a build.
+
+    That is the release run prepared, made here from the files in its
+    artefact directory exactly as the run makes it, or only its copy in
+    the archive (release_gap). The run's state then says that the month
+    is finished. Returns what was done; when something stays open, the
+    exception says why and the next call goes on from there. The caller
+    holds the run lock.
+
+    A published release with images of a machine run does not release is
+    left as it is, which is an exception as well, but nothing stays open:
+    the month has that release.
+
+    A release is refused when a later run prepared one, whose images it
+    would replace with older ones, and when the line of one of its
+    machines went back to a generation before the image's packages: the
+    image has what was taken back, whatever the line serves by now.
+    """
+    path = cfg.state_dir / f"{run}.json"
+    if not path.is_file():
+        raise RuntimeError(f"Lauf {run} ist unbekannt: {path} fehlt")
+    state = BuildState(cfg.state_dir, run)
+    state.end()
+    recorded = state.read()
+    if "release" not in recorded:
+        raise RuntimeError(f"Lauf {run} hat kein Image-Release vorbereitet; "
+                           f"dafuer braucht es einen neuen Lauf")
+    try:
+        prepared = PreparedRelease(**recorded["release"])
+    except TypeError as exc:
+        raise RuntimeError(f"Lauf {run} hat sein Image-Release mit einer "
+                           f"anderen Fassung der Automatik vorbereitet; "
+                           f"dafuer braucht es einen neuen Lauf") from exc
+    gap = release_gap(recorded)
+    if not gap:
+        return f"Am Release {prepared.tag} des Laufs {run} ist nichts offen"
+    if gap != "archive":
+        _refuse_outdated(cfg, run, prepared, recorded["machines"])
+    images = cfg.artifacts_dir / run / "images"
+    results, assets = stored_release(images, prepared.released)
+    if gap == "archive":
+        error = _archive(cfg, run, results, assets)
+        if error:
+            raise RuntimeError(f"Release {prepared.tag} liess sich nicht "
+                               f"archivieren: {error}")
+        state.finish("publish", "ok", was="ok", archive_error="")
+        return f"Release {prepared.tag} archiviert"
+    for result in results:
+        result.package_sections = read_sections_file(
+            images / f"sections-{result.machine}.txt")
+    print(f"Release {prepared.tag} des Laufs {run} wird fertiggestellt "
+          f"({len(assets)} Dateien, das kann dauern)", flush=True)
+    release = _release_images(cfg, run, prepared, results, assets)
+    if release.left:
+        if "release_kept_for" in release.record:
+            # Nothing is open any more, as when the run itself leaves it.
+            state.finish("publish", "kept", tag=prepared.tag,
+                         **release.record)
+            state.finish("finish", "ok")
+        raise RuntimeError(f"Nichts geaendert: {release.left}")
+    state.finish("publish", "ok", tag=prepared.tag, url=release.url,
+                 **release.record)
+    state.finish("finish", "ok")
+    done = f"Release des Laufs {run} fertig: {release.url}"
+    if release.prerelease:
+        done += f"\n{PRERELEASE_LINE}"
+    if error := release.record.get("archive_error"):
+        raise RuntimeError(f"{done}\nEs liess sich nicht archivieren: {error}")
+    return done
+
+
+def _refuse_outdated(cfg: Config, run: str, prepared: PreparedRelease,
+                     machines: dict[str, dict]) -> None:
+    """RuntimeError when the images of run are no longer the ones to release.
+
+    machines is what the state of run says of them. A rollback leaves its
+    mark there (_withdraw_images); the hold it sets counts as well, for a
+    mark that could not be written.
+    """
+    for later, data in _later_runs(cfg, run):
+        if data is None:
+            raise RuntimeError(f"{cfg.state_dir / later}.json ist nicht "
+                               f"lesbar; dieser spaetere Lauf hat vielleicht "
+                               f"selbst ein Image-Release vorbereitet")
+        if "release" in data:
+            raise RuntimeError(f"Der spaetere Lauf {later} hat selbst ein "
+                               f"Image-Release vorbereitet; das des Laufs "
+                               f"{run} wuerde es durch aeltere Images ersetzen")
+    for machine in prepared.released:
+        held = FeedStore(cfg.feed_state_dir / machine).rollback()
+        generation = (machines[machine].get("rolled_back") or
+                      (held if held < machines[machine]["generation"] else ""))
+        if generation:
+            raise RuntimeError(f"Der Feed von {machine} wurde auf "
+                               f"{generation} zurueckgedreht; das Image des "
+                               f"Laufs {run} hat die zurueckgenommenen "
+                               f"Pakete, es braucht einen neuen Lauf")
 
 
 # --- the package feed ---------------------------------------------------------
@@ -1414,6 +1573,19 @@ def renumber_held(cfg: Config, machine: str, run: str,
     return names, True
 
 
+def _later_runs(cfg: Config, run: str) -> Iterator[tuple[str, dict | None]]:
+    """The build id and the state of every run after run, in no order; None
+    for a state that cannot be read."""
+    for path in cfg.state_dir.glob("*.json"):
+        if not is_build_id(path.stem) or path.stem <= run:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        yield path.stem, data if isinstance(data, dict) else None
+
+
 def _newer_feed_result(cfg: Config, machine: str, run: str) -> str:
     """The newest run after run that recorded a feed result for machine.
 
@@ -1421,15 +1593,8 @@ def _newer_feed_result(cfg: Config, machine: str, run: str) -> str:
     one, since it may record a result.
     """
     newest = ""
-    for path in cfg.state_dir.glob("*.json"):
-        build_id = path.stem
-        if not is_build_id(build_id) or build_id <= run:
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = None
-        machines = data.get("machines") if isinstance(data, dict) else None
+    for build_id, data in _later_runs(cfg, run):
+        machines = data.get("machines") if data else None
         if isinstance(machines, dict):
             entry = machines.get(machine)
             if not (isinstance(entry, dict) and "feed" in entry):
@@ -1553,6 +1718,37 @@ def _line_serves(cfg: Config, machine: str, build_id: str) -> bool:
     return line is not None and line["generation"] == build_id
 
 
+def _withdraw_images(cfg: Config, machine: str, generation: str,
+                     warn=None) -> None:
+    """Mark the open image releases that a rollback of machine overtakes.
+
+    Those are the releases still open (release_gap) whose image of machine
+    was built with a generation after the one the line goes back to; their
+    run's state gets it as rolled_back. The hold ends with the next
+    approved feed, the mark stays. Each release marked and each state that
+    cannot be read or written goes to warn as one line of text.
+    """
+    for run, data in _later_runs(cfg, generation):
+        try:
+            if data is None:
+                raise ValueError("nicht lesbar")
+            if (release_gap(data) == "release"
+                    and machine in data["release"]["released"]
+                    and data["machines"][machine]["generation"] > generation):
+                update_run(cfg.state_dir, run, machine,
+                           rolled_back=generation)
+                if warn is not None:
+                    warn(f"Warnung: das offene Release "
+                         f"{data['release']['tag']} des Laufs {run} "
+                         f"{WITHDRAWN}")
+        except (AttributeError, KeyError, TypeError, ValueError,
+                OSError) as exc:
+            if warn is not None:
+                warn(f"Warnung: im Zustand des Laufs {run} liess sich die "
+                     f"Rueckdrehung nicht vermerken ({exc}); sein Image fuer "
+                     f"{machine} nicht mehr veroeffentlichen")
+
+
 def rollback_feed(cfg: Config, machine: str, generation: str,
                   today: date, warn=None) -> str:
     """Publish the recorded generation of machine again as a new generation.
@@ -1566,18 +1762,20 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     Holds the next release of machine until a held build is approved and
     returns the new build id. The hold is set before anything is
     published: a switch can take effect on the server and still report a
-    failure, so the hold stays whatever happens after it. The tree is
-    removed once the pointer is switched and kept for diagnosis after a
-    failure, marked by ROLLBACK_STAGE so housekeeping
-    finds it. A rollback is the repair of a broken line: wherever it reads
-    a record of the line that is missing, unusable or cannot be read (an
-    interrupted read apart), it goes on with what the store holds, and
-    each such record is passed to warn once as one line of text. An open
-    approval is resolved first (_resolve_approval, as a rollback); one
-    still recorded after the rollback is obsolete and removed. A
-    generation whose packages name another update address or hold the
-    build host's image server key is refused before anything is
-    published; superseded packages that would fail these checks stay out.
+    failure, so the hold stays whatever happens after it, and so do the
+    marks in the image releases it overtakes, each of which warn is told
+    of (_withdraw_images). The tree is removed once the pointer is
+    switched and kept for diagnosis after a failure, marked by
+    ROLLBACK_STAGE so housekeeping finds it. A rollback is the repair of a
+    broken line: wherever it reads a record of the line that is missing,
+    unusable or cannot be read (an interrupted read apart), it goes on
+    with what the store holds, and each such record is passed to warn once
+    as one line of text. An open approval is resolved first
+    (_resolve_approval, as a rollback); one still recorded after the
+    rollback is obsolete and removed. A generation whose packages name
+    another update address or hold the build host's image server key is
+    refused before anything is published; superseded packages that would
+    fail these checks stay out.
     """
     store = FeedStore(cfg.feed_state_dir / machine)
     if store.generation_indexes(generation) is None:
@@ -1613,6 +1811,7 @@ def rollback_feed(cfg: Config, machine: str, generation: str,
     _drop_unsafe(cfg, machine, source,
                  store.stage(source, feed, today, cfg.feed_keep_days), secret)
     store.set_rollback(generation)
+    _withdraw_images(cfg, machine, generation, warn)
     _publish_generation(cfg, machine, build_id, source, feed,
                         today, store, table, kernel_digest="",
                         rollback=generation, lacks=lacks)
@@ -1791,12 +1990,12 @@ def _feed_line(machine: str, entry: dict) -> str:
     return line
 
 
-def _archive_lines(error: str) -> list[str]:
+def _archive_lines(build_id: str, error: str) -> list[str]:
     """Mail lines for a release that could not be archived."""
     if not error:
         return []
     return ["", "Archivieren fehlgeschlagen (das Release bleibt, wie es ist):",
-            f"  {error}"]
+            f"  {error}", "Nachholen:", "", f"    {finish_command(build_id)}"]
 
 
 def _cleanup_lines(cleanup: list[str]) -> list[str]:
@@ -1914,17 +2113,19 @@ def _published_files(artefact_dir: Path, ok_results: list[MachineArtifacts],
     return files
 
 
-def _archive(cfg: Config, build_id: str, files: list[Path]) -> str:
-    """Archive files of a release that is out; return what went wrong.
+def _archive(cfg: Config, build_id: str, results: list[MachineArtifacts],
+             assets: list[Path]) -> str:
+    """Archive a release that is out; return what went wrong, else "".
 
     A failed copy is reported, never raised: it does not undo the release.
     The files are still where they were built, and find_baseline reads the
     package lists there.
     """
+    images = cfg.artifacts_dir / build_id / "images"
     try:
-        archive_release(cfg, build_id, files)
+        archive_release(cfg, build_id,
+                        _published_files(images, results, assets))
     except OSError as exc:
-        print(f"Archivieren fehlgeschlagen: {exc}", file=sys.stderr)
         return str(exc)
     return ""
 
@@ -2052,7 +2253,13 @@ def run(cfg: Config, today: date, dry_run: bool = False,
                                                encoding="utf-8")
             error = mask_credentials(str(exc))
             state.fail_running(error)
-            _report_mail(cfg, state, mail_subject(f"{kind} abgebrochen"),
-                         f"Lauf {build_id} brach ab:\n\n{error}\n\n"
-                         f"Vollstaendiger Traceback: {run_dir / 'error.log'}")
+            body = (f"Lauf {build_id} brach ab:\n\n{error}\n\n"
+                    f"Vollstaendiger Traceback: {run_dir / 'error.log'}")
+            recorded = state.read()
+            if release_gap(recorded) == "release":
+                body += (f"\n\nGebaut ist er; nur das Release "
+                         f"{recorded['release']['tag']} ist nicht fertig. Ohne "
+                         f"neuen Bau fertigstellen:\n\n"
+                         f"    {finish_command(build_id)}\n")
+            _report_mail(cfg, state, mail_subject(f"{kind} abgebrochen"), body)
             return 1

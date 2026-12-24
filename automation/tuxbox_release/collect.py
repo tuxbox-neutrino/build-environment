@@ -170,6 +170,45 @@ def write_sha256sums(files: list[Path], dest: Path) -> Path:
     return target
 
 
+def stored_release(directory: Path, machines: list[str]
+                   ) -> tuple[list[MachineArtifacts], list[Path]]:
+    """What a run prepared for its release, read back from directory.
+
+    The artefacts of machines, without package_sections and deploy_ipk,
+    and the files of the release in the order a run hands them over. A
+    file that is not the one SHA256SUMS lists raises RuntimeError.
+    """
+    sums = directory / "SHA256SUMS"
+    intact = set()
+    if sums.is_file():
+        for line in sums.read_text(encoding="utf-8").splitlines():
+            digest, _, name = line.partition("  ")
+            path = directory / name
+            if path.is_file() and _digest(path, "sha256") == digest:
+                intact.add(name)
+
+    def checked(name: str) -> Path:
+        if name not in intact:
+            raise RuntimeError(f"{directory / name} fehlt oder ist nicht die "
+                               f"Datei, die SHA256SUMS nennt")
+        return directory / name
+
+    results, manifests = [], []
+    for machine in machines:
+        path = checked(update_manifest_name(machine))
+        manifests.append(path)
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        packages = directory / f"{manifest['image_name']}.tuxbox.manifest"
+        results.append(MachineArtifacts(
+            machine=machine,
+            image_version=manifest["image_version"],
+            assets=[checked(entry["name"]) for entry in manifest["files"]],
+            manifest=manifest,
+            package_manifest=packages if packages.exists() else None))
+    return results, [*(asset for result in results for asset in result.assets),
+                     *manifests, sums]
+
+
 def collect_machine(cfg: Config, machine: Machine, dest: Path) -> MachineArtifacts:
     """Copy one machine's release artefacts into the run's artefact dir."""
     info = deploy_info(cfg, machine)

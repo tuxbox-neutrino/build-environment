@@ -148,8 +148,8 @@ def test_the_script_is_executable_and_lists_its_commands():
     assert os.access(SCRIPT, os.X_OK)
     result = subprocess.run([sys.executable, str(SCRIPT), "--help"],
                             capture_output=True, text=True, check=True)
-    for command in ("run", "status", "deadman", "approve", "renumber",
-                    "feed-rollback"):
+    for command in ("run", "status", "deadman", "publish", "approve",
+                    "renumber", "feed-rollback"):
         assert command in result.stdout
 
 
@@ -228,6 +228,27 @@ def test_the_existing_call_forms_reach_their_command(
     assert reached == [("config", env, secrets), expected]
 
 
+@pytest.mark.parametrize("option", ["--dry-run", "--keep-draft"])
+@pytest.mark.parametrize("argv", [
+    ["publish", "--run", ID1],
+    ["approve", "--machine", "hd51", "--run", ID1, "--fingerprint", "a" * 12],
+    ["renumber", "--machine", "hd51", "--run", ID1],
+    ["feed-rollback", "--machine", "hd51", "--generation", ID1],
+    ["status"], ["deadman"]], ids=lambda argv: argv[0])
+def test_only_a_run_takes_the_options_that_hold_it_back(cli, monkeypatch,
+                                                        capsys, argv, option):
+    # Taken and ignored, they would let the command change what they promise
+    # to spare.
+    def reached(*args, **kw):
+        raise AssertionError("the command was carried out")
+    monkeypatch.setattr(cli, "load_config", reached)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main([option, *argv])
+    assert stopped.value.code == 2
+    assert f"{option} belongs to run, not to {argv[0]}" in (
+        capsys.readouterr().err)
+
+
 def test_deadman_names_a_mail_it_could_not_send(tmp_path, cli, monkeypatch,
                                                 capsys):
     env = _env(tmp_path)
@@ -242,6 +263,141 @@ def test_deadman_names_a_mail_it_could_not_send(tmp_path, cli, monkeypatch,
     assert captured.out == "Monatsbuild fehlt\n"
     assert captured.err == ("Mail liess sich nicht senden: msmtp endete mit "
                             "75: cannot connect\n")
+
+
+# --- publish -------------------------------------------------------------------
+
+def _publish(cli, env: Path, run: str = ID1) -> int:
+    return cli.main(["publish", "--env", str(env), "--run", run])
+
+
+def _secrets(tmp_path: Path) -> Path:
+    return _env(tmp_path, GH_TOKEN="test-token",
+                TUXBOX_MAIL_TO="ops@example.org")
+
+
+def test_publish_help_names_its_options():
+    result = subprocess.run([sys.executable, str(SCRIPT), "publish", "--help"],
+                            capture_output=True, text=True, check=True)
+    for option in ("--run", "--env"):
+        assert option in result.stdout
+
+
+def test_publish_finishes_the_run_under_the_lock(tmp_path, cli, signals,
+                                                 monkeypatch, capsys):
+    env = _secrets(tmp_path)
+    calls = []
+
+    def finish(cfg, run):
+        assert cfg.token == "test-token"
+        with pytest.raises(RuntimeError, match="läuft bereits"):
+            with acquire_lock(cfg.state_dir):
+                pass
+        calls.append(run)
+        return "Release fertig"
+    monkeypatch.setattr(cli, "finish_release", finish)
+    assert _publish(cli, env) == 0
+    assert calls == [ID1] and signals == ["installed"]
+    assert capsys.readouterr().out == "Release fertig\n"
+    assert not (_cfg(env).state_dir / "run.lock").exists()
+
+
+@pytest.mark.parametrize("error", [
+    RuntimeError("gh release upload failed: https://bot:geheim@example.org/x"),
+    OSError(5, "Input/output error: https://bot:geheim@example.org/x"),
+    ValueError("https://bot:geheim@example.org/x")],
+    ids=lambda error: type(error).__name__)
+def test_publish_says_why_the_release_stays_open(tmp_path, cli, monkeypatch,
+                                                 capsys, error):
+    env = _secrets(tmp_path)
+
+    def finish(cfg, run):
+        raise error
+    monkeypatch.setattr(cli, "finish_release", finish)
+    assert _publish(cli, env) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "https://***@example.org/x" in captured.err
+    assert "geheim" not in captured.err
+
+
+@pytest.mark.parametrize("run", ["2026-11-01", ID1 + "x", f"../{ID1}", ""])
+def test_publish_refuses_what_is_no_build_id(tmp_path, cli, capsys,
+                                             monkeypatch, run):
+    env = _secrets(tmp_path)
+    monkeypatch.setattr(cli, "finish_release", None)
+    assert _publish(cli, env, run) == 2
+    assert "keine Build-Kennung" in capsys.readouterr().err
+    assert not _cfg(env).state_dir.exists()
+
+
+def test_publish_waits_for_a_running_build(tmp_path, cli, capsys,
+                                           monkeypatch):
+    env = _secrets(tmp_path)
+    monkeypatch.setattr(cli, "finish_release", None)
+    with acquire_lock(_cfg(env).state_dir):
+        assert _publish(cli, env) == 1
+    assert "läuft bereits" in capsys.readouterr().err
+
+
+def test_publish_needs_the_feed_settings(tmp_path, cli, capsys, monkeypatch):
+    # The notes name the feed, and the hold of a rollback lies in its store.
+    env = _env(tmp_path, feed=False, GH_TOKEN="test-token",
+               TUXBOX_MAIL_TO="ops@example.org")
+    monkeypatch.setattr(cli, "finish_release", None)
+    assert _publish(cli, env) == 1
+    assert "TUXBOX_FEED_BASE_URL" in capsys.readouterr().err
+
+
+def test_publish_needs_the_token(tmp_path, cli):
+    with pytest.raises(ValueError, match="GH_TOKEN"):
+        _publish(cli, _env(tmp_path))
+
+
+def _prepared(env: Path, status: str, **extra) -> None:
+    """The image run ID1 prepared a release; a packages run came after it."""
+    state = BuildState(_cfg(env).state_dir, ID1)
+    state.set("release", {"tag": "v4.0.35.501-2026.11"})
+    state.finish("publish", status, **extra)
+    BuildState(_cfg(env).state_dir, ID2, mode="packages").finish("finish",
+                                                                 "ok")
+
+
+@pytest.mark.parametrize("status, extra, what", [
+    ("failed", {}, "ist nicht fertig"),
+    ("ok", {"archive_error": "No space left"}, "ist nicht archiviert")],
+    ids=["release", "archive"])
+def test_status_names_what_the_newest_image_run_left_open(
+        tmp_path, cli, capsys, status, extra, what):
+    env = _env(tmp_path)
+    _prepared(env, status, **extra)
+    assert cli.main(["status", "--env", str(env)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f"Lauf {ID2}"
+    assert lines[-2].startswith("Release v4.0.35.501-2026.11 ")
+    assert what in lines[-2]
+    assert lines[-1] == f"  tuxbox-release publish --run {ID1}"
+
+
+def test_status_asks_for_a_new_run_after_a_rollback(tmp_path, cli, capsys):
+    # The command would refuse the release from now on.
+    env = _env(tmp_path)
+    _prepared(env, "failed")
+    update_run(_cfg(env).state_dir, ID1, "hd51",
+               rolled_back="20261001T060000Z")
+    assert cli.main(["status", "--env", str(env)]) == 0
+    out = capsys.readouterr().out
+    assert "publish --run" not in out
+    said = out.splitlines()[-1]
+    assert said.startswith(f"Release v4.0.35.501-2026.11 des Laufs {ID1} ")
+    assert said.endswith("neuen Monatsbuild")
+
+
+def test_status_says_nothing_of_a_release_that_is_out(tmp_path, cli, capsys):
+    env = _env(tmp_path)
+    _prepared(env, "ok")
+    assert cli.main(["status", "--env", str(env)]) == 0
+    assert "publish --run" not in capsys.readouterr().out
 
 
 # --- approve -------------------------------------------------------------------

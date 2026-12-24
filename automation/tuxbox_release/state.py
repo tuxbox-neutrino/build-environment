@@ -123,6 +123,12 @@ class BuildState:
         data["machines"].setdefault(machine, {}).update(extra)
         self._write(data)
 
+    def set(self, key: str, value) -> None:
+        """Keep value under key of the run."""
+        data = self._read_raw()
+        data[key] = value
+        self._write(data)
+
     def append(self, key: str, text: str, machine: str = "") -> None:
         """Add text to the list key of the run, or of machine's entry."""
         data = self._read_raw()
@@ -154,6 +160,39 @@ def update_run(state_dir: Path, build_id: str, machine: str,
 def run_mode(state: dict) -> str:
     """The kind of run a state describes; files without the key are image runs."""
     return state.get("mode", "image")
+
+
+def release_gap(state: dict) -> str:
+    """What the run of state left open of the image release it prepared.
+
+    "release" when the release is not out, "withdrawn" when it is not and
+    must not go out any more, since a rollback took back packages its
+    images have, "archive" when only its copy in the archive is missing,
+    else "". A run that prepared no release leaves none open, nor does one
+    that left a published release as it is for machines it does not
+    release itself.
+    """
+    if "release" not in state:
+        return ""
+    phase = next((entry for entry in reversed(state.get("phases", []))
+                  if entry.get("phase") == "publish"), {})
+    if phase.get("status") == "ok":
+        return "archive" if phase.get("archive_error") else ""
+    if phase.get("release_kept_for"):
+        return ""
+    return ("withdrawn" if any(entry.get("rolled_back") for entry in
+                               state.get("machines", {}).values())
+            else "release")
+
+
+#: What a message says of a release whose gap is "withdrawn".
+WITHDRAWN = ("hat zurueckgenommene Pakete und geht nicht mehr hinaus; es "
+             "braucht einen neuen Monatsbuild")
+
+
+def finish_command(build_id: str) -> str:
+    """The command that does what release_gap names for run build_id."""
+    return f"tuxbox-release publish --run {build_id}"
 
 
 def last_state(state_dir: Path, mode: str | None = None) -> dict | None:

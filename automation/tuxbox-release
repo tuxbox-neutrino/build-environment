@@ -14,12 +14,13 @@ from tuxbox_release.feed import feed_config_problem, feed_line_problem
 from tuxbox_release.feedguard import APPROVABLE, is_fingerprint
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import (deadman_message, mail_subject,
-                                   send_mail)
-from tuxbox_release.runner import (RESTARTED_ENV, RestartRun,
+                                   mask_credentials, send_mail)
+from tuxbox_release.runner import (RESTARTED_ENV, RestartRun, finish_release,
                                    install_signal_handlers, release_held,
                                    renumber_held, renumber_helps,
                                    restart_failed, rollback_feed, run)
-from tuxbox_release.state import acquire_lock, is_build_id, last_state
+from tuxbox_release.state import (WITHDRAWN, acquire_lock, finish_command,
+                                  is_build_id, last_state, release_gap)
 
 DEFAULT_ENV = "/etc/tuxbox-release.env"
 
@@ -60,6 +61,13 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "deadman", parents=[common],
         help="mail when the monthly build is missing")
+
+    publish = commands.add_parser(
+        "publish", parents=[common],
+        help="finish the image release a run left open, without a build")
+    publish.add_argument("--run", required=True,
+                         help="build id of the run, as its mail and status "
+                              "name it")
 
     approve = commands.add_parser(
         "approve", parents=[common],
@@ -171,6 +179,24 @@ def _feed_store_lines(cfg: Config) -> list[str]:
     return lines
 
 
+def _open_release_lines(cfg: Config) -> list[str]:
+    """What the newest image run left open of its release, and the command,
+    or that the release was withdrawn.
+
+    Shown after a packages run as well, which hides the image run.
+    """
+    state = last_state(cfg.state_dir, mode="image")
+    gap = release_gap(state) if state else ""
+    if not gap:
+        return []
+    release = f"Release {state['release']['tag']} des Laufs {state['build_id']}"
+    if gap == "withdrawn":
+        return [f"{release} {WITHDRAWN}"]
+    what = "nicht fertig" if gap == "release" else "nicht archiviert"
+    return [f"{release} ist {what}, nachholen ohne neuen Bau:",
+            f"  {finish_command(state['build_id'])}"]
+
+
 def _status(cfg: Config) -> int:
     state = last_state(cfg.state_dir)
     if state is None:
@@ -181,6 +207,8 @@ def _status(cfg: Config) -> int:
             print(f"  {phase['phase']:<10} {phase['status']}")
         for machine, info in sorted(state.get("machines", {}).items()):
             print(_machine_line(machine, info, state["build_id"]))
+    for line in _open_release_lines(cfg):
+        print(line)
     stores = _feed_store_lines(cfg)
     if stores:
         print(f"Feed-Linie {cfg.feed_line}")
@@ -188,13 +216,36 @@ def _status(cfg: Config) -> int:
     return 1 if state is None else 0
 
 
+def _no_build_id(run: str) -> str:
+    """Error text when run is not a build id, else ""."""
+    if is_build_id(run):
+        return ""
+    return f"Lauf {run!r} ist keine Build-Kennung wie 20261202T030000Z"
+
+
 def _held_run_problem(cfg: Config, machine: str, run: str) -> str:
     """Error text when machine or the run that held it is wrong, else ""."""
-    problem = _unknown_machine(cfg, machine)
-    if not problem and not is_build_id(run):
-        problem = (f"Lauf {run!r} ist keine Build-Kennung wie "
-                   f"20261202T030000Z")
-    return problem
+    return _unknown_machine(cfg, machine) or _no_build_id(run)
+
+
+def _publish(cfg: Config, run: str) -> int:
+    """Finish the image release run left open, under the run lock."""
+    problem = _no_build_id(run)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    problem = feed_config_problem(cfg)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 1
+    install_signal_handlers()
+    try:
+        with acquire_lock(cfg.state_dir):
+            print(finish_release(cfg, run))
+    except (RuntimeError, OSError, ValueError) as exc:
+        print(mask_credentials(str(exc)), file=sys.stderr)
+        return 1
+    return 0
 
 
 def _approve(cfg: Config, machine: str, run: str, given: str) -> int:
@@ -296,11 +347,21 @@ def _replace_process(executable: str, args: list[str],
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command != "run":
+        # The parser takes them before every command. Ignored, they would
+        # let one that changes something do so all the same.
+        for option, given in (("--dry-run", args.dry_run),
+                              ("--keep-draft", args.keep_draft)):
+            if given:
+                parser.error(f"{option} belongs to run, not to "
+                             f"{args.command}")
 
-    # Only a real run needs the token and the mail address. Every other
-    # command must stay usable before the bot account exists.
-    needs_secrets = args.command == "run" and not args.dry_run
+    # Only a real run and publish need the token. Every other command must
+    # stay usable before the bot account exists.
+    needs_secrets = (args.command == "publish" or
+                     args.command == "run" and not args.dry_run)
     cfg = load_config(Path(args.env), require_secrets=needs_secrets)
 
     if args.command == "run":
@@ -328,6 +389,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     if args.command == "status":
         return _status(cfg)
+    if args.command == "publish":
+        return _publish(cfg, args.run)
     if args.command == "approve":
         return _approve(cfg, args.machine, args.run, args.fingerprint)
     if args.command == "renumber":

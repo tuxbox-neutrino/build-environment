@@ -50,8 +50,8 @@ from .publish import (foreign_machines, goes_out_as_prerelease,
                       release_tag)
 from .retry import CallFailed, RunAborted, retried
 from .state import (WITHDRAWN, BuildState, LockHeld, acquire_lock,
-                    finish_command, is_build_id, new_build_id, release_gap,
-                    run_mode, update_run)
+                    finish_command, is_build_id, left_release_alone,
+                    new_build_id, release_gap, run_mode, update_run)
 
 #: Phases in the order they run. Verification is not a phase of its own:
 #: deploy-info refuses missing images or manifests and select_assets refuses
@@ -799,9 +799,10 @@ def finish_release(cfg: Config, run: str) -> str:
     exception as well, but nothing stays open: the month has that release.
 
     A release is refused when a later run prepared one, whose images it
-    would replace with older ones, and when the line of one of its
-    machines went back to a generation before the image's packages: the
-    image has what was taken back, whatever the line serves by now.
+    would replace with older ones, unless that run only ever left the
+    published release alone. It is refused as well when the line of one of
+    its machines went back to a generation before the image's packages:
+    the image has what was taken back, whatever the line serves by now.
     """
     path = cfg.state_dir / f"{run}.json"
     if not path.is_file():
@@ -840,6 +841,9 @@ def finish_release(cfg: Config, run: str) -> str:
     release = _release_images(cfg, run, prepared, results, assets)
     if release.left:
         if "release_kept_for" in release.record:
+            # What a killed run left open stays an attempt of its own, which
+            # may have uploaded files (left_release_alone).
+            state.fail_running("Der Lauf wurde abgebrochen")
             # Nothing is open any more, as when the run itself leaves it.
             state.finish("publish", "kept", tag=prepared.tag,
                          **release.record)
@@ -865,14 +869,19 @@ def _refuse_outdated(cfg: Config, run: str, prepared: PreparedRelease,
     mark that could not be written.
     """
     for later, data in _later_runs(cfg, run):
-        if data is None:
+        try:
+            if data is None:
+                raise ValueError("no state")
+            if "release" not in data or left_release_alone(data):
+                continue
+        except (AttributeError, TypeError, ValueError) as exc:
             raise RuntimeError(f"{cfg.state_dir / later}.json ist nicht "
                                f"lesbar; dieser spaetere Lauf hat vielleicht "
-                               f"selbst ein Image-Release vorbereitet")
-        if "release" in data:
-            raise RuntimeError(f"Der spaetere Lauf {later} hat selbst ein "
-                               f"Image-Release vorbereitet; das des Laufs "
-                               f"{run} wuerde es durch aeltere Images ersetzen")
+                               f"selbst ein Image-Release vorbereitet"
+                               ) from exc
+        raise RuntimeError(f"Der spaetere Lauf {later} hat selbst ein "
+                           f"Image-Release vorbereitet; das des Laufs "
+                           f"{run} wuerde es durch aeltere Images ersetzen")
     for machine in prepared.released:
         held = FeedStore(cfg.feed_state_dir / machine).rollback()
         generation = (machines[machine].get("rolled_back") or

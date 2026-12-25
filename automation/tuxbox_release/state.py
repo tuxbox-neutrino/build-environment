@@ -162,6 +162,20 @@ def run_mode(state: dict) -> str:
     return state.get("mode", "image")
 
 
+def left_release_alone(state: dict) -> bool:
+    """Whether the run of state only ever left a published release alone.
+
+    Each time it came to publish, the release of its tag was out and stayed
+    as it was, so none of its files is in there. A run that began to upload
+    and left the release alone afterwards does not count: its files are in
+    there when somebody published the draft by hand.
+    """
+    phases = [entry for entry in state.get("phases", [])
+              if entry.get("phase") == "publish"]
+    return bool(phases) and all(entry.get("release_kept_for")
+                                for entry in phases)
+
+
 def release_gap(state: dict) -> str:
     """What the run of state left open of the image release it prepared.
 

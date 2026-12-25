@@ -2697,10 +2697,72 @@ def test_a_later_release_is_not_replaced_by_an_earlier_run(tmp_path,
     finish_release(lr.cfg, ID1)
 
 
-def test_a_later_run_with_an_unreadable_state_may_have_a_release(
-        tmp_path, monkeypatch):
+@pytest.mark.parametrize("candidate", [True, False])
+def test_a_later_run_that_put_nothing_out_is_not_in_the_way(
+        tmp_path, monkeypatch, candidate):
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    github = _on_github(lr, monkeypatch)
+    assert lr.run(ID1) == 0
+    github.fail("upload", "image-hd60", times=ATTEMPTS)
+    assert lr.run(ID2, aborts=True) == 1
+    # Both leave the published release as it is.
+    if not candidate:
+        lr.build_rc["hd60"] = 1
+    assert lr.run(ID3, keep_draft=candidate, aborts=True) == 2
+    assert lr.publish_phase(ID3)["release_kept_for"]
+    finish_release(lr.cfg, ID2)
+    assert len(github.only_release().assets) == 5
+    assert sum(ID2 in name for name in github.only_release().assets) == 2
+
+
+def _stays_in_the_way(lr: LineRun, github: FakeGitHub) -> None:
+    """Somebody publishes the draft ID2 began to fill: that run leaves it
+    alone from then on, and ID1 is refused."""
+    release = github.only_release()
+    assert any(ID2 in name for name in release.assets)
+    release.draft = False
+    before = copy.deepcopy(release)
+    with pytest.raises(RuntimeError, match="Nichts geaendert"):
+        finish_release(lr.cfg, ID2)
+    with pytest.raises(RuntimeError, match=f"Der spaetere Lauf {ID2}"):
+        finish_release(lr.cfg, ID1)
+    assert github.only_release() == before
+
+
+def test_a_later_run_that_began_the_release_stays_in_the_way(tmp_path,
+                                                             monkeypatch):
     lr, github = _refused_run(tmp_path, monkeypatch)
-    (lr.cfg.state_dir / f"{ID2}.json").write_text("{")
+    github.fail("upload", "image-hd60", times=ATTEMPTS)
+    assert lr.run(ID2, keep_draft=True, aborts=True) == 1
+    _stays_in_the_way(lr, github)
+
+
+def test_a_later_run_killed_in_its_upload_stays_in_the_way(tmp_path,
+                                                           monkeypatch):
+    # Nothing closed the phase of that run; finish_release finds it open.
+    lr, github = _refused_run(tmp_path, monkeypatch)
+
+    class Killed(BaseException):
+        pass
+
+    def killed(cmd, **kwargs):
+        if "upload" in cmd and any("image-hd60" in arg for arg in cmd):
+            raise Killed
+        return github.run(cmd, **kwargs)
+    monkeypatch.setattr(publish_mod.subprocess, "run", killed)
+    with pytest.raises(Killed):
+        lr.run(ID2, keep_draft=True)
+    github.install(monkeypatch)
+    assert lr.publish_phase(ID2)["status"] == "running"
+    _stays_in_the_way(lr, github)
+
+
+@pytest.mark.parametrize("text", [
+    "{", '{"release": {}, "phases": [1]}', '{"release": {}, "phases": null}'])
+def test_a_later_run_with_an_unreadable_state_may_have_a_release(
+        tmp_path, monkeypatch, text):
+    lr, github = _refused_run(tmp_path, monkeypatch)
+    (lr.cfg.state_dir / f"{ID2}.json").write_text(text)
     _nothing_done(lr, github, f"{ID2}.json ist nicht lesbar")
 
 

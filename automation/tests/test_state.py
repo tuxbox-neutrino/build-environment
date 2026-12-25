@@ -9,7 +9,8 @@ import pytest
 from tuxbox_release import state as state_module
 from tuxbox_release.state import (LOCK_ATTEMPTS, BuildState, LockHeld,
                                   acquire_lock, is_build_id, last_state,
-                                  new_build_id, release_gap, update_run)
+                                  left_release_alone, new_build_id,
+                                  release_gap, update_run)
 
 
 def test_build_id_is_sortable_utc():
@@ -330,6 +331,23 @@ def test_the_newest_publish_phase_says_what_is_open(tmp_path, phases, gap):
     state.set("release", {"tag": "v4.0.35.501-2026.10"})
     assert release_gap(state.read()) == gap
     assert state.read()["release"] == {"tag": "v4.0.35.501-2026.10"}
+
+
+@pytest.mark.parametrize("phases, alone", [
+    ([], False),
+    ([("kept", {"release_kept_for": ["hd60"]})], True),
+    ([("failed", {"error": "HTTP 408"}),
+      ("kept", {"release_kept_for": ["hd60"]})], False),
+    ([("kept", {"release_lookup_failed": "HTTP 502"})], False),
+    ([("ok", {})], False),
+], ids=["not reached", "left alone", "begun before", "not asked", "out"])
+def test_a_run_that_only_left_a_published_release_alone(tmp_path, phases,
+                                                        alone):
+    state = BuildState(tmp_path, "20261001T060000Z")
+    state.set("release", {"tag": "v4.0.35.501-2026.10"})
+    for status, extra in phases:
+        state.finish("publish", status, was="none", **extra)
+    assert left_release_alone(state.read()) is alone
 
 
 @pytest.mark.parametrize("extra, gap", [

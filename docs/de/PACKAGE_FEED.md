@@ -173,12 +173,15 @@ brauchen sie ebenso.
 
 `--dry-run` geht jede Phase durch, ohne zu bauen oder hochzuladen.
 `--keep-draft` baut und lädt wirklich hoch, lässt das GitHub-Release aber als
-Entwurf stehen; die Feeds gehen trotzdem online. Das Repository plant keine
-Läufe: Starte sie über einen Timer des Build-Hosts oder von Hand. Läufe und die
-Befehle, die etwas ändern, arbeiten nacheinander: Ein Lauf, der beginnt,
-während ein anderer oder ein solcher Befehl arbeitet, baut nichts und schickt
-eine Mail (`Monatsbuild nicht gestartet`, `Paketlauf nicht gestartet`). Starte
-ihn danach neu.
+Entwurf stehen; die Feeds gehen trotzdem online. Ein Release, das unter
+demselben Tag schon veröffentlicht ist, bleibt, wie es ist; die Images des
+Laufs liegen dann nur in `<work_root>/artifacts/<build id>/images/`.
+
+Das Repository plant keine Läufe: Starte sie über einen Timer des Build-Hosts
+oder von Hand. Läufe und die Befehle, die etwas ändern, arbeiten nacheinander:
+Ein Lauf, der beginnt, während ein anderer oder ein solcher Befehl arbeitet,
+baut nichts und schickt eine Mail (`Monatsbuild nicht gestartet`,
+`Paketlauf nicht gestartet`). Starte ihn danach neu.
 
 Eine einzelne gescheiterte Übertragung kostet einen Lauf nicht sein Ergebnis.
 Das `git pull` am Anfang, alles, was der Lauf dem Feed-Server schickt oder ihn
@@ -188,7 +191,8 @@ Sekunden auf zehn Minuten, zusammen knapp zwanzig Minuten; die Ausgabe des
 Laufs nennt sie (`neuer Versuch in 10 s`). Ein Upload, der hängt, wird nach
 einer Stunde aufgegeben, dann dauert es länger. Ein Release, das danach noch
 offen ist, stellst du später ohne neuen Bau fertig, siehe
-[`publish`](#publish-ein-release-fertigstellen-das-ein-lauf-offen-ließ).
+[`publish`](#publish-ein-release-fertigstellen-das-ein-lauf-offen-ließ). Die
+Mail von `tuxbox-release deadman` wird genauso wiederholt.
 
 Die Release-Notes zählen die Paketänderungen jeder Box gegen das neueste auf
 GitHub veröffentlichte Release, das ein Image dieser Box trägt, nicht gegen
@@ -462,17 +466,19 @@ Er nimmt die Dateien, die der Lauf in
 `SHA256SUMS` und erledigt den Rest so, wie der Lauf es getan hätte:
 Release-Notes, Uploads, Veröffentlichen und die Kopie unter
 `TUXBOX_ARCHIVE_ROOT`. Einen Entwurf, den der Lauf begonnen hat, setzt er
-fort; das Release eines Laufs mit `--keep-draft` bleibt ein Entwurf. Gebaut
-wird nichts, und die Feeds bleiben, wie sie sind. Danach gilt der Monat als
-fertig. Scheitert der Befehl, gib ihn noch einmal. Fehlt nur die Kopie unter
-`TUXBOX_ARCHIVE_ROOT`, holt er genau die nach.
+fort; das Release eines Laufs mit `--keep-draft` bleibt ein Entwurf, außer
+jemand hat es inzwischen von Hand veröffentlicht. Gebaut wird nichts, und die
+Feeds bleiben, wie sie sind. Danach gilt der Monat als fertig. Scheitert der
+Befehl, gib ihn noch einmal. Fehlt nur die Kopie unter `TUXBOX_ARCHIVE_ROOT`,
+holt er genau die nach.
 
 Er lehnt den Lauf ab,
 
 - wenn der Lauf endete, bevor es etwas zu veröffentlichen gab; starte dann
   einen neuen Image-Lauf;
 - wenn ein späterer Lauf ein Release vorbereitet hat: Dessen Images sind
-  neuer. Stelle dann jenes fertig;
+  neuer. Stelle dann jenes fertig. Ein späterer Lauf, der das veröffentlichte
+  Release nur gelassen hat, wie es ist, zählt nicht;
 - wenn der Feed einer Maschine des Releases auf eine Generation vor der des
   Images zurückgedreht wurde: Das Image hat die zurückgenommenen Pakete. Starte
   dann einen neuen Image-Lauf;
@@ -482,9 +488,11 @@ Er endet mit `Nichts geaendert:` und dem Grund,
 
 - wenn GitHub nicht sagt, was das Release enthält. Gib den Befehl später noch
   einmal;
-- wenn das Release schon veröffentlicht ist und Images einer Maschine enthält,
-  die dieser Lauf nicht veröffentlicht, etwa nach einem zweiten Lauf im Monat.
-  Der Monat hat dann sein Release, und offen ist nichts mehr.
+- wenn das Release schon veröffentlicht ist und so bleiben muss: Es enthält
+  Images einer Maschine, die dieser Lauf nicht veröffentlicht, etwa nach einem
+  zweiten Lauf im Monat, oder der Lauf hatte `--keep-draft` und das Release
+  enthält Dateien eines anderen Laufs. Der Monat hat dann sein Release, und
+  offen ist nichts mehr.
 
 ## Fälle, die dir begegnen
 
@@ -649,11 +657,16 @@ lesen sie so.
    `TUXBOX_FEED_BASE_URL` und `TUXBOX_FEED_DEST`.
 3. **Einen Kandidatenlauf machen:** `tuxbox-release run --keep-draft`. Er baut
    jede Maschine und bringt die Feeds der Linie online, lässt das
-   GitHub-Release aber als Entwurf stehen.
-4. **Auf einer Box prüfen.** Flashe das Entwurfs-Image auf eine Testbox.
+   GitHub-Release aber als Entwurf stehen. Ist das Release des Monats unter
+   demselben Tag schon veröffentlicht, bleibt es, wie es ist, und es gibt
+   keinen Entwurf; die Mail des Laufs sagt das.
+4. **Auf einer Box prüfen.** Flashe das Entwurfs-Image auf eine Testbox; ohne
+   Entwurf nimmst du es aus `<work_root>/artifacts/<build id>/images/`.
    Prüfe, dass `/etc/opkg/base-feeds.conf` die Linie nennt und dass
    *System aktualisieren* mit `[OK]` endet.
-5. **Veröffentlichen:** den Release-Entwurf auf GitHub veröffentlichen.
+5. **Veröffentlichen:** den Release-Entwurf auf GitHub veröffentlichen. Ohne
+   Entwurf startest du `tuxbox-release run`: Er baut neu und stellt seine
+   Images in das veröffentlichte Release.
 
 Boxen mit einem älteren Monatsimage müssen einmal mit einem Image der Linie
 geflasht werden; sag das ihren Besitzern.

@@ -169,11 +169,15 @@ well.
 
 `--dry-run` walks every phase without building or uploading. `--keep-draft`
 builds and uploads for real but leaves the GitHub release as a draft; the
-feeds go online all the same. The repository does not schedule runs: start
-them from the build host's own timer or by hand. Runs and the commands that
-change something take turns: a run that starts while another one or such a
-command is at work builds nothing and sends a mail (`Monatsbuild nicht
-gestartet`, `Paketlauf nicht gestartet`). Start it again afterwards.
+feeds go online all the same. A release that is published already under the
+same tag stays as it is; the images of the run are then only in
+`<work_root>/artifacts/<build id>/images/`.
+
+The repository does not schedule runs: start them from the build host's own
+timer or by hand. Runs and the commands that change something take turns: a
+run that starts while another one or such a command is at work builds nothing
+and sends a mail (`Monatsbuild nicht gestartet`, `Paketlauf nicht gestartet`).
+Start it again afterwards.
 
 One failed transfer does not cost a run its result. The `git pull` at the
 start, everything the run sends to the feed server or asks it, every step of
@@ -182,7 +186,8 @@ failed. The pauses grow from ten seconds to ten minutes, nearly twenty minutes
 in all; the output of the run names them (`neuer Versuch in 10 s`). An upload
 that hangs is given up after an hour, so it can take longer. A release that is
 still open after that is finished later without another build, see
-[`publish`](#publish-finish-a-release-that-a-run-left-open).
+[`publish`](#publish-finish-a-release-that-a-run-left-open). The mail of
+`tuxbox-release deadman` is repeated in the same way.
 
 The release notes count the package changes of each box against the newest
 release published on GitHub that carries an image of that box, not against
@@ -439,15 +444,16 @@ It takes the files the run kept in `<work_root>/artifacts/<build id>/images/`,
 checks them against their `SHA256SUMS` and does the rest the way the run would
 have: release notes, uploads, publishing and the copy below
 `TUXBOX_ARCHIVE_ROOT`. A draft the run began is continued; the release of a run
-with `--keep-draft` stays a draft. Nothing is built, and the feeds stay as they
-are. Afterwards the month counts as finished. If the command fails, give it
-again. When only the copy below `TUXBOX_ARCHIVE_ROOT` is missing, it makes just
-that.
+with `--keep-draft` stays a draft unless somebody published it by hand in the
+meantime. Nothing is built, and the feeds stay as they are. Afterwards the
+month counts as finished. If the command fails, give it again. When only the
+copy below `TUXBOX_ARCHIVE_ROOT` is missing, it makes just that.
 
 It refuses the run
 
 - when it stopped before it had anything to release; start a new image run;
-- when a later run prepared a release: its images are newer. Finish that one;
+- when a later run prepared a release: its images are newer. Finish that one.
+  A later run that only left the published release as it is does not count;
 - when the feed of a machine in the release was rolled back to a generation
   before the image's: the image has the packages that were taken back. Start a
   new image run;
@@ -457,9 +463,11 @@ It ends with `Nichts geaendert:` and the reason
 
 - when GitHub does not say what the release holds. Give the command again
   later;
-- when the release is published already and holds images of a machine that this
-  run does not release, for example after a second run of the month. The month
-  has its release then, and nothing is open any more.
+- when the release is published already and has to stay as it is: it holds
+  images of a machine that this run does not release, for example after a
+  second run of the month, or this run had `--keep-draft` and the release
+  holds files of another run. The month has its release then, and nothing is
+  open any more.
 
 ## Cases you will meet
 
@@ -609,11 +617,15 @@ read them that way.
    `TUXBOX_FEED_BASE_URL` and `TUXBOX_FEED_DEST`.
 3. **Make a candidate run:** `tuxbox-release run --keep-draft`. It builds every
    machine and puts the line's feeds online, but leaves the GitHub release as
-   a draft.
-4. **Check on a box.** Flash the draft image onto a test box. Check that
+   a draft. If the month's release is published already under the same tag, it
+   stays as it is and there is no draft; the mail of the run says so.
+4. **Check on a box.** Flash the draft image onto a test box; without a draft,
+   take it from `<work_root>/artifacts/<build id>/images/`. Check that
    `/etc/opkg/base-feeds.conf` names the line and that *System update* ends
    with `[OK]`.
-5. **Publish** the draft release on GitHub.
+5. **Publish** the draft release on GitHub. Without a draft, start
+   `tuxbox-release run`: it builds again and puts its images into the
+   published release.
 
 Boxes flashed with an older monthly image have to be flashed once with an
 image of the line; tell their owners.

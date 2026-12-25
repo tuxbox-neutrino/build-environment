@@ -1,5 +1,7 @@
 from datetime import date
+from pathlib import Path
 
+import os
 import subprocess
 
 import pytest
@@ -231,3 +233,78 @@ def test_an_issue_gh_takes_returns(tmp_path, monkeypatch):
     open_issue(_cfg(tmp_path), "title", "body", "0123456789ab")
     assert [cmd[:3] for cmd in seen] == [["gh", "issue", "list"],
                                          ["gh", "issue", "comment"]]
+
+
+def _script(tmp_path, monkeypatch, name: str, text: str) -> None:
+    """Put a command name on the PATH that runs text in a shell."""
+    script = tmp_path / "bin" / name
+    script.parent.mkdir()
+    script.write_text(f"#!/bin/sh\n{text}\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{script.parent}:{os.environ['PATH']}")
+
+
+def test_msmtp_reads_the_mail(tmp_path, monkeypatch):
+    mail = tmp_path / "mail"
+    _script(tmp_path, monkeypatch, "msmtp", f'cat > "{mail}"')
+    send_mail(_cfg(tmp_path), "subject", "body")
+    assert mail.read_text() == ("To: ops@example.org\nSubject: subject\n\n"
+                                "body\n")
+
+
+@pytest.mark.parametrize("existing, second", [("", "create"),
+                                              ("17", "comment")])
+def test_every_call_to_github_has_the_token(tmp_path, monkeypatch, existing,
+                                            second):
+    calls = tmp_path / "calls"
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    _script(tmp_path, monkeypatch, "gh",
+            f'echo "$2 $GH_TOKEN" >> "{calls}"\necho {existing}')
+    open_issue(_cfg(tmp_path), "title", "body", "0123456789ab")
+    assert calls.read_text() == f"list secret\n{second} secret\n"
+
+
+def _hanging(tmp_path, monkeypatch, name: str, when: str = "",
+             answer: str = "") -> Path:
+    """Put a command name on the PATH that notes its calls and hangs in
+    those whose arguments begin with when; the others print answer."""
+    calls = tmp_path / "calls"
+    _script(tmp_path, monkeypatch, name,
+            f'echo "$1 $2" >> "{calls}"\n'
+            f'case "$*" in "{when}"*) exec sleep 60 ;; esac\n'
+            f'echo {answer}')
+    monkeypatch.setattr(notify, "NOTICE_TIMEOUT", 0.5)
+    return calls
+
+
+def test_a_notice_leaves_a_stopped_run_time_to_end():
+    # systemd kills it 90 seconds after the signal.
+    assert notify.NOTICE_TIMEOUT <= 60
+
+
+def test_a_mail_server_that_does_not_answer_is_given_up(tmp_path,
+                                                        monkeypatch):
+    _hanging(tmp_path, monkeypatch, "msmtp")
+    with pytest.raises(RuntimeError) as failed:
+        send_mail(_cfg(tmp_path), "subject", "body")
+    assert str(failed.value) == ("msmtp endete mit 124: keine Antwort binnen "
+                                 "0.5 s")
+
+
+@pytest.mark.parametrize("existing, hanging", [
+    ("", "issue create"), ("17", "issue comment")])
+def test_an_issue_github_does_not_answer_is_given_up(tmp_path, monkeypatch,
+                                                     existing, hanging):
+    # The builds of the other machines and the release wait for it.
+    _hanging(tmp_path, monkeypatch, "gh", hanging, existing)
+    with pytest.raises(RuntimeError) as failed:
+        open_issue(_cfg(tmp_path), "title", "body", "0123456789ab")
+    # Nothing of the issue itself, which would come back in its report.
+    assert str(failed.value) == (f"gh {hanging} endete mit 124: keine Antwort "
+                                 f"binnen 0.5 s")
+
+
+def test_a_search_github_does_not_answer_finds_nothing(tmp_path, monkeypatch):
+    calls = _hanging(tmp_path, monkeypatch, "gh", "issue list")
+    open_issue(_cfg(tmp_path), "title", "body", "0123456789ab")
+    assert calls.read_text() == "issue list\nissue create\n"

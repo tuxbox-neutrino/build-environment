@@ -15,6 +15,10 @@ from .state import WITHDRAWN, finish_command, release_gap
 
 #: Day of month after which a missing run counts as a failure.
 GRACE_DAYS = 5
+#: Seconds msmtp or gh may take to deliver a notice. One that hangs must
+#: not hold up the builds and the release that come after it, nor the end
+#: of a run that was told to stop.
+NOTICE_TIMEOUT = 60
 #: An excerpt line is cut to this many characters.
 EXCERPT_WIDTH = 300
 #: A key whose value is a credential, also as the end of a longer name
@@ -59,6 +63,17 @@ def mail_subject(what: str) -> str:
     return f"{socket.gethostname()}: {what}"
 
 
+def _call(command: list[str], **options) -> subprocess.CompletedProcess:
+    """command once it has ended; one that takes too long has failed."""
+    try:
+        return subprocess.run(command, capture_output=True, text=True,
+                              check=False, timeout=NOTICE_TIMEOUT, **options)
+    except subprocess.TimeoutExpired:
+        # Its own text would quote the command, and with it the notice.
+        return subprocess.CompletedProcess(
+            command, 124, "", f"keine Antwort binnen {NOTICE_TIMEOUT} s")
+
+
 def _delivered(result: subprocess.CompletedProcess, what: str) -> None:
     """Raise RuntimeError when the command that delivers a notice failed."""
     if result.returncode != 0:
@@ -74,9 +89,7 @@ def send_mail(cfg: Config, subject: str, body: str) -> None:
     if not cfg.mail_to:
         return
     message = f"To: {cfg.mail_to}\nSubject: {subject}\n\n{body}\n"
-    _delivered(subprocess.run(["msmtp", cfg.mail_to], input=message,
-                              text=True, capture_output=True, check=False),
-               "msmtp")
+    _delivered(_call(["msmtp", cfg.mail_to], input=message), "msmtp")
 
 
 def issue_fingerprint(machine: str, reason: str) -> str:
@@ -92,10 +105,10 @@ def open_issue(cfg: Config, title: str, body: str, fingerprint: str) -> None:
     RuntimeError when gh does not take the issue or the comment.
     """
     env = dict(os.environ, GH_TOKEN=cfg.token)
-    search = subprocess.run(
+    search = _call(
         ["gh", "issue", "list", "--repo", cfg.repo, "--state", "open",
          "--search", fingerprint, "--json", "number", "--jq", ".[0].number"],
-        capture_output=True, text=True, env=env, check=False)
+        env=env)
     existing = search.stdout.strip() if search.returncode == 0 else ""
     full_body = f"{body}\n\n<!-- fingerprint: {fingerprint} -->"
     if existing:
@@ -104,9 +117,7 @@ def open_issue(cfg: Config, title: str, body: str, fingerprint: str) -> None:
     else:
         command = ["gh", "issue", "create", "--repo", cfg.repo,
                    "--title", title, "--body", full_body]
-    _delivered(subprocess.run(command, capture_output=True, text=True,
-                              env=env, check=False),
-               " ".join(command[:3]))
+    _delivered(_call(command, env=env), " ".join(command[:3]))
 
 
 def log_excerpt(log_path: Path, limit: int = 20) -> str:

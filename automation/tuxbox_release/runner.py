@@ -49,9 +49,9 @@ from .publish import (foreign_machines, goes_out_as_prerelease,
                       lookup_release, publish, published_releases,
                       release_tag)
 from .retry import CallFailed, RunAborted, retried
-from .state import (WITHDRAWN, BuildState, acquire_lock, finish_command,
-                    is_build_id, new_build_id, release_gap, run_mode,
-                    update_run)
+from .state import (WITHDRAWN, BuildState, LockHeld, acquire_lock,
+                    finish_command, is_build_id, new_build_id, release_gap,
+                    run_mode, update_run)
 
 #: Phases in the order they run. Verification is not a phase of its own:
 #: deploy-info refuses missing images or manifests and select_assets refuses
@@ -304,18 +304,40 @@ def _report_issue(cfg: Config, state: BuildState, unreported: list[str],
         unreported.append(text)
 
 
-def _report_mail(cfg: Config, state: BuildState, subject: str,
-                 body: str) -> None:
-    """Send a mail; an error of its own is printed and kept in the state."""
+def _mail(cfg: Config, subject: str, body: str, once: bool = False) -> str:
+    """Send a mail, again while the server does not take it.
+
+    With once there is a single attempt. An error of its own is printed
+    and returned; "" when the mail is out.
+    """
+    def send(_again: bool) -> None:
+        try:
+            send_mail(cfg, subject, body)
+        except RunAborted:
+            raise
+        except (RuntimeError, OSError) as exc:
+            raise CallFailed(str(exc)) from exc
     try:
-        send_mail(cfg, subject, body)
+        if once:
+            send(False)
+        else:
+            retried(send)
     except RunAborted:
         raise
     except Exception as exc:
         text = mask_credentials(f'Mail "{subject}" liess sich nicht senden: '
                                 f'{exc}')
         print(text, file=sys.stderr)
-        state.append("mail_errors", text)
+        return text
+    return ""
+
+
+def _report_mail(cfg: Config, state: BuildState, subject: str, body: str,
+                 once: bool = False) -> None:
+    """Send a mail as _mail does and keep its error in the state."""
+    error = _mail(cfg, subject, body, once)
+    if error:
+        state.append("mail_errors", error)
 
 
 def _remove_containers(cfg: Config, state: BuildState, unreported: list[str],
@@ -2226,39 +2248,61 @@ def _prune_old_runs(cfg: Config, build_id: str) -> list[str]:
                     for path in paths[:max(len(paths) - KEEP_PACKAGE_RUNS, 0)])
 
 
+def _run_locked(cfg: Config, today: date, kind: str, dry_run: bool,
+                keep_draft: bool, packages_only: bool) -> int:
+    """run() once it has the run lock: every failure is recorded and mailed."""
+    build_id = new_build_id()
+    state = BuildState(cfg.state_dir, build_id,
+                       mode="packages" if packages_only else "image")
+    run_dir = cfg.runs_dir / build_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        return _run_phases(cfg, today, state, run_dir, build_id,
+                           dry_run, keep_draft, packages_only)
+    except Exception as exc:
+        # Without this the run just dies: the state file keeps claiming
+        # "running", nobody is told, and the traceback goes wherever
+        # stdout happened to point, which was a tmpfs here.
+        (run_dir / "error.log").write_text(traceback.format_exc(),
+                                           encoding="utf-8")
+        error = mask_credentials(str(exc))
+        state.fail_running(error)
+        body = (f"Lauf {build_id} brach ab:\n\n{error}\n\n"
+                f"Vollstaendiger Traceback: {run_dir / 'error.log'}")
+        recorded = state.read()
+        if release_gap(recorded) == "release":
+            body += (f"\n\nGebaut ist er; nur das Release "
+                     f"{recorded['release']['tag']} ist nicht fertig. Ohne "
+                     f"neuen Bau fertigstellen:\n\n"
+                     f"    {finish_command(build_id)}\n")
+        # A run that was told to stop gets killed soon: it has the time for
+        # one attempt, not for the pauses.
+        _report_mail(cfg, state, mail_subject(f"{kind} abgebrochen"), body,
+                     once=isinstance(exc, RunAborted))
+        return 1
+
+
 def run(cfg: Config, today: date, dry_run: bool = False,
         keep_draft: bool = False, packages_only: bool = False) -> int:
     """One complete run. Returns a process exit code.
 
     packages_only releases the machines' feeds and stops before any image
-    release.
+    release. A run that finds the run lock taken builds nothing and leaves
+    no state; that goes out by mail, since its timer starts it only once.
+    A dry run, which nobody waits for, just prints it.
     """
-    build_id = new_build_id()
     kind = "Paketlauf" if packages_only else "Monatsbuild"
-    with acquire_lock(cfg.state_dir):
-        state = BuildState(cfg.state_dir, build_id,
-                           mode="packages" if packages_only else "image")
-        run_dir = cfg.runs_dir / build_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
-            return _run_phases(cfg, today, state, run_dir, build_id,
-                               dry_run, keep_draft, packages_only)
-        except Exception as exc:
-            # Without this the run just dies: the state file keeps claiming
-            # "running", nobody is told, and the traceback goes wherever
-            # stdout happened to point, which was a tmpfs here.
-            (run_dir / "error.log").write_text(traceback.format_exc(),
-                                               encoding="utf-8")
-            error = mask_credentials(str(exc))
-            state.fail_running(error)
-            body = (f"Lauf {build_id} brach ab:\n\n{error}\n\n"
-                    f"Vollstaendiger Traceback: {run_dir / 'error.log'}")
-            recorded = state.read()
-            if release_gap(recorded) == "release":
-                body += (f"\n\nGebaut ist er; nur das Release "
-                         f"{recorded['release']['tag']} ist nicht fertig. Ohne "
-                         f"neuen Bau fertigstellen:\n\n"
-                         f"    {finish_command(build_id)}\n")
-            _report_mail(cfg, state, mail_subject(f"{kind} abgebrochen"), body)
-            return 1
+    try:
+        with acquire_lock(cfg.state_dir):
+            return _run_locked(cfg, today, kind, dry_run, keep_draft,
+                               packages_only)
+    except LockHeld as exc:
+        print(exc, file=sys.stderr)
+        if not dry_run:
+            _mail(cfg, mail_subject(f"{kind} nicht gestartet"),
+                  f"{exc}\n\nEin anderer Lauf oder ein Befehl wie "
+                  f"\"tuxbox-release publish\" hat sie. Dieser Lauf hat "
+                  f"nichts gebaut und nichts veroeffentlicht; sobald sie frei "
+                  f"ist, neu starten.")
+        return 1

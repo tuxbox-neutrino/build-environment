@@ -209,6 +209,10 @@ def last_state(state_dir: Path, mode: str | None = None) -> dict | None:
 LOCK_ATTEMPTS = 5
 
 
+class LockHeld(RuntimeError):
+    """Another run or command has the run lock."""
+
+
 def _same_file(handle, path: Path) -> bool:
     """True while path still names the file handle has open."""
     try:
@@ -234,7 +238,7 @@ def _locked_handle(lock_path: Path):
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise RuntimeError(
+                raise LockHeld(
                     f"Ein Build läuft bereits (Sperre: {lock_path})") from exc
             if _same_file(handle, lock_path):
                 return handle
@@ -242,13 +246,13 @@ def _locked_handle(lock_path: Path):
             handle.close()
             raise
         handle.close()
-    raise RuntimeError(f"Sperre {lock_path} wurde beim Belegen "
-                       f"{LOCK_ATTEMPTS}-mal ersetzt")
+    raise LockHeld(f"Sperre {lock_path} wurde beim Belegen "
+                   f"{LOCK_ATTEMPTS}-mal ersetzt")
 
 
 @contextmanager
 def acquire_lock(state_dir: Path):
-    """Refuse to start while another run holds the lock.
+    """Refuse to start, with LockHeld, while another run holds the lock.
 
     Only the holder writes run.lock: it puts its PID in and removes the
     file while it still holds the lock. A refused attempt leaves the file

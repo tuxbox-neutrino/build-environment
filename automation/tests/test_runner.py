@@ -19,7 +19,8 @@ from feedhelpers import make_feed
 from tuxbox_release import publish as publish_mod, retry
 from tuxbox_release import runner as runner_module
 from tuxbox_release.runner import (should_power_off, preflight, PHASES,
-                                   MIN_FREE_GB, commit_is_published, run,
+                                   MIN_FREE_GB, RunAborted,
+                                   commit_is_published, run,
                                    finish_release,
                                    install_signal_handlers, release_feed,
                                    RESTARTED_ENV)
@@ -1944,6 +1945,119 @@ def test_a_mail_that_cannot_be_sent_is_kept_in_the_run_state(tmp_path,
     assert lr.line.pointer == {"hd51": ID1}
 
 
+def _mail_server(lr: LineRun, away: int, error=None) -> list[str]:
+    """The first away mails of lr end in error; the subjects msmtp saw."""
+    seen: list[str] = []
+
+    def send(cfg, subject, body):
+        seen.append(subject)
+        if len(seen) <= away:
+            raise error or RuntimeError("msmtp endete mit 75: cannot connect, "
+                                        "password=geheim")
+        lr.mails.append((subject, body))
+    lr.mp.setattr("tuxbox_release.runner.send_mail", send)
+    return seen
+
+
+def test_a_mail_is_sent_again_until_the_server_takes_it(tmp_path, monkeypatch,
+                                                        capsys):
+    # The mail names the command for a release GitHub refused, which is the
+    # hour in which the way to the mail server is bad as well.
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    _on_github(lr, monkeypatch).fail("upload", times=ATTEMPTS)
+    seen = _mail_server(lr, away=ATTEMPTS - 1)
+    assert lr.run(ID1, aborts=True) == 1
+    assert len(seen) == ATTEMPTS
+    [(_, body)] = lr.mails
+    assert f"tuxbox-release publish --run {ID1}" in body
+    assert "mail_errors" not in _state(lr)
+    said = capsys.readouterr().err
+    assert "cannot connect" in said and "geheim" not in said
+
+
+def test_a_mail_is_sent_again_when_msmtp_did_not_start(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    seen = _mail_server(lr, away=1, error=BlockingIOError(
+        11, "Resource temporarily unavailable"))
+    assert lr.run(ID1, packages_only=True) == 0
+    assert len(seen) == 2 and len(lr.mails) == 1
+
+
+def test_a_signal_while_a_mail_goes_out_stops_the_run(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    seen = _mail_server(lr, away=1, error=RunAborted(
+        "SIGTERM erhalten, Lauf abgebrochen"))
+    assert lr.run(ID1, packages_only=True, aborts=True) == 1
+    assert seen[1:] == [mail_subject("Paketlauf abgebrochen")]
+
+
+def test_a_mail_the_server_never_takes_is_one_error(tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    seen = _mail_server(lr, away=10 ** 6)
+    assert lr.run(ID1, packages_only=True) == 2
+    assert len(seen) == ATTEMPTS
+    [error] = _state(lr)["mail_errors"]
+    assert "cannot connect" in error and "geheim" not in error
+    assert _state(lr)["phases"][-1]["status"] == "ok"
+
+
+def test_a_stopped_run_does_not_wait_for_the_mail_server(tmp_path,
+                                                         monkeypatch):
+    # systemd kills it soon, and a killed run leaves its lock file behind.
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    seen = _mail_server(lr, away=10 ** 6)
+
+    def stopped(*args, **kw):
+        raise RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr("tuxbox_release.runner.build_machine", stopped)
+    assert lr.run(ID1, aborts=True) == 1
+    assert len(seen) == 1 and "abgebrochen" in seen[0]
+    [error] = _state(lr)["mail_errors"]
+    assert "cannot connect" in error
+    assert not (lr.cfg.state_dir / "run.lock").exists()
+
+
+@pytest.mark.parametrize("packages_only, kind", [(False, "Monatsbuild"),
+                                                 (True, "Paketlauf")])
+def test_a_run_that_finds_the_lock_taken_says_so_by_mail(
+        tmp_path, monkeypatch, capsys, packages_only, kind):
+    # Its timer starts it once: without a word the month would have no
+    # release and nobody would know until the dead man's switch.
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    seen = _mail_server(lr, away=2)
+    with acquire_lock(lr.cfg.state_dir) as lock:
+        holder = lock.read_text()
+        assert lr.run(ID1, packages_only=packages_only) == 1
+        assert lock.read_text() == holder
+    assert len(seen) == 3
+    [(subject, body)] = lr.mails
+    assert subject == mail_subject(f"{kind} nicht gestartet")
+    assert "läuft bereits" in body and "neu starten" in body
+    assert "läuft bereits" in capsys.readouterr().err
+    assert lr.events == [] and not list(lr.cfg.state_dir.glob("*.json"))
+
+
+def test_a_dry_run_that_finds_the_lock_taken_sends_no_mail(
+        tmp_path, monkeypatch, capsys):
+    # The mail would say that the build of the month did not start.
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    seen = _mail_server(lr, away=0)
+    with acquire_lock(lr.cfg.state_dir):
+        assert lr.run(ID1, dry_run=True) == 1
+    assert seen == []
+    assert "läuft bereits" in capsys.readouterr().err
+
+
+def test_a_lock_that_cannot_be_taken_and_no_mail_is_still_said(
+        tmp_path, monkeypatch, capsys):
+    lr = LineRun(tmp_path, monkeypatch, machines=("hd51",))
+    _mail_server(lr, away=10 ** 6)
+    with acquire_lock(lr.cfg.state_dir):
+        assert lr.run(ID1) == 1
+    said = capsys.readouterr().err
+    assert "läuft bereits" in said and "liess sich nicht senden" in said
+
+
 def _notify_answers(monkeypatch, answers: dict) -> None:
     """gh and msmtp as notify runs them; the first words pick the answer."""
     from tuxbox_release import notify
@@ -3013,7 +3127,9 @@ def test_a_failed_restart_whose_mail_fails_still_ends_with_status_1(
     assert _phases(lr) == [("preflight", "ok"), ("update", "failed")]
     assert state["phases"][1]["problem"] == RESTART_FAILED
     assert state["mail_errors"] == [unsent]
-    assert capsys.readouterr().err.splitlines() == [RESTART_FAILED, unsent]
+    said = capsys.readouterr().err.splitlines()
+    assert (said[0], said[-1]) == (RESTART_FAILED, unsent)
+    assert len(said) == ATTEMPTS + 1
     assert lr.events == [] and lr.issues == []
 
 

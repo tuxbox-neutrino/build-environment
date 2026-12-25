@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 from tuxbox_release import state as state_module
-from tuxbox_release.state import (LOCK_ATTEMPTS, BuildState, acquire_lock,
-                                  is_build_id, last_state, new_build_id,
-                                  release_gap, update_run)
+from tuxbox_release.state import (LOCK_ATTEMPTS, BuildState, LockHeld,
+                                  acquire_lock, is_build_id, last_state,
+                                  new_build_id, release_gap, update_run)
 
 
 def test_build_id_is_sortable_utc():
@@ -231,8 +231,8 @@ def _leave(proc) -> None:
 def test_a_refused_attempt_leaves_the_holders_file_and_pid(tmp_path, holder):
     lock = tmp_path / "run.lock"
     assert lock.read_text() == f"{holder.pid}\n"
-    with pytest.raises(RuntimeError, match=r"^Ein Build läuft bereits "
-                                           r"\(Sperre: .*run\.lock\)$"):
+    with pytest.raises(LockHeld, match=r"^Ein Build läuft bereits "
+                                       r"\(Sperre: .*run\.lock\)$"):
         with acquire_lock(tmp_path):
             pass
     assert lock.read_text() == f"{holder.pid}\n"
@@ -299,7 +299,7 @@ def test_a_lock_file_that_keeps_being_replaced_is_given_up(tmp_path,
                                                            monkeypatch):
     lock = tmp_path / "run.lock"
     replaced = _replacing_flock(monkeypatch, lock, times=100)
-    with pytest.raises(RuntimeError, match="Sperre"):
+    with pytest.raises(LockHeld, match="Sperre"):
         with acquire_lock(tmp_path):
             pass
     assert len(replaced) == LOCK_ATTEMPTS == 5

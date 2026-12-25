@@ -35,6 +35,8 @@ from tuxbox_release.state import (BuildState, acquire_lock, last_state,
 
 #: The real update step; _prepared_config replaces it for most tests.
 _REAL_UPDATE = runner_module._update
+#: As often as a call to another host is made before it is given up.
+ATTEMPTS = len(retry.PAUSES) + 1
 #: The real reading of the automation's tree; _prepared_config replaces it
 #: with one that never changes.
 _REAL_TREE = runner_module._automation_tree
@@ -2223,10 +2225,6 @@ def test_a_release_not_found_is_created_as_before(tmp_path, monkeypatch):
 
 # --- an image release is finished without a build ------------------------------
 
-#: As often as one step of publish calls gh before it gives up.
-ATTEMPTS = len(retry.PAUSES) + 1
-
-
 def _on_github(lr: LineRun, monkeypatch) -> FakeGitHub:
     """Let lr publish into a fake GitHub instead of recording the call."""
     github = FakeGitHub(lr.cfg.publish_repo)
@@ -2811,15 +2809,17 @@ def test_a_critical_log_issue_says_where_the_report_is(tmp_path, monkeypatch):
 # --- the checkout must be what the run claims to build -------------------------
 
 def _git_answers(monkeypatch, failing: str = "", submodules: str = "",
-                 automation: tuple = (TREE_A, TREE_A)):
-    """A fake checkout. automation holds the tree of the directory
-    automation before and after git pull; None where git cannot read it."""
+                 automation: tuple = (TREE_A, TREE_A), times: int = 99):
+    """A fake checkout. The call failing fails the first times it is made.
+    automation holds the tree of the directory automation before and after
+    git pull; None where git cannot read it."""
     calls = []
 
     def fake(cmd, **kw):
         calls.append(cmd)
         joined = " ".join(cmd)
-        rc = 1 if failing and joined.startswith(failing) else 0
+        rc = 1 if (failing and joined.startswith(failing) and
+                   calls.count(cmd) <= times) else 0
         out = submodules if joined.startswith("git submodule status") else ""
         if joined == "git rev-parse HEAD":
             out = "deadbeef\n"
@@ -2834,14 +2834,26 @@ def _git_answers(monkeypatch, failing: str = "", submodules: str = "",
     return calls
 
 
-def test_a_failed_git_pull_stops_the_run_before_any_build(tmp_path,
-                                                          monkeypatch):
+@pytest.mark.parametrize("failing", ["git pull", "git submodule update"])
+def test_a_failed_update_stops_the_run_before_any_build(tmp_path, monkeypatch,
+                                                        failing):
     lr = LineRun(tmp_path, monkeypatch)
     monkeypatch.setattr("tuxbox_release.runner._update", _REAL_UPDATE)
-    _git_answers(monkeypatch, failing="git pull")
+    calls = _git_answers(monkeypatch, failing=failing)
     assert lr.run(ID1, aborts=True) == 1
     assert not [e for e in lr.events if e[0] == "build"]
-    assert "git pull fehlgeschlagen" in lr.mails[-1][1]
+    assert f"{failing} fehlgeschlagen (1), siehe " in lr.mails[-1][1]
+    assert len([cmd for cmd in calls
+                if " ".join(cmd).startswith(failing)]) == ATTEMPTS
+
+
+@pytest.mark.parametrize("failing", ["git pull", "git submodule update"])
+def test_an_update_that_fails_is_repeated(tmp_path, monkeypatch, failing):
+    calls = _git_answers(monkeypatch, failing=failing, times=2,
+                         submodules=" 1111111 poky (heads/kirkstone)\n")
+    assert _REAL_UPDATE(make_config(tmp_path), tmp_path) == "deadbeef"
+    assert len([cmd for cmd in calls
+                if " ".join(cmd).startswith(failing)]) == 3
 
 
 @pytest.mark.parametrize("line_start", ["+", "-", "U"])

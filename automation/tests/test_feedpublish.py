@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from feedhelpers import make_feed
-from tuxbox_release import feedpublish
+from tuxbox_release import feedpublish, retry
 from tuxbox_release.config import Config, Machine
 from tuxbox_release.feedindex import read_feed
 from tuxbox_release.feedpublish import (published_feed, published_highwater,
@@ -25,6 +25,7 @@ from tuxbox_release.feedpublish import (published_feed, published_highwater,
                                         verify_generation_online,
                                         verify_line_online,
                                         verify_pointer_online)
+from tuxbox_release.runner import RunAborted
 
 BUILD_ID = "20270102T030000Z"
 ARCHS = ("all", "cortexa15hf-neon-vfpv4", "hd51")
@@ -123,7 +124,7 @@ def test_undecodable_rsync_output_is_reported_and_not_raised(tmp_path,
     with pytest.raises(RuntimeError) as error:
         upload_generation(make_config(tmp_path), "hd51", BUILD_ID,
                           _source(tmp_path), "")
-    assert type(error.value) is RuntimeError
+    assert not isinstance(error.value, ValueError)  # as UnicodeError is
     assert str(error.value).endswith("rsync: �nderung � verweigert")
     with pytest.raises(RuntimeError, match="Umschalten fehlgeschlagen"):
         switch_pointer(make_config(tmp_path), "hd51", BUILD_ID)
@@ -137,6 +138,42 @@ def test_a_failed_upload_is_reported_with_the_end_of_stderr(tmp_path, monkeypatc
                           _source(tmp_path), "")
     assert str(error.value).endswith("rsync: boom")
     assert "x" * 300 not in str(error.value)
+    assert len(calls) == len(retry.PAUSES) + 1
+
+
+@pytest.mark.parametrize("failure", ["rc", "hang"])
+@pytest.mark.parametrize("send", [
+    lambda cfg, source: upload_generation(cfg, "hd51", BUILD_ID, source, ""),
+    lambda cfg, source: switch_pointer(cfg, "hd51", BUILD_ID)],
+    ids=["upload", "switch"])
+def test_a_transfer_that_fails_is_repeated(tmp_path, monkeypatch, send,
+                                           failure):
+    # The same call again: rsync goes on from what has arrived.
+    calls: list = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if len(calls) > 2:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if failure == "hang":
+            raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+        return subprocess.CompletedProcess(cmd, 12, "", "rsync: boom")
+    monkeypatch.setattr(feedpublish.subprocess, "run", fake_run)
+    send(make_config(tmp_path), _source(tmp_path))
+    assert len(calls) == 3 and calls[0] == calls[1] == calls[2]
+
+
+def test_a_signal_ends_a_transfer_for_good(tmp_path, monkeypatch):
+    calls: list = []
+
+    def stopped(cmd, **kw):
+        calls.append(cmd)
+        raise RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr(feedpublish.subprocess, "run", stopped)
+    with pytest.raises(RunAborted):
+        upload_generation(make_config(tmp_path), "hd51", BUILD_ID,
+                          _source(tmp_path), "")
+    assert len(calls) == 1
 
 
 def test_a_hanging_upload_is_reported(tmp_path, monkeypatch):
@@ -205,7 +242,8 @@ class FeedHandler(SimpleHTTPRequestHandler):
 
     trickle_suffix makes it send matching files one byte at a time;
     short_suffix makes it declare more bytes than it sends, then hang up;
-    answer_for answers a matching path with the given callable.
+    answer_for answers a matching path with the given callable. fail()
+    disturbs single requests, whatever they ask for.
     """
     protocol_version = "HTTP/1.1"
     redirect_suffix = ""
@@ -215,6 +253,14 @@ class FeedHandler(SimpleHTTPRequestHandler):
     answer_for: dict = {}
     drop_requests = 0
     connections = 0
+    requests = 0
+    failures: tuple = ()
+
+    @classmethod
+    def fail(cls, *failures, after: int = 0) -> None:
+        """Answer the next requests with failures, one each: a status or a
+        callable. after of them go through first."""
+        cls.failures = (None,) * after + failures
 
     def log_message(self, *args):
         pass
@@ -239,6 +285,17 @@ class FeedHandler(SimpleHTTPRequestHandler):
 
     def _special(self) -> bool:
         cls = type(self)
+        cls.requests += 1
+        if cls.failures:
+            failure, *rest = cls.failures
+            cls.failures = tuple(rest)
+            if callable(failure):
+                failure(self)
+                self.close_connection = True
+                return True
+            if failure is not None:
+                self.send_error(failure)
+                return True
         if cls.drop_requests:
             cls.drop_requests -= 1
             self.close_connection = True
@@ -337,9 +394,116 @@ def test_a_connection_that_keeps_dropping_is_an_error(tmp_path, server):
     cfg, line, handler = server
     source = _source(tmp_path)
     _serve_generation(line, source)
-    handler.drop_requests = 2
+    handler.drop_requests = 1000
     with pytest.raises(RuntimeError, match="hd51/all/Packages.gz"):
         verify_generation_online(cfg, "hd51", BUILD_ID, source)
+
+
+#: Everything that asks the feed server, with the line of _serve_pointer.
+CHECKS = {
+    "line": lambda cfg, source: published_line(cfg, "hd51"),
+    "table": lambda cfg, source: published_highwater(cfg, "hd51"),
+    "indexes": lambda cfg, source: published_feed(cfg, "hd51", ARCHS),
+    "new": lambda cfg, source: require_new_generation(
+        cfg, "hd51", "20270103T030000Z", ARCHS),
+    "generation": lambda cfg, source: verify_generation_online(
+        cfg, "hd51", BUILD_ID, source),
+    "pointer": lambda cfg, source: verify_pointer_online(
+        cfg, "hd51", BUILD_ID, source),
+    "packages": lambda cfg, source: verify_line_online(
+        cfg, "hd51", read_feed(source)),
+}
+
+
+@pytest.mark.parametrize("check", CHECKS.values(), ids=CHECKS)
+def test_whichever_request_fails_the_check_goes_on(tmp_path, server, check):
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+    undisturbed = check(cfg, source)
+    requests, handler.requests = handler.requests, 0
+    assert requests
+    for place in range(requests):
+        handler.fail(502, after=place)
+        assert check(cfg, source) == undisturbed
+        assert not handler.failures
+    assert handler.requests == requests * (requests + 1)
+
+
+def _cut_off(handler) -> None:
+    """The start of an answer, then nothing more."""
+    handler.send_response(200)
+    handler.send_header("Content-Length", "100")
+    handler.end_headers()
+    handler.wfile.write(b"{")
+
+
+def _hang(handler) -> None:
+    time.sleep(0.4)
+
+
+def _hang_up(handler) -> None:
+    pass
+
+
+@pytest.mark.parametrize("failures", [
+    (408,), (425,), (429,), (500,), (502,), (503,), (504,), (_cut_off,),
+    (_hang,), (_hang_up, _hang_up), (502, _hang_up, _hang_up, _cut_off, 503)],
+    ids=lambda failures: "-".join(getattr(failure, "__name__", str(failure))
+                                  for failure in failures))
+def test_a_server_that_cannot_answer_just_now_is_asked_again(
+        tmp_path, server, monkeypatch, failures):
+    cfg, line, handler = server
+    _serve_pointer(line, _source(tmp_path))
+    monkeypatch.setattr(feedpublish, "VERIFY_TIMEOUT", 0.2)
+    handler.fail(*failures)
+    assert published_line(cfg, "hd51")["generation"] == BUILD_ID
+    assert not handler.failures
+
+
+@pytest.mark.parametrize("answer, error", [
+    (401, "HTTP-Status 401"), (403, "HTTP-Status 403"),
+    (404, "fehlt auf dem Server \\(404\\)"),
+    (lambda handler: _answer(302, [("Location", "/x")])(handler),
+     "HTTP-Weiterleitung \\(302\\)"),
+    (lambda handler: _answer(200, [("Content-Length", "x")])(handler),
+     "Antwort mit unklarer Laenge"),
+    (lambda handler: _answer(200, [("Content-Length", "1")], b"x")(handler),
+     "Inhalt weicht ab")],
+    ids=["401", "403", "404", "redirect", "unclear", "other content"])
+def test_an_answer_that_says_what_is_wrong_is_asked_for_once(
+        tmp_path, server, answer, error):
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_generation(line, source)
+    handler.fail(answer)
+    with pytest.raises(RuntimeError, match=(
+            f"^Feed hd51/all/Packages.gz: {error}$")):
+        verify_generation_online(cfg, "hd51", BUILD_ID, source)
+    assert handler.requests == 1
+
+
+@pytest.mark.parametrize("read", [published_line, published_highwater])
+def test_a_record_can_be_asked_for_once(tmp_path, server, read):
+    cfg, line, handler = server
+    _serve_pointer(line, _source(tmp_path))
+    handler.fail(502)
+    with pytest.raises(RuntimeError, match="HTTP-Status 502"):
+        read(cfg, "hd51", once=True)
+    assert handler.requests == 1
+
+
+def test_the_pauses_count_towards_the_deadline_of_a_check(tmp_path, server,
+                                                          monkeypatch):
+    cfg, _, handler = server
+    handler.status_for = {"/line.json": 502}
+    monkeypatch.setattr(feedpublish, "VERIFY_DEADLINE", 1)
+    monkeypatch.setattr(retry, "PAUSES", (0.4,) * 100)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError, match=(
+            "^Feed hd51: Online-Pruefung nach 1 s abgebrochen$")):
+        published_line(cfg, "hd51")
+    assert time.monotonic() - started < 5
 
 
 def test_a_missing_ipk_is_found(tmp_path, server):
@@ -560,6 +724,40 @@ def test_a_line_with_a_broken_package_names_the_repair(tmp_path, server,
     assert "tuxbox-release feed-rollback --machine hd51" in message
 
 
+@pytest.mark.parametrize("deadline, message", [
+    (60, ": HTTP-Status 502$"),
+    (0.5, "^Feed hd51: Online-Pruefung nach 0.5 s abgebrochen$")],
+    ids=["all attempts", "all the time"])
+def test_a_server_that_does_not_answer_is_no_broken_line(
+        tmp_path, server, monkeypatch, deadline, message):
+    # Rolling the line back would not help.
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+    handler.status_for = {".ipk": 502}
+    monkeypatch.setattr(feedpublish, "VERIFY_DEADLINE", deadline)
+    monkeypatch.setattr(retry, "PAUSES", (0.3, 0.3))
+    with pytest.raises(RuntimeError, match=message):
+        verify_line_online(cfg, "hd51", read_feed(source))
+
+
+@pytest.mark.parametrize("check", CHECKS.values(), ids=CHECKS)
+def test_a_signal_ends_the_waiting_of_a_check(tmp_path, server, monkeypatch,
+                                              check):
+    # As what it is: the run has to stop, and the line is not broken.
+    cfg, line, handler = server
+    source = _source(tmp_path)
+    _serve_pointer(line, source)
+
+    def stopped(seconds):
+        raise RunAborted("SIGTERM erhalten, Lauf abgebrochen")
+    monkeypatch.setattr(retry.time, "sleep", stopped)
+    handler.fail(502)
+    with pytest.raises(RunAborted, match="^SIGTERM erhalten, Lauf abgebrochen$"):
+        check(cfg, source)
+    assert handler.requests == 1
+
+
 def test_the_published_feed_is_read_behind_the_pointer(tmp_path, server):
     cfg, line, _ = server
     source = _source(tmp_path)
@@ -649,12 +847,13 @@ def test_a_check_that_takes_too_long_in_all_is_abandoned(tmp_path, server,
     (lambda cfg: published_highwater(cfg, "hd51"), "hd51/highwater.json")])
 def test_an_answer_too_large_as_received_is_refused(tmp_path, server,
                                                     monkeypatch, call, where):
-    cfg, line, _ = server
+    cfg, line, handler = server
     _serve_pointer(line, _source(tmp_path))
     monkeypatch.setattr(feedpublish, "MAX_RESPONSE", 20)
     with pytest.raises(RuntimeError,
                        match=f"^Feed {where}: Antwort zu gross$"):
         call(cfg)
+    assert handler.requests == 1, "it says what is wrong, like a 404"
 
 
 def test_an_index_too_large_when_unpacked_is_refused(tmp_path, server,

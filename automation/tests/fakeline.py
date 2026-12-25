@@ -25,6 +25,8 @@ class FakeLine:
         self.fail_switch: set[str] = set()
         #: Machines whose switch takes effect but reports a failure.
         self.lost_switch_reply: set[str] = set()
+        #: The records asked for, and whether they were asked for only once.
+        self.reads: list[tuple[str, bool]] = []
 
     def install(self, monkeypatch) -> None:
         for name in ("upload_generation", "verify_generation_online",
@@ -114,7 +116,7 @@ class FakeLine:
                                 ).read_bytes() != table.read_bytes():
             raise RuntimeError(f"Feed {machine}/highwater.json: Inhalt "
                                f"weicht ab")
-        line = self.published_line(cfg, machine)
+        line = self._line(machine)
         if line is None or line["generation"] != build_id:
             raise RuntimeError(f"Feed {machine}: der Zeiger bedient nicht "
                                f"{build_id}")
@@ -137,14 +139,19 @@ class FakeLine:
         feed = read_feed(served)
         return {arch: feed[arch] for arch in architectures}
 
-    def published_highwater(self, cfg, machine):
+    def published_highwater(self, cfg, machine, once=False):
+        self.reads.append(("highwater.json", once))
         served = self.served(machine)
         if served is None or not (served / "highwater.json").is_file():
             return None
         return feedpublish._checked_table(
             (served / "highwater.json").read_bytes(), f"{machine}/highwater.json")
 
-    def published_line(self, cfg, machine):
+    def published_line(self, cfg, machine, once=False):
+        self.reads.append(("line.json", once))
+        return self._line(machine)
+
+    def _line(self, machine: str) -> dict[str, str] | None:
         served = self.served(machine)
         if served is None or not (served / "line.json").is_file():
             return None

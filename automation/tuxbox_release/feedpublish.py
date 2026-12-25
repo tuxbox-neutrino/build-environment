@@ -25,6 +25,7 @@ from urllib.parse import quote, urlsplit
 from .config import Config
 from .feed import feed_dest_path, generation_url, image_feed_url
 from .feedindex import Package, parse_index
+from .retry import CallFailed, RunAborted, retried
 
 #: rsync gives up after this long without any data moving.
 IO_TIMEOUT = 120
@@ -49,6 +50,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _LENGTH = re.compile(r"[0-9]+")
 #: Answers that never carry a body, whatever length they name.
 _BODYLESS = (204, 304)
+#: Answers that ask for another attempt later, like every one from 500 on.
+_NOT_NOW = (408, 425, 429)
 #: The connection broke between two requests; reopening it is safe.
 _DROPPED = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
 
@@ -60,21 +63,25 @@ def _repair(machine: str) -> str:
 
 
 def _rsync(cmd: list[str], failure: str) -> None:
-    """Run one rsync; raise RuntimeError starting with failure otherwise.
+    """Run rsync, again while it fails; else CallFailed starting with failure.
 
-    Its output is decoded with replacement characters: a file or host
-    name in another encoding must not turn the failure into another
-    exception.
+    A repetition goes on from what has arrived, and nobody sees it: no
+    box reads a generation before the pointer names it, and the pointer
+    is replaced with the same link. The output is decoded with
+    replacement characters: a file or host name in another encoding must
+    not turn the failure into another exception.
     """
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True,
-                                encoding="utf-8", errors="replace",
-                                timeout=UPLOAD_TIMEOUT, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"{failure}: {exc}") from exc
-    if result.returncode != 0:
-        raise RuntimeError(f"{failure} ({result.returncode}): "
-                           f"{result.stderr.strip()[-300:]}")
+    def call(again: bool) -> None:
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    encoding="utf-8", errors="replace",
+                                    timeout=UPLOAD_TIMEOUT, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise CallFailed(f"{failure}: {exc}") from exc
+        if result.returncode != 0:
+            raise CallFailed(f"{failure} ({result.returncode}): "
+                             f"{result.stderr.strip()[-300:]}")
+    retried(call)
 
 
 def _link_dest(cfg: Config, machine: str, previous: str) -> str:
@@ -132,9 +139,9 @@ class _Server:
     """One persistent HTTP(S) connection to the feed server for one check.
 
     Requests are never redirected; the caller sees every status itself.
-    Each socket operation waits at most VERIFY_TIMEOUT seconds and the
-    whole check of machine at most VERIFY_DEADLINE seconds; a body is
-    read in pieces and refused beyond MAX_RESPONSE bytes.
+    Each socket operation waits at most VERIFY_TIMEOUT seconds, and none
+    begins or goes on once the check of machine is VERIFY_DEADLINE seconds
+    old; a body is read in pieces and refused beyond MAX_RESPONSE bytes.
     """
 
     def __init__(self, base_url: str, machine: str):
@@ -148,9 +155,9 @@ class _Server:
         self._deadline = time.monotonic() + VERIFY_DEADLINE
         self._connection: http.client.HTTPConnection | None = None
 
-    def _abandoned(self) -> RuntimeError:
-        return RuntimeError(f"Feed {self._machine}: Online-Pruefung nach "
-                            f"{VERIFY_DEADLINE} s abgebrochen")
+    def _abandoned(self) -> _Abandoned:
+        return _Abandoned(f"Feed {self._machine}: Online-Pruefung nach "
+                          f"{VERIFY_DEADLINE} s abgebrochen")
 
     def _timeout(self) -> float:
         """What one socket operation may wait; raises past the deadline."""
@@ -249,6 +256,10 @@ def _check_length(method: str, response: http.client.HTTPResponse,
         raise _Incomplete()
 
 
+class _Abandoned(RuntimeError):
+    """A check that ran out of time."""
+
+
 class _TooLarge(Exception):
     """A response beyond what is read of it."""
 
@@ -293,29 +304,41 @@ def _path(base_url: str, *parts: str) -> str:
 
 
 def _fetch(server: _Server, method: str, path: str, where: str,
-           missing_ok: bool = False) -> tuple[http.client.HTTPMessage, bytes] | None:
-    """A 200 response, or None for 404 when missing_ok; raises otherwise."""
-    try:
-        status, headers, body = server.request(method, path)
-    except _TooLarge:
-        raise RuntimeError(f"Feed {where}: Antwort zu gross") from None
-    except _Incomplete:
-        raise RuntimeError(f"Feed {where}: Antwort unvollstaendig") from None
-    except _Unclear:
-        raise RuntimeError(
-            f"Feed {where}: Antwort mit unklarer Laenge") from None
-    except (OSError, http.client.HTTPException) as exc:
-        raise RuntimeError(
-            f"Feed {where}: HTTP-Pruefung fehlgeschlagen: {exc}") from exc
-    if status == 200:
-        return headers, body
-    if status == 404 and missing_ok:
-        return None
-    if 300 <= status < 400:
-        raise RuntimeError(f"Feed {where}: HTTP-Weiterleitung ({status})")
-    if status == 404:
-        raise RuntimeError(f"Feed {where}: fehlt auf dem Server (404)")
-    raise RuntimeError(f"Feed {where}: HTTP-Status {status}")
+           missing_ok: bool = False, once: bool = False
+           ) -> tuple[http.client.HTTPMessage, bytes] | None:
+    """A 200 response, or None for 404 when missing_ok; raises otherwise.
+
+    A request that got no answer, a part of one, or one that the server
+    cannot answer just now is made again (retried), unless once is set.
+    The pauses count towards the deadline of the whole check; one that has
+    begun is waited out.
+    """
+    def ask(again: bool) -> tuple[http.client.HTTPMessage, bytes] | None:
+        try:
+            status, headers, body = server.request(method, path)
+        except _TooLarge:
+            raise RuntimeError(f"Feed {where}: Antwort zu gross") from None
+        except _Incomplete:
+            raise CallFailed(
+                f"Feed {where}: Antwort unvollstaendig") from None
+        except _Unclear:
+            raise RuntimeError(
+                f"Feed {where}: Antwort mit unklarer Laenge") from None
+        except (OSError, http.client.HTTPException) as exc:
+            raise CallFailed(
+                f"Feed {where}: HTTP-Pruefung fehlgeschlagen: {exc}") from exc
+        if status == 200:
+            return headers, body
+        if status == 404 and missing_ok:
+            return None
+        if 300 <= status < 400:
+            raise RuntimeError(f"Feed {where}: HTTP-Weiterleitung ({status})")
+        if status == 404:
+            raise RuntimeError(f"Feed {where}: fehlt auf dem Server (404)")
+        failure = (CallFailed if status >= 500 or status in _NOT_NOW
+                   else RuntimeError)
+        raise failure(f"Feed {where}: HTTP-Status {status}")
+    return ask(False) if once else retried(ask)
 
 
 def _same_content(server: _Server, path: str, local: Path, where: str) -> None:
@@ -442,7 +465,9 @@ def verify_line_online(cfg: Config, machine: str,
     """Prove every ipk the served indexes name is there behind the pointer.
 
     HEAD through the pointer URL with the size the index names, as a box
-    would download it. A failure names the rollback that repairs the line.
+    would download it. A failure names the rollback that repairs the line,
+    unless it says nothing about the line: the server just does not
+    answer, or the run was stopped.
     """
     base = image_feed_url(cfg, machine)
     server = _Server(base, machine)
@@ -453,6 +478,8 @@ def verify_line_online(cfg: Config, machine: str,
                 _same_size(server, _path(base, arch, package.filename),
                            package.size,
                            f"{machine}/{arch}/{package.filename}")
+    except (CallFailed, _Abandoned, RunAborted):
+        raise
     except RuntimeError as exc:
         raise RuntimeError(f"{exc}; {_repair(machine)}") from exc
     finally:
@@ -498,17 +525,20 @@ def published_feed(cfg: Config, machine: str, architectures: Iterable[str]
     return feed
 
 
-def published_highwater(cfg: Config, machine: str) -> dict[str, dict] | None:
+def published_highwater(cfg: Config, machine: str, once: bool = False
+                        ) -> dict[str, dict] | None:
     """The high-water table the line currently serves, None if it has none.
 
-    A table that cannot be read raises RecordUnreadable.
+    A table that cannot be read raises RecordUnreadable. once is for a
+    caller that can do without the table: it does not wait for a server
+    that fails.
     """
     base = image_feed_url(cfg, machine)
     where = f"{machine}/highwater.json"
     server = _Server(base, machine)
     try:
         found = _fetch(server, "GET", _path(base, "highwater.json"), where,
-                       missing_ok=True)
+                       missing_ok=True, once=once)
     finally:
         server.close()
     return None if found is None else _checked_table(found[1], where)
@@ -542,20 +572,21 @@ def require_new_generation(cfg: Config, machine: str, build_id: str,
         server.close()
 
 
-def published_line(cfg: Config, machine: str) -> dict[str, str] | None:
+def published_line(cfg: Config, machine: str, once: bool = False
+                   ) -> dict[str, str] | None:
     """The line.json the line's pointer serves for machine.
 
     It names the generation the pointer serves, the line's kernel
     baseline and the generation a rollback holds the line at. None when
     the server answers 404; anything but those three string fields
-    raises RecordUnreadable.
+    raises RecordUnreadable. once as for published_highwater.
     """
     base = image_feed_url(cfg, machine)
     where = f"{machine}/line.json"
     server = _Server(base, machine)
     try:
         found = _fetch(server, "GET", _path(base, "line.json"), where,
-                       missing_ok=True)
+                       missing_ok=True, once=once)
     finally:
         server.close()
     return None if found is None else _checked_line(found[1], where)

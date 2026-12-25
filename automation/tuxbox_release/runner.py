@@ -48,6 +48,7 @@ from .prdb import backup_pr_database
 from .publish import (foreign_machines, goes_out_as_prerelease,
                       lookup_release, publish, published_releases,
                       release_tag)
+from .retry import CallFailed, RunAborted, retried
 from .state import (WITHDRAWN, BuildState, acquire_lock, finish_command,
                     is_build_id, new_build_id, release_gap, run_mode,
                     update_run)
@@ -81,10 +82,6 @@ PRERELEASE_LINE = ("Vorabversion: ja (latest bleibt beim vorigen Release, bis "
 #: Set in the environment of a run that replaced itself because its update
 #: changed the automation; such a run does not replace itself again.
 RESTARTED_ENV = "TUXBOX_RELEASE_RESTARTED"
-
-
-class RunAborted(RuntimeError):
-    """The run was stopped from outside; never handled per machine."""
 
 
 class RestartRun(BaseException):
@@ -164,25 +161,24 @@ def preflight(cfg: Config, require_feed: bool = False) -> list[str]:
 def _update(cfg: Config, run_dir: Path) -> str:
     """Pull the checkout and report the commit that will be built.
 
-    Raises when git fails or a submodule is not at the commit the checkout
-    pins: the run would build, and publish, a state nobody committed.
+    Raises when git keeps failing or a submodule is not at the commit the
+    checkout pins: the run would build, and publish, a state nobody
+    committed.
     """
     log_path = run_dir / "update.log"
     with log_path.open("w") as log:
-        def git(*args: str) -> subprocess.CompletedProcess:
-            return subprocess.run(["git", *args], cwd=cfg.checkout,
-                                  check=False, stdout=log,
-                                  stderr=subprocess.STDOUT)
+        def git(command: str, *options: str) -> None:
+            def call(again: bool) -> None:
+                result = subprocess.run(
+                    ["git", *command.split(), *options], cwd=cfg.checkout,
+                    check=False, stdout=log, stderr=subprocess.STDOUT)
+                if result.returncode != 0:
+                    raise CallFailed(f"git {command} fehlgeschlagen "
+                                     f"({result.returncode}), siehe {log_path}")
+            retried(call)
 
-        pulled = git("pull", "--rebase", "--recurse-submodules")
-        if pulled.returncode != 0:
-            raise RuntimeError(f"git pull fehlgeschlagen ({pulled.returncode}), "
-                               f"siehe {log_path}")
-        updated = git("submodule", "update", "--init", "--recursive")
-        if updated.returncode != 0:
-            raise RuntimeError(f"Submodule passen nicht zum Stand: git "
-                               f"submodule update endete mit "
-                               f"{updated.returncode}, siehe {log_path}")
+        git("pull", "--rebase", "--recurse-submodules")
+        git("submodule update", "--init", "--recursive")
     status = subprocess.run(["git", "submodule", "status", "--recursive"],
                             cwd=cfg.checkout, capture_output=True, text=True,
                             check=False)
@@ -892,13 +888,14 @@ class LineView:
     missing: list[str] = field(default_factory=list)
 
 
-def _served_table(cfg: Config, machine: str) -> dict[str, dict] | None:
+def _served_table(cfg: Config, machine: str, once: bool = False
+                  ) -> dict[str, dict] | None:
     """The table the line serves with every entry checked; None if none.
 
     A table with an entry the guard cannot use raises RecordUnreadable,
     like one that is not JSON.
     """
-    table = published_highwater(cfg, machine)
+    table = published_highwater(cfg, machine, once=once)
     if table is None:
         return None
     try:
@@ -919,10 +916,11 @@ def _record(read, cfg: Config, machine: str, lenient: bool = False):
     """A record of the line and what is wrong with it: "", fehlt, unlesbar.
 
     A read that fails otherwise raises; with lenient it gives "nicht
-    lesbar: <reason>" instead, unless it is an interruption.
+    lesbar: <reason>" instead, unless it is an interruption, and is not
+    repeated.
     """
     try:
-        record = read(cfg, machine)
+        record = read(cfg, machine, once=lenient)
     except RunAborted:
         raise
     except RuntimeError as exc:
@@ -1301,17 +1299,18 @@ def _resolve_approval(cfg: Config, machine: str, store: FeedStore,
     while the store names P, since the approval can still be given again;
     with another generation recorded it is obsolete and removed. A line
     that cannot be read (it is missing, unusable or its read fails; an
-    interruption apart) stops a release or an approve; a rollback warns,
-    takes the record's table into the store's (the higher version wins,
-    at an equal one the record's entry) and removes the record. Returns P
-    when its approval was settled, "" otherwise.
+    interruption apart) stops a release or an approve; a rollback, which
+    asks for it once, warns, takes the record's table into the store's
+    (the higher version wins, at an equal one the record's entry) and
+    removes the record. Returns P when its approval was settled, ""
+    otherwise.
     """
     approval = store.pending()
     if approval is None:
         return ""
     run = approval.run
     try:
-        line = published_line(cfg, machine)
+        line = published_line(cfg, machine, once=rollback)
     except RunAborted:
         raise
     except RuntimeError:
@@ -1651,7 +1650,7 @@ def _publish_generation(cfg: Config, machine: str, build_id: str,
     and taken as no served generation; a release fails on it.
     """
     try:
-        line = published_line(cfg, machine)
+        line = published_line(cfg, machine, once=lacks is not None)
     except RunAborted:
         raise
     except RuntimeError as exc:

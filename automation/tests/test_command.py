@@ -1510,7 +1510,7 @@ def test_a_live_approval_whose_table_cannot_be_fetched_waits(
     record, before = _store(env).pending(), _guard_state(env)
     error = "Feed hd51/highwater.json: Antwort unvollstaendig"
 
-    def failing(cfg, machine):
+    def failing(cfg, machine, once=False):
         raise RuntimeError(error)
     with monkeypatch.context() as patched:
         patched.setattr("tuxbox_release.runner.published_highwater", failing)
@@ -1541,7 +1541,7 @@ def test_an_open_approval_on_a_line_that_cannot_be_read(
     elif unreadable == "garbage":
         served.write_text("{not json")
     else:
-        def failing(cfg, machine):
+        def failing(cfg, machine, once=False):
             raise RuntimeError("Feed hd51/line.json: Antwort unvollstaendig")
         monkeypatch.setattr("tuxbox_release.runner.published_line", failing)
     says = UNSETTLED.format(run=run)
@@ -2758,7 +2758,7 @@ def test_a_rollback_ignores_a_line_json_its_upload_cannot_read(
     _two_generations(tmp_path, env)
     reads = []
 
-    def flaky(cfg, machine):
+    def flaky(cfg, machine, once=False):
         reads.append(machine)
         if len(reads) == 2:
             raise error
@@ -2786,7 +2786,7 @@ def test_a_rollback_passes_a_record_the_line_cannot_deliver(
     _two_generations(tmp_path, env)
     reads = []
 
-    def failing(cfg, machine):
+    def failing(cfg, machine, once=False):
         reads.append(machine)
         raise RuntimeError(error)
     monkeypatch.setattr(f"tuxbox_release.runner.{reader}", failing)
@@ -2810,6 +2810,23 @@ def test_a_rollback_passes_a_record_the_line_cannot_deliver(
     assert line.pointer == {"hd51": ROLLBACK_ID}
 
 
+def test_only_a_rollback_does_not_wait_for_the_records_of_the_line(
+        tmp_path, cli, line, capsys, monkeypatch):
+    # Boxes wait for it, and it goes on without them; a release and an
+    # approval cannot.
+    env = _env(tmp_path)
+    _approve_unswitched(tmp_path, cli, env, line, capsys, monkeypatch)
+    # The next run asks whether the approval went online.
+    _held_again_for_b(tmp_path, env, line, rolled_back=False)
+    assert {once for _, once in line.reads} == {False}
+    line.reads.clear()
+    assert _rollback(cli, env) == 0
+    assert line.reads == [
+        ("line.json", True),  # is the open approval online?
+        ("line.json", True), ("highwater.json", True),
+        ("line.json", True)]  # before the upload
+
+
 @pytest.mark.parametrize("at", [1, 2])
 def test_an_interruption_while_a_rollback_reads_the_line_aborts_it(
         tmp_path, cli, line, capsys, monkeypatch, at):
@@ -2819,7 +2836,7 @@ def test_an_interruption_while_a_rollback_reads_the_line_aborts_it(
     _two_generations(tmp_path, env)
     reads = []
 
-    def killed(cfg, machine):
+    def killed(cfg, machine, once=False):
         reads.append(machine)
         if len(reads) == at:
             raise runner.RunAborted("SIGTERM erhalten, Lauf abgebrochen")

@@ -20,6 +20,15 @@ class CallFailed(RuntimeError):
     """A call to another host failed, or its answer says nothing."""
 
 
+class RunAborted(RuntimeError):
+    """The run was stopped from outside; never handled per machine.
+
+    The signal raises it in whatever the run is doing, mostly in a call to
+    another host or in the pause before the next one. It says nothing
+    about that host.
+    """
+
+
 def retried(step: Callable[[bool], _Answer]) -> _Answer:
     """The answer of step, which is called again while it raises CallFailed.
 

@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import os
@@ -2587,6 +2588,66 @@ def test_a_draft_run_is_finished_as_a_draft(tmp_path, monkeypatch,
     assert "not published" in done and "Vorabversion" not in done
     assert github.only_release().draft
     assert len(github.only_release().assets) == 5
+    assert release_gap(_state(lr)) == ""
+
+
+def test_a_draft_run_leaves_a_release_that_is_out_alone(tmp_path,
+                                                        monkeypatch):
+    # Its images are the ones people download; a candidate with the same
+    # number is only meant to be looked at.
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    github = _on_github(lr, monkeypatch)
+    assert lr.run(ID1) == 0
+    out = copy.deepcopy(github.only_release())
+    lr.specs["hd51"] = _spec(a="1.1-r0")
+    assert lr.run(ID2, keep_draft=True) == 2
+    assert github.releases == [out]
+    assert lr.line.pointer["hd51"] == ID2, "the feed was not released"
+    subject, body = lr.mails[-1]
+    assert "nicht aktualisiert" in subject
+    assert "ist schon veroeffentlicht" in body and "--keep-draft" in body
+    assert "unveraendert" in body and "noch offen" not in body
+    calls = len(github.calls)
+    assert "nichts offen" in finish_release(lr.cfg, ID2)
+    assert len(github.calls) == calls
+
+
+def test_a_draft_run_is_not_finished_into_a_release_that_is_out(
+        tmp_path, monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    github = _on_github(lr, monkeypatch)
+    assert lr.run(ID1) == 0
+    out = copy.deepcopy(github.only_release())
+    github.fail("view", times=ATTEMPTS)
+    assert lr.run(ID2, keep_draft=True) == 2
+    assert release_gap(_state(lr, ID2)) == "release"
+    with pytest.raises(RuntimeError, match="Nichts geaendert: .*ist schon "
+                                           "veroeffentlicht"):
+        finish_release(lr.cfg, ID2)
+    assert github.releases == [out]
+    assert release_gap(_state(lr, ID2)) == ""
+
+
+def test_a_second_candidate_replaces_the_draft_of_the_first(tmp_path,
+                                                            monkeypatch):
+    lr = LineRun(tmp_path, monkeypatch, unique_images=True)
+    github = _on_github(lr, monkeypatch)
+    for build_id in (ID1, ID2):
+        assert lr.run(build_id, keep_draft=True) == 0
+        release = github.only_release()
+        assert release.draft and len(release.assets) == 5
+        assert sum(build_id in name for name in release.assets) == 2
+
+
+def test_a_draft_published_by_hand_is_completed(tmp_path, monkeypatch):
+    # The files in it are the run's own, so nothing of others is replaced.
+    lr, github = _refused_run(tmp_path, monkeypatch, keep_draft=True)
+    github.only_release().draft = False
+    done = finish_release(lr.cfg, ID1)
+    assert not github.only_release().draft
+    assert len(github.only_release().assets) == 5
+    assert "/releases/tag/v4.0.35.501-2026.11" in done
+    assert "not published" not in done
     assert release_gap(_state(lr)) == ""
 
 

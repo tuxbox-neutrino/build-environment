@@ -169,8 +169,7 @@ def release_gap(state: dict) -> str:
     must not go out any more, since a rollback took back packages its
     images have, "archive" when only its copy in the archive is missing,
     else "". A run that prepared no release leaves none open, nor does one
-    that left a published release as it is for machines it does not
-    release itself.
+    that left a published release as it is.
     """
     if "release" not in state:
         return ""

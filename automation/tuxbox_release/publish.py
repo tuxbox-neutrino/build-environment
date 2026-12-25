@@ -69,6 +69,11 @@ class Release:
     assets: tuple[str, ...] = ()
     error: str = ""
 
+    @property
+    def is_out(self) -> bool:
+        """Whether everybody can download it, a prerelease included."""
+        return self.state == "found" and not self.draft
+
 
 def lookup_release(cfg: Config, tag: str) -> Release:
     """Ask the release repository what it holds for tag.
@@ -139,7 +144,7 @@ def foreign_machines(cfg: Config, release: Release,
     image asset of no configured machine under its own name. Empty when
     the release was not found or is still a draft.
     """
-    if release.state != "found" or release.draft:
+    if not release.is_out:
         return []
     machines = [m.machine for m in cfg.machines]
     released = set(released)
@@ -426,6 +431,7 @@ def publish(cfg: Config, tag: str, notes: str, assets: list[Path],
     anyone without write access, so a rehearsal can use the production
     repository without anyone seeing a release that is not meant to exist.
     Unlike dry_run it exercises the upload, which is the part that breaks.
+    It takes nothing back: a release that is out stays out.
     release is the lookup the caller decided on; without it publish makes
     its own. An unknown release is never touched.
 
@@ -470,7 +476,7 @@ def publish(cfg: Config, tag: str, notes: str, assets: list[Path],
              "--notes-file", str(notes_file)], cfg))
         retried(lambda again: prune_assets(cfg, tag,
                                            {a.name for a in assets}))
-    if keep_draft:
+    if keep_draft and not release.is_out:
         return f"(draft) {tag} with {len(assets)} verified assets, not published"
     edit = ["gh", "release", "edit", tag, "--repo", cfg.publish_repo, "--draft=false"]
     if goes_out_as_prerelease(cfg, release):

@@ -722,7 +722,9 @@ def _release_images(cfg: Config, build_id: str, prepared: PreparedRelease,
 
     One lookup decides whether the release exists and what it holds. A
     lookup that failed, or a published release with images of a machine
-    this one does not have, leaves the release as it is.
+    this one does not have, leaves the release as it is. With keep_draft
+    a published release stays as it is unless it holds no file but the
+    run's own, as its own draft does that somebody published by hand.
     """
     tag = prepared.tag
     release = None if dry_run else lookup_release(cfg, tag)
@@ -731,6 +733,14 @@ def _release_images(cfg: Config, build_id: str, prepared: PreparedRelease,
             left=f"das Release {tag} liess sich nicht abfragen "
                  f"({release.error})",
             record={"release_lookup_failed": release.error})
+    if prepared.keep_draft and release is not None and release.is_out:
+        others = set(release.assets) - {asset.name for asset in assets}
+        if others:
+            return ImageRelease(
+                left=f"das Release {tag} ist schon veroeffentlicht, und der "
+                     f"Lauf sollte mit --keep-draft nur einen Entwurf "
+                     f"hochladen",
+                record={"release_kept_for": sorted(others)})
     kept_for = (foreign_machines(cfg, release, prepared.released)
                 if release is not None else [])
     if kept_for:
@@ -785,9 +795,8 @@ def finish_release(cfg: Config, run: str) -> str:
     exception says why and the next call goes on from there. The caller
     holds the run lock.
 
-    A published release with images of a machine run does not release is
-    left as it is, which is an exception as well, but nothing stays open:
-    the month has that release.
+    A published release that must stay as it is (_release_images) is an
+    exception as well, but nothing stays open: the month has that release.
 
     A release is refused when a later run prepared one, whose images it
     would replace with older ones, and when the line of one of its

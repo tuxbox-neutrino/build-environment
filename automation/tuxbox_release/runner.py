@@ -304,7 +304,8 @@ def _report_issue(cfg: Config, state: BuildState, unreported: list[str],
         unreported.append(text)
 
 
-def _mail(cfg: Config, subject: str, body: str, once: bool = False) -> str:
+def deliver_mail(cfg: Config, subject: str, body: str,
+                 once: bool = False) -> str:
     """Send a mail, again while the server does not take it.
 
     With once there is a single attempt. An error of its own is printed
@@ -334,8 +335,8 @@ def _mail(cfg: Config, subject: str, body: str, once: bool = False) -> str:
 
 def _report_mail(cfg: Config, state: BuildState, subject: str, body: str,
                  once: bool = False) -> None:
-    """Send a mail as _mail does and keep its error in the state."""
-    error = _mail(cfg, subject, body, once)
+    """Send a mail as deliver_mail does and keep its error in the state."""
+    error = deliver_mail(cfg, subject, body, once)
     if error:
         state.append("mail_errors", error)
 
@@ -2318,9 +2319,9 @@ def run(cfg: Config, today: date, dry_run: bool = False,
     except LockHeld as exc:
         print(exc, file=sys.stderr)
         if not dry_run:
-            _mail(cfg, mail_subject(f"{kind} nicht gestartet"),
-                  f"{exc}\n\nEin anderer Lauf oder ein Befehl wie "
-                  f"\"tuxbox-release publish\" hat sie. Dieser Lauf hat "
-                  f"nichts gebaut und nichts veroeffentlicht; sobald sie frei "
-                  f"ist, neu starten.")
+            deliver_mail(cfg, mail_subject(f"{kind} nicht gestartet"),
+                         f"{exc}\n\nEin anderer Lauf oder ein Befehl wie "
+                         f"\"tuxbox-release publish\" hat sie. Dieser Lauf "
+                         f"hat nichts gebaut und nichts veroeffentlicht; "
+                         f"sobald sie frei ist, neu starten.")
         return 1

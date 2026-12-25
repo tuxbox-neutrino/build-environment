@@ -1,5 +1,6 @@
 """The operator's commands of tuxbox-release: run, status, approve, rollback."""
 import gzip
+import io
 import json
 import os
 import re
@@ -16,7 +17,7 @@ import pytest
 from entryscript import SCRIPT, _load_cli
 from fakeline import FakeLine
 from feedhelpers import _control_of, make_feed, make_ipk, write_indexes
-from tuxbox_release import runner
+from tuxbox_release import retry, runner
 from tuxbox_release.build import container_command, container_name, tmp_dir
 from tuxbox_release.config import Machine, load_config
 from tuxbox_release.feed import image_feed_url
@@ -249,20 +250,61 @@ def test_only_a_run_takes_the_options_that_hold_it_back(cli, monkeypatch,
         capsys.readouterr().err)
 
 
+def _msmtp(monkeypatch, away: int) -> list[str]:
+    """The first away calls of msmtp fail; the mails it was given."""
+    seen: list[str] = []
+
+    def call(command, **options):
+        assert command == ["msmtp", "ops@example.org"], command
+        seen.append(options["input"])
+        failed = len(seen) <= away
+        return subprocess.CompletedProcess(command, 75 if failed else 0, "",
+                                           "cannot connect" if failed else "")
+    monkeypatch.setattr("tuxbox_release.notify._call", call)
+    return seen
+
+
+def _late_month(cli, monkeypatch) -> None:
+    monkeypatch.setattr(cli, "deadman_message",
+                        lambda state, today: "Kein Monatsbuild im Oktober")
+
+
+def test_deadman_sends_its_mail_again_until_the_server_takes_it(
+        tmp_path, cli, monkeypatch, capsys):
+    # A check the host slept through runs when it boots, before its network
+    # is up; the next one may be a day away and meets the same.
+    _late_month(cli, monkeypatch)
+    seen = _msmtp(monkeypatch, away=2)
+    assert cli.main(["deadman", "--env", str(_secrets(tmp_path))]) == 1
+    assert len(seen) == 3
+    assert "Monatsbuild fehlt\n\nKein Monatsbuild im Oktober\n" in seen[-1]
+    assert "liess sich nicht senden" not in capsys.readouterr().err
+
+
 def test_deadman_names_a_mail_it_could_not_send(tmp_path, cli, monkeypatch,
                                                 capsys):
-    env = _env(tmp_path)
-
-    def refused(cfg, subject, body):
-        raise RuntimeError("msmtp endete mit 75: cannot connect")
-    monkeypatch.setattr(cli, "send_mail", refused)
-    monkeypatch.setattr(cli, "deadman_message",
-                        lambda state, today: "Monatsbuild fehlt")
-    assert cli.main(["deadman", "--env", str(env)]) == 1
+    _late_month(cli, monkeypatch)
+    seen = _msmtp(monkeypatch, away=10 ** 6)
+    assert cli.main(["deadman", "--env", str(_secrets(tmp_path))]) == 1
+    assert len(seen) == len(retry.PAUSES) + 1
     captured = capsys.readouterr()
-    assert captured.out == "Monatsbuild fehlt\n"
-    assert captured.err == ("Mail liess sich nicht senden: msmtp endete mit "
-                            "75: cannot connect\n")
+    assert captured.out == "Kein Monatsbuild im Oktober\n"
+    assert captured.err.endswith(
+        "liess sich nicht senden: msmtp endete mit 75: cannot connect\n")
+
+
+def test_deadman_shows_its_alarm_before_it_sends_it(tmp_path, cli,
+                                                    monkeypatch):
+    # Sending may take its time; a host that goes down meanwhile has the
+    # alarm in its journal. Python buffers what goes to a pipe.
+    _late_month(cli, monkeypatch)
+    pipe = io.BytesIO()
+    monkeypatch.setattr("sys.stdout", io.TextIOWrapper(pipe))
+    shown = []
+    monkeypatch.setattr(cli, "deliver_mail",
+                        lambda *mail: shown.append(pipe.getvalue()))
+    assert cli.main(["deadman", "--env", str(_secrets(tmp_path))]) == 1
+    assert shown == [b"Kein Monatsbuild im Oktober\n"]
 
 
 # --- publish -------------------------------------------------------------------

@@ -14,10 +14,10 @@ from tuxbox_release.feed import feed_config_problem, feed_line_problem
 from tuxbox_release.feedguard import APPROVABLE, is_fingerprint
 from tuxbox_release.feedstore import FeedStore
 from tuxbox_release.notify import (deadman_message, mail_subject,
-                                   mask_credentials, send_mail)
-from tuxbox_release.runner import (RESTARTED_ENV, RestartRun, finish_release,
-                                   install_signal_handlers, release_held,
-                                   renumber_held, renumber_helps,
+                                   mask_credentials)
+from tuxbox_release.runner import (RESTARTED_ENV, RestartRun, deliver_mail,
+                                   finish_release, install_signal_handlers,
+                                   release_held, renumber_held, renumber_helps,
                                    restart_failed, rollback_feed, run)
 from tuxbox_release.state import (WITHDRAWN, acquire_lock, finish_command,
                                   is_build_id, last_state, release_gap)
@@ -330,11 +330,10 @@ def _deadman(cfg: Config) -> int:
     message = deadman_message(last_state(cfg.state_dir, mode="image"),
                               date.today())
     if message:
-        print(message)
-        try:
-            send_mail(cfg, mail_subject("Monatsbuild fehlt"), message)
-        except (RuntimeError, OSError) as exc:
-            print(f"Mail liess sich nicht senden: {exc}", file=sys.stderr)
+        # Sending can take a while: a timer that makes up for a missed check
+        # when the host boots starts it before the network is up.
+        print(message, flush=True)
+        deliver_mail(cfg, mail_subject("Monatsbuild fehlt"), message)
         return 1
     print("Monatsbuild ist aktuell")
     return 0

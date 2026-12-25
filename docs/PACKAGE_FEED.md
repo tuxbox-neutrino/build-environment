@@ -20,7 +20,7 @@ For the operator:
 - [What a run does with a machine's feed](#what-a-run-does-with-a-machines-feed)
 - [Reports and `status`](#reports-and-status)
 - [The guard](#the-guard)
-- [The three commands](#the-three-commands)
+- [The four commands](#the-four-commands)
 - [Cases you will meet](#cases-you-will-meet)
 - [The PR database](#the-pr-database)
 - [The feed server](#the-feed-server)
@@ -154,7 +154,8 @@ tool refuses it when others can read it (`chmod 0640`).
 | `TUXBOX_MAIL_TO` | Address of the run mails, sent with `msmtp`. |
 
 The first four are required for a real run; without them a run stops before
-it builds. `approve`, `renumber` and `feed-rollback` need them as well.
+it builds. `approve`, `renumber`, `feed-rollback` and `publish` need them as
+well.
 
 ## Two kinds of runs
 
@@ -169,13 +170,29 @@ it builds. `approve`, `renumber` and `feed-rollback` need them as well.
 `--dry-run` walks every phase without building or uploading. `--keep-draft`
 builds and uploads for real but leaves the GitHub release as a draft; the
 feeds go online all the same. The repository does not schedule runs: start
-them from the build host's own timer or by hand.
+them from the build host's own timer or by hand. Runs and the commands that
+change something take turns: a run that starts while another one or such a
+command is at work builds nothing and sends a mail (`Monatsbuild nicht
+gestartet`, `Paketlauf nicht gestartet`). Start it again afterwards.
+
+One failed transfer does not cost a run its result. The `git pull` at the
+start, everything the run sends to the feed server or asks it, every step of
+the GitHub release and the mail of the run are repeated before they count as
+failed. The pauses grow from ten seconds to ten minutes, nearly twenty minutes
+in all; the output of the run names them (`neuer Versuch in 10 s`). An upload
+that hangs is given up after an hour, so it can take longer. A release that is
+still open after that is finished later without another build, see
+[`publish`](#publish-finish-a-release-that-a-run-left-open).
 
 The release notes count the package changes of each box against the newest
 release published on GitHub that carries an image of that box, not against
 the last run. Drafts and prereleases do not count, nor does the release the
 run itself publishes. A candidate kept as a draft and published by hand later
-is therefore what the next run with a new tag compares with.
+is therefore what the next run with a new tag compares with. The package lists
+of that release are read from the copy below `TUXBOX_ARCHIVE_ROOT` or, when it
+is missing there, from `<work_root>/artifacts/<build id>/images/`. No run
+removes the images, manifests and package lists of an image run; if you make
+room by hand, keep one of the two for the newest release of each box.
 
 A run pulls its checkout before it builds. When the pull brought a new state
 of the automation itself (the directory `automation`), the run ends after the
@@ -247,6 +264,10 @@ command that goes on; `[feed] <machine> fehlgeschlagen` carries the error. A
 later hold with the same fingerprint goes into the open issue as a comment.
 The tool does not close issues; close them once the feed is online again.
 
+The mail also says when the release did not get out, or when its copy below
+`TUXBOX_ARCHIVE_ROOT` failed, and names the command that does the rest. A
+failed copy does not undo a release.
+
 `tuxbox-release status` shows the newest run, then what each machine's feed
 store holds:
 
@@ -284,6 +305,18 @@ how to go on:
 Under `Feed-Linie` each machine shows the generation its store recorded and,
 after a rollback, `zurueckgedreht auf <generation>`.
 
+Two more lines follow the machines while the newest image run has a release
+that is not finished (`nicht fertig`) or not archived (`nicht archiviert`):
+
+```text
+Release v4.0.35.501-2026.12 des Laufs 20261202T030000Z ist nicht fertig, nachholen ohne neuen Bau:
+  tuxbox-release publish --run 20261202T030000Z
+```
+
+When a rollback took back packages of its images, one line says instead that
+the release does not go out any more (`geht nicht mehr hinaus`) and that the
+month needs a new image run.
+
 ## The guard
 
 `opkg` installs a package only when its version is higher than the installed
@@ -310,12 +343,12 @@ every run with findings is held.
 The first release of a machine's feed in a line has nothing to compare with
 and goes online without findings.
 
-## The three commands
+## The four commands
 
-All three take the run lock and refuse to start while a run holds it. They
-need no GitHub token. Each prints one line when it succeeds; when it refuses,
-it prints the reason and exits with `1` (with `2` for an unknown machine or a
-malformed run id or fingerprint).
+All four take the run lock and refuse to start while a run holds it. Only
+`publish` needs the GitHub token. Each says what it did when it succeeds; when
+it refuses, it prints the reason and exits with `1` (with `2` for an unknown
+machine or a malformed run id or fingerprint).
 
 ### `approve`: publish a held feed
 
@@ -377,10 +410,56 @@ Boxes that already did keep their newer packages, since the update does not
 install lower versions. Later feeds are still guarded against those versions,
 so the fix has to come with higher versions.
 
+An image that was built with the packages you take back must not go out any
+more. If an image run left its release open,
+[`publish`](#publish-finish-a-release-that-a-run-left-open) refuses it from
+then on, also when a later feed is online. `feed-rollback` names each such
+release (`Warnung: das offene Release`); start a new image run for the month
+then.
+
 It is also the repair for a broken line. When a run reports
 `Reparatur: tuxbox-release feed-rollback --machine hd51 --generation <Generation>`
 or that the line is incomplete (`die Linie ist unvollstaendig`), roll back to
 the last good generation.
+
+### `publish`: finish a release that a run left open
+
+```console
+$ tuxbox-release publish --run 20261202T030000Z
+Release v4.0.35.501-2026.12 des Laufs 20261202T030000Z wird fertiggestellt (7 Dateien, das kann dauern)
+Release des Laufs 20261202T030000Z fertig: https://github.com/tuxbox-neutrino/images/releases/tag/v4.0.35.501-2026.12
+```
+
+Use it when an image run built everything but its release did not get out,
+because GitHub failed for too long or because the run was stopped. The mail
+of the run, `status` and the mail of `tuxbox-release deadman`, the alarm for a
+month without a finished image run, name the complete command.
+
+It takes the files the run kept in `<work_root>/artifacts/<build id>/images/`,
+checks them against their `SHA256SUMS` and does the rest the way the run would
+have: release notes, uploads, publishing and the copy below
+`TUXBOX_ARCHIVE_ROOT`. A draft the run began is continued; the release of a run
+with `--keep-draft` stays a draft. Nothing is built, and the feeds stay as they
+are. Afterwards the month counts as finished. If the command fails, give it
+again. When only the copy below `TUXBOX_ARCHIVE_ROOT` is missing, it makes just
+that.
+
+It refuses the run
+
+- when it stopped before it had anything to release; start a new image run;
+- when a later run prepared a release: its images are newer. Finish that one;
+- when the feed of a machine in the release was rolled back to a generation
+  before the image's: the image has the packages that were taken back. Start a
+  new image run;
+- when one of the files is missing or was changed.
+
+It ends with `Nichts geaendert:` and the reason
+
+- when GitHub does not say what the release holds. Give the command again
+  later;
+- when the release is published already and holds images of a machine that this
+  run does not release, for example after a second run of the month. The month
+  has its release then, and nothing is open any more.
 
 ## Cases you will meet
 

@@ -20,7 +20,7 @@ Für den Betrieb:
 - [Was ein Lauf mit dem Feed einer Maschine macht](#was-ein-lauf-mit-dem-feed-einer-maschine-macht)
 - [Berichte und `status`](#berichte-und-status)
 - [Der Wächter](#der-wächter)
-- [Die drei Befehle](#die-drei-befehle)
+- [Die vier Befehle](#die-vier-befehle)
 - [Fälle, die dir begegnen](#fälle-die-dir-begegnen)
 - [Die PR-Datenbank](#die-pr-datenbank)
 - [Der Feed-Server](#der-feed-server)
@@ -158,8 +158,8 @@ lehnt das Werkzeug sie ab, wenn andere sie lesen können (`chmod 0640`).
 | `TUXBOX_MAIL_TO` | Adresse der Lauf-Mails, verschickt mit `msmtp`. |
 
 Die ersten vier sind für einen echten Lauf Pflicht; ohne sie bricht ein Lauf
-ab, bevor er baut. `approve`, `renumber` und `feed-rollback` brauchen sie
-ebenso.
+ab, bevor er baut. `approve`, `renumber`, `feed-rollback` und `publish`
+brauchen sie ebenso.
 
 ## Zwei Arten von Läufen
 
@@ -174,14 +174,32 @@ ebenso.
 `--dry-run` geht jede Phase durch, ohne zu bauen oder hochzuladen.
 `--keep-draft` baut und lädt wirklich hoch, lässt das GitHub-Release aber als
 Entwurf stehen; die Feeds gehen trotzdem online. Das Repository plant keine
-Läufe: Starte sie über einen Timer des Build-Hosts oder von Hand.
+Läufe: Starte sie über einen Timer des Build-Hosts oder von Hand. Läufe und die
+Befehle, die etwas ändern, arbeiten nacheinander: Ein Lauf, der beginnt,
+während ein anderer oder ein solcher Befehl arbeitet, baut nichts und schickt
+eine Mail (`Monatsbuild nicht gestartet`, `Paketlauf nicht gestartet`). Starte
+ihn danach neu.
+
+Eine einzelne gescheiterte Übertragung kostet einen Lauf nicht sein Ergebnis.
+Das `git pull` am Anfang, alles, was der Lauf dem Feed-Server schickt oder ihn
+fragt, jeder Schritt des GitHub-Releases und die Mail des Laufs werden
+wiederholt, bevor sie als gescheitert gelten. Die Pausen wachsen von zehn
+Sekunden auf zehn Minuten, zusammen knapp zwanzig Minuten; die Ausgabe des
+Laufs nennt sie (`neuer Versuch in 10 s`). Ein Upload, der hängt, wird nach
+einer Stunde aufgegeben, dann dauert es länger. Ein Release, das danach noch
+offen ist, stellst du später ohne neuen Bau fertig, siehe
+[`publish`](#publish-ein-release-fertigstellen-das-ein-lauf-offen-ließ).
 
 Die Release-Notes zählen die Paketänderungen jeder Box gegen das neueste auf
 GitHub veröffentlichte Release, das ein Image dieser Box trägt, nicht gegen
 den letzten Lauf. Entwürfe und Vorabversionen zählen nicht, ebenso wenig das
 Release, das der Lauf selbst veröffentlicht. Ein als Entwurf behaltener
 Kandidat, den du später von Hand veröffentlichst, ist deshalb das, womit der
-nächste Lauf mit neuem Tag vergleicht.
+nächste Lauf mit neuem Tag vergleicht. Die Paketlisten dieses Releases liest
+er aus der Kopie unter `TUXBOX_ARCHIVE_ROOT` oder, wenn sie dort fehlt, aus
+`<work_root>/artifacts/<build id>/images/`. Kein Lauf entfernt die Images,
+Manifeste und Paketlisten eines Image-Laufs; wenn du von Hand Platz schaffst,
+behalte für das neueste Release jeder Box eine der beiden Stellen.
 
 Ein Lauf zieht seinen Checkout, bevor er baut. Hat das einen neuen Stand der
 Automatik selbst gebracht (Verzeichnis `automation`), endet der Lauf nach der
@@ -257,6 +275,10 @@ Fingerabdruck und den Befehl, mit dem es weitergeht;
 mit demselben Fingerabdruck kommt als Kommentar ins offene Issue. Das Werkzeug
 schließt keine Issues; schließe sie, sobald der Feed wieder online ist.
 
+Die Mail sagt auch, wenn das Release nicht herauskam oder seine Kopie unter
+`TUXBOX_ARCHIVE_ROOT` scheiterte, und nennt den Befehl, der den Rest erledigt.
+Eine gescheiterte Kopie macht kein Release rückgängig.
+
 `tuxbox-release status` zeigt den neuesten Lauf, dann, was der Feed-Zustand
 jeder Maschine enthält:
 
@@ -295,6 +317,19 @@ Unter einem angehaltenen Feed sagt eine zweite Zeile, wie es weitergeht:
 Unter `Feed-Linie` zeigt jede Maschine die Generation, die ihr Feed-Zustand
 vermerkt hat, und nach einem Zurückdrehen `zurueckgedreht auf <generation>`.
 
+Zwei weitere Zeilen folgen auf die Maschinen, solange das Release des neuesten
+Image-Laufs nicht fertig (`nicht fertig`) oder nicht archiviert
+(`nicht archiviert`) ist:
+
+```text
+Release v4.0.35.501-2026.12 des Laufs 20261202T030000Z ist nicht fertig, nachholen ohne neuen Bau:
+  tuxbox-release publish --run 20261202T030000Z
+```
+
+Hat ein Zurückdrehen Pakete seiner Images zurückgenommen, sagt stattdessen
+eine Zeile, dass das Release nicht mehr hinausgeht (`geht nicht mehr hinaus`)
+und der Monat einen neuen Image-Lauf braucht.
+
 ## Der Wächter
 
 `opkg` installiert ein Paket nur, wenn seine Version höher ist als die
@@ -322,13 +357,13 @@ Freigabe gilt nicht weiter: Jeder Lauf mit Befunden wird angehalten.
 Die erste Freigabe des Feeds einer Maschine in einer Linie hat nichts zum
 Vergleichen und geht ohne Befunde online.
 
-## Die drei Befehle
+## Die vier Befehle
 
-Alle drei nehmen die Laufsperre und starten nicht, solange ein Lauf sie hält.
-Sie brauchen kein GitHub-Token. Jeder gibt bei Erfolg eine Zeile aus; lehnt er
-ab, nennt er den Grund und endet mit `1` (mit `2` bei einer unbekannten
-Maschine oder einer fehlerhaften Lauf-Kennung oder einem fehlerhaften
-Fingerabdruck).
+Alle vier nehmen die Laufsperre und starten nicht, solange ein Lauf sie hält.
+Nur `publish` braucht das GitHub-Token. Jeder sagt bei Erfolg, was er getan
+hat; lehnt er ab, nennt er den Grund und endet mit `1` (mit `2` bei einer
+unbekannten Maschine oder einer fehlerhaften Lauf-Kennung oder einem
+fehlerhaften Fingerabdruck).
 
 ### `approve`: einen angehaltenen Feed veröffentlichen
 
@@ -396,10 +431,60 @@ Pakete, denn das Update installiert keine niedrigeren Versionen. Spätere
 Feeds werden weiter gegen diese Versionen geprüft, also muss die Korrektur
 mit höheren Versionen kommen.
 
+Ein Image, das mit den zurückgenommenen Paketen gebaut wurde, darf nicht mehr
+hinaus. Hat ein Image-Lauf sein Release offen gelassen, lehnt
+[`publish`](#publish-ein-release-fertigstellen-das-ein-lauf-offen-ließ) es von
+da an ab, auch wenn schon ein späterer Feed online ist. `feed-rollback` nennt
+jedes solche Release (`Warnung: das offene Release`); starte dann für den Monat
+einen neuen Image-Lauf.
+
 Es ist auch die Reparatur einer kaputten Linie. Meldet ein Lauf
 `Reparatur: tuxbox-release feed-rollback --machine hd51 --generation <Generation>`
 oder dass die Linie unvollständig ist (`die Linie ist unvollstaendig`), drehst
 du auf die letzte gute Generation zurück.
+
+### `publish`: ein Release fertigstellen, das ein Lauf offen ließ
+
+```console
+$ tuxbox-release publish --run 20261202T030000Z
+Release v4.0.35.501-2026.12 des Laufs 20261202T030000Z wird fertiggestellt (7 Dateien, das kann dauern)
+Release des Laufs 20261202T030000Z fertig: https://github.com/tuxbox-neutrino/images/releases/tag/v4.0.35.501-2026.12
+```
+
+Nimm ihn, wenn ein Image-Lauf alles gebaut hat, sein Release aber nicht
+herauskam, weil GitHub zu lange Fehler meldete oder der Lauf abgebrochen
+wurde. Die Mail des Laufs, `status` und die Mail von `tuxbox-release deadman`,
+dem Alarm für einen Monat ohne fertigen Image-Lauf, nennen den vollständigen
+Befehl.
+
+Er nimmt die Dateien, die der Lauf in
+`<work_root>/artifacts/<build id>/images/` behalten hat, prüft sie gegen ihre
+`SHA256SUMS` und erledigt den Rest so, wie der Lauf es getan hätte:
+Release-Notes, Uploads, Veröffentlichen und die Kopie unter
+`TUXBOX_ARCHIVE_ROOT`. Einen Entwurf, den der Lauf begonnen hat, setzt er
+fort; das Release eines Laufs mit `--keep-draft` bleibt ein Entwurf. Gebaut
+wird nichts, und die Feeds bleiben, wie sie sind. Danach gilt der Monat als
+fertig. Scheitert der Befehl, gib ihn noch einmal. Fehlt nur die Kopie unter
+`TUXBOX_ARCHIVE_ROOT`, holt er genau die nach.
+
+Er lehnt den Lauf ab,
+
+- wenn der Lauf endete, bevor es etwas zu veröffentlichen gab; starte dann
+  einen neuen Image-Lauf;
+- wenn ein späterer Lauf ein Release vorbereitet hat: Dessen Images sind
+  neuer. Stelle dann jenes fertig;
+- wenn der Feed einer Maschine des Releases auf eine Generation vor der des
+  Images zurückgedreht wurde: Das Image hat die zurückgenommenen Pakete. Starte
+  dann einen neuen Image-Lauf;
+- wenn eine der Dateien fehlt oder verändert wurde.
+
+Er endet mit `Nichts geaendert:` und dem Grund,
+
+- wenn GitHub nicht sagt, was das Release enthält. Gib den Befehl später noch
+  einmal;
+- wenn das Release schon veröffentlicht ist und Images einer Maschine enthält,
+  die dieser Lauf nicht veröffentlicht, etwa nach einem zweiten Lauf im Monat.
+  Der Monat hat dann sein Release, und offen ist nichts mehr.
 
 ## Fälle, die dir begegnen
 
